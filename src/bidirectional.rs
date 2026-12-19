@@ -1,21 +1,31 @@
 use crate::sync::{directory, endpoint};
+use hoping_sync_agent::Changes;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 mod local;
 mod transport;
-use transport::Peer;
+use transport::{Peer, Remote};
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
 mod tests;
 
 type Result<T> = std::result::Result<T, String>;
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(output, "{byte:02x}").unwrap();
+    }
+    output
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncJob {
@@ -31,6 +41,12 @@ pub struct SyncJob {
     pub delete_propagation: bool,
     pub watch: bool,
     pub minutes: u32,
+    #[serde(default = "daily")]
+    pub audit_hours: u32,
+}
+
+fn daily() -> u32 {
+    24
 }
 
 pub(crate) fn device_name() -> String {
@@ -86,6 +102,14 @@ fn conflict_name(
 }
 
 impl SyncJob {
+    pub fn same_endpoints(&self, other: &Self) -> bool {
+        self.local == other.local
+            && self.other == other.other
+            && self.nas == other.nas
+            && (!self.nas
+                || (self.host == other.host && self.port == other.port && self.user == other.user))
+    }
+
     pub fn validate(&self, data: &Path) -> Result<()> {
         if self.device.is_empty()
             || self.device.chars().count() > 32
@@ -105,6 +129,9 @@ impl SyncJob {
             return Err("不能同步应用数据目录或其上级目录".into());
         }
         if self.nas {
+            if !(1..=720).contains(&self.audit_hours) {
+                return Err("完整核对周期须为 1–720 小时".into());
+            }
             endpoint(&self.host, &self.user, self.port, &self.other)?;
         } else {
             let other = directory(&self.other)?;
@@ -130,12 +157,56 @@ impl PartialEq for FileState {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     identity: String,
     files: BTreeMap<String, FileState>,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     folders: BTreeSet<String>,
+    #[serde(default)]
+    cursor: String,
+    #[serde(default)]
+    last_full: u64,
+}
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.files == other.files
+            && self.folders == other.folders
+    }
+}
+
+impl Snapshot {
+    fn reset_path(&mut self, name: &str) {
+        self.files.remove(name);
+        self.folders.remove(name);
+        let prefix = format!("{name}/");
+        let children: Vec<_> = self
+            .files
+            .range(prefix.clone()..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for path in children {
+            self.files.remove(&path);
+        }
+        let dirs: Vec<_> = self
+            .folders
+            .range(prefix.clone()..)
+            .take_while(|path| path.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for path in dirs {
+            self.folders.remove(&path);
+        }
+    }
+
+    fn add_parents(&mut self, path: &str) {
+        for (i, _) in path.match_indices('/') {
+            self.folders.insert(path[..i].to_owned());
+        }
+    }
 }
 
 pub type Baseline = [Snapshot; 2];
@@ -186,9 +257,31 @@ pub struct Report {
     recycled: usize,
     bytes: u64,
     messages: Vec<String>,
+    #[serde(skip)]
+    pub checkpoint: Option<Checkpoint>,
 }
 
 impl Report {
+    pub fn idle(checkpoint: Checkpoint) -> Self {
+        Self {
+            checkpoint: Some(checkpoint),
+            messages: vec!["本机增量核对 · NAS 增量核对 · 无变更".into()],
+            ..Default::default()
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let mode = if self.checkpoint.is_some() {
+            format!("{} · ", self.messages[0])
+        } else {
+            String::new()
+        };
+        format!(
+            "{mode}本机 → 对端 {} · 对端 → 本机 {} · 冲突 {} · 保护删除 {} · 回收 {}",
+            self.uploaded, self.downloaded, self.conflicts, self.protected_deletions, self.recycled
+        )
+    }
+
     fn log(&mut self, text: String) {
         if self.messages.len() < 500 {
             self.messages.push(text);
@@ -214,6 +307,10 @@ struct ScanProgress<'a> {
     side: &'static str,
     entries: usize,
     last: Option<Instant>,
+    local_changes: Option<&'a Changes>,
+    cursor: &'a str,
+    now: u64,
+    remote_delta: bool,
 }
 
 impl<'a> ScanProgress<'a> {
@@ -229,6 +326,13 @@ impl<'a> ScanProgress<'a> {
             side: "本机",
             entries: 0,
             last: None,
+            local_changes: None,
+            cursor: "-",
+            now: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            remote_delta: false,
         }
     }
 
@@ -310,29 +414,105 @@ impl DigestProgress {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    local: String,
+    remote: String,
+    cursor: String,
+    last_full: u64,
+}
+
+pub struct Poll {
+    remote: Remote,
+    delta: bool,
+}
+
+fn within_audit(now: u64, last_full: u64, job: &SyncJob) -> bool {
+    now.checked_sub(last_full)
+        .is_some_and(|s| s < u64::from(job.audit_hours) * 3600)
+}
+
+impl Checkpoint {
+    // Only retained for this watcher session. A restart always rescans the local root.
+    pub fn poll(
+        &self,
+        job: &SyncJob,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(String),
+    ) -> Result<Option<Poll>> {
+        check(cancel)?;
+        let mut scan = ScanProgress::new(cancel, false, progress);
+        if !within_audit(scan.now, self.last_full, job) {
+            return Ok(None);
+        }
+        let meta = Path::new(&job.local)
+            .symlink_metadata()
+            .map_err(|err| err.to_string())?;
+        if local::identity(&meta)? != self.local {
+            return Err("本机目录标识已变化，请检查挂载".into());
+        }
+        scan.cursor = &self.cursor;
+        scan.begin("NAS", &job.other);
+        let remote = Remote::connect(job, true, Some(&self.remote), &mut scan)?;
+        Ok(Some(Poll {
+            remote,
+            delta: scan.remote_delta,
+        }))
+    }
+}
+
+impl Poll {
+    pub fn idle(&mut self, checkpoint: &Checkpoint) -> Result<bool> {
+        self.remote.idle(self.delta, &checkpoint.cursor)
+    }
+}
+
+pub enum Run<'a> {
+    Preview,
+    Apply,
+    Background(&'a Changes, Option<Box<Poll>>),
+}
+
 pub fn synchronize(
     job: &SyncJob,
     previous: Option<&Baseline>,
     preview: Option<&Baseline>,
-    dry_run: bool,
-    background: bool,
+    run: Run<'_>,
     cancel: &AtomicBool,
     mut progress: impl FnMut(String),
 ) -> Result<(Baseline, Report)> {
     check(cancel)?;
+    let dry_run = matches!(run, Run::Preview);
+    let background = matches!(run, Run::Background(..));
     let cached = |index: usize| previous.map(|base| &base[index]);
     let mut scan = ScanProgress::new(cancel, dry_run, &mut progress);
+    if let (Run::Background(changes, _), Some([_, remote])) = (&run, previous) {
+        if job.nas && !remote.cursor.is_empty() && within_audit(scan.now, remote.last_full, job) {
+            scan.cursor = &remote.cursor;
+            if !changes.rescan {
+                scan.local_changes = Some(changes);
+            }
+        }
+    }
+    scan.begin(if job.nas { "NAS" } else { "对端" }, &job.other);
+    let (right, other) = if let Run::Background(_, Some(mut poll)) = run {
+        scan.remote_delta = poll.delta;
+        let snapshot = poll.remote.snapshot(cached(1), &mut scan)?;
+        (Peer::Nas(poll.remote), snapshot)
+    } else {
+        Peer::open(
+            &job.other,
+            job.nas.then_some(job),
+            background,
+            cached(1),
+            &mut scan,
+        )?
+    };
+    check(cancel)?;
     scan.begin("本机", &job.local);
     let (left, local) = Peer::open(&job.local, None, background, cached(0), &mut scan)?;
-    check(cancel)?;
-    scan.begin(if job.nas { "NAS" } else { "对端" }, &job.other);
-    let (right, other) = Peer::open(
-        &job.other,
-        job.nas.then_some(job),
-        background,
-        cached(1),
-        &mut scan,
-    )?;
+    let remote_delta = scan.remote_delta;
+    let local_delta = scan.local_changes.is_some();
     progress(format!(
         "比对中 · 本机 {} 项 · {} {} 项",
         local.files.len() + local.folders.len(),
@@ -362,6 +542,17 @@ pub fn synchronize(
     let mut recycle = Vec::new();
     let mut forks = Vec::new();
     let mut report = Report::default();
+    if job.nas {
+        report.checkpoint = Some(Checkpoint {
+            local: current[0].identity.clone(),
+            remote: current[1].identity.clone(),
+            cursor: current[1].cursor.clone(),
+            last_full: current[1].last_full,
+        });
+        let local = if local_delta { "增量" } else { "完整" };
+        let remote = if remote_delta { "增量" } else { "完整" };
+        report.log(format!("本机{local}核对 · NAS {remote}核对"));
+    }
     let paths: BTreeSet<_> = current
         .iter()
         .flat_map(|snapshot| snapshot.files.keys().cloned())
@@ -497,6 +688,7 @@ pub fn synchronize(
                 peers[side].verify(&path, &file.hash)?;
                 peers[target].commit(&path, old, &file.hash)?;
                 file.stamp.clear();
+                current[target].add_parents(&path);
                 current[target].files.insert(path, file);
             }
         }

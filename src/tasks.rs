@@ -1,4 +1,5 @@
-use crate::bidirectional::{synchronize, Baseline, Report, SyncJob};
+use crate::bidirectional::{synchronize, Baseline, Checkpoint, Report, Run, SyncJob};
+use hoping_sync_agent::Changes;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -39,6 +40,14 @@ pub struct Status {
     report: Option<Report>,
 }
 
+#[derive(Serialize)]
+pub struct LogEntry {
+    time: i64,
+    label: String,
+    failed: bool,
+    message: String,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     Preview,
@@ -54,6 +63,7 @@ struct Task {
     cancel: Arc<AtomicBool>,
     due: Instant,
     changed: Arc<Mutex<Option<Instant>>>,
+    pending: Arc<Mutex<Changes>>,
     watcher: Option<RecommendedWatcher>,
 }
 
@@ -67,6 +77,7 @@ impl Task {
             cancel: Arc::default(),
             due: Instant::now(),
             changed: Arc::default(),
+            pending: Arc::default(),
             watcher: None,
         }
     }
@@ -77,17 +88,28 @@ impl Task {
 
     fn listen(&mut self) -> Result<()> {
         let job = &self.status.job;
-        if !job.watch || self.watcher.is_some() {
+        if (!job.nas && !job.watch) || self.watcher.is_some() {
             return Ok(());
         }
         let changed = self.changed.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if !event.is_ok_and(|event| event.kind.is_access()) {
+        let pending = self.pending.clone();
+        pending.lock().unwrap().rescan = true;
+        let local = PathBuf::from(&job.local);
+        let nas = job.nas;
+        let mut watcher = RecommendedWatcher::new(
+            move |event: notify::Result<notify::Event>| {
+                let dirty = if nas {
+                    pending.lock().unwrap().record(&local, event)
+                } else {
+                    !event.is_ok_and(|event| event.kind.is_access())
+                };
+                if dirty {
                     *changed.lock().unwrap() = Some(Instant::now());
                 }
-            })
-            .map_err(error)?;
+            },
+            notify::Config::default().with_follow_symlinks(false),
+        )
+        .map_err(error)?;
         watcher
             .watch(Path::new(&job.local), RecursiveMode::Recursive)
             .map_err(error)?;
@@ -140,10 +162,12 @@ struct Work {
     action: Action,
     preview: Option<(Instant, Baseline)>,
     data: PathBuf,
+    changes: Changes,
+    checkpoint: Option<Checkpoint>,
 }
 
 impl Work {
-    fn run(self, progress: impl FnMut(String)) -> Result<(Option<Baseline>, Report)> {
+    fn run(self, mut progress: impl FnMut(String)) -> Result<(Option<Baseline>, Report)> {
         self.job.validate(&self.data)?;
         if self.action == Action::Apply
             && !self
@@ -152,6 +176,23 @@ impl Work {
                 .is_some_and(|(stamp, _)| stamp.elapsed() < Duration::from_secs(600))
         {
             return Err("请重新预览（有效期 10 分钟）".into());
+        }
+        let mut poll = None;
+        if self.action == Action::Background
+            && self.job.nas
+            && !self.changes.rescan
+            && self.changes.paths.is_empty()
+        {
+            if let Some(checkpoint) = self.checkpoint {
+                if let Some(mut response) =
+                    checkpoint.poll(&self.job, &self.cancel, &mut progress)?
+                {
+                    if response.idle(&checkpoint)? {
+                        return Ok((None, Report::idle(checkpoint)));
+                    }
+                    poll = Some(Box::new(response));
+                }
+            }
         }
         let db = Connection::open(self.data.join("tasks.sqlite3")).map_err(error)?;
         let raw: Option<String> = db
@@ -171,8 +212,11 @@ impl Work {
             &self.job,
             previous.as_ref(),
             self.preview.as_ref().map(|pair| &pair.1),
-            self.action == Action::Preview,
-            self.action == Action::Background,
+            match self.action {
+                Action::Preview => Run::Preview,
+                Action::Apply => Run::Apply,
+                Action::Background => Run::Background(&self.changes, poll),
+            },
             &self.cancel,
             progress,
         )?;
@@ -201,7 +245,13 @@ impl Tasks {
         db.execute_batch("CREATE TABLE IF NOT EXISTS tasks(
             id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
             created INTEGER NOT NULL, updated INTEGER NOT NULL, baseline TEXT, report TEXT,
-            message TEXT NOT NULL DEFAULT '请先预览');").map_err(error)?;
+            message TEXT NOT NULL DEFAULT '请先预览');
+            CREATE TABLE IF NOT EXISTS sync_log(
+                id INTEGER PRIMARY KEY, time INTEGER NOT NULL, label TEXT NOT NULL,
+                failed INTEGER NOT NULL, message TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS trim_sync_log AFTER INSERT ON sync_log BEGIN
+                DELETE FROM sync_log WHERE id <= NEW.id - 200;
+            END;").map_err(error)?;
         let mut items = BTreeMap::new();
         {
             let mut statement = db
@@ -236,6 +286,9 @@ impl Tasks {
                         task.status.message = format!("监听失败，已暂停：{err}");
                     }
                     task.schedule();
+                    if task.status.job.nas && task.status.enabled {
+                        task.due = Instant::now();
+                    }
                 }
                 items.insert(task.status.id, task);
             }
@@ -249,12 +302,56 @@ impl Tasks {
         })
     }
 
-    pub fn save(&mut self, job: SyncJob) -> Result<i64> {
-        job.validate(&self.data)?;
+    pub fn record<T>(&self, label: &str, result: &Result<T>, summary: impl FnOnce(&T) -> String) {
+        let message = result.as_ref().map(summary).unwrap_or_else(Clone::clone);
+        if let Err(err) = self.db.execute(
+            "INSERT INTO sync_log(time,label,failed,message) VALUES(?1,?2,?3,?4)",
+            params![
+                now(),
+                &label[..label.floor_char_boundary(320)],
+                result.is_err(),
+                &message[..message.floor_char_boundary(1024)]
+            ],
+        ) {
+            eprintln!("写入同步日志失败：{err}");
+        }
+    }
+
+    pub fn logs(&self) -> Result<Vec<LogEntry>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT time,label,failed,message FROM sync_log ORDER BY id DESC LIMIT 200")
+            .map_err(error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(LogEntry {
+                    time: row.get(0)?,
+                    label: row.get(1)?,
+                    failed: row.get(2)?,
+                    message: row.get(3)?,
+                })
+            })
+            .map_err(error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(error)
+    }
+
+    pub fn save(&mut self, id: Option<i64>, job: SyncJob) -> Result<i64> {
         if self.quitting {
             return Err("正在退出".into());
         }
+        let mut initialized = false;
+        if let Some(id) = id {
+            let current = &self.items.get(&id).ok_or("未找到任务")?.status;
+            if current.busy || current.enabled {
+                return Err("请先暂停任务，等待任务停止后再修改配置".into());
+            }
+            initialized = current.initialized && current.job.same_endpoints(&job);
+        }
+        job.validate(&self.data)?;
         for item in self.items.values() {
+            if Some(item.status.id) == id {
+                continue;
+            }
             let other = &item.status.job;
             let overlap = |first: &str, second: &str| {
                 Path::new(first).starts_with(second) || Path::new(second).starts_with(first)
@@ -270,13 +367,34 @@ impl Tasks {
             }
         }
         let updated = now();
-        self.db
-            .execute(
-                "INSERT INTO tasks(job,created,updated) VALUES(?1,?2,?2)",
-                params![serde_json::to_string(&job).map_err(error)?, updated],
-            )
-            .map_err(error)?;
-        let id = self.db.last_insert_rowid();
+        let encoded = serde_json::to_string(&job).map_err(error)?;
+        let message = if initialized {
+            "配置已更新"
+        } else {
+            "请先预览"
+        };
+        let id = if let Some(id) = id {
+            let changed = self
+                .db
+                .execute(
+                    "UPDATE tasks SET job=?1, updated=?2, message=?3, enabled=0, report=NULL,
+                 baseline=CASE WHEN ?4 THEN baseline ELSE NULL END WHERE id=?5",
+                    params![encoded, updated, message, initialized, id],
+                )
+                .map_err(error)?;
+            if changed == 0 {
+                return Err("未找到任务".into());
+            }
+            id
+        } else {
+            self.db
+                .execute(
+                    "INSERT INTO tasks(job,created,updated) VALUES(?1,?2,?2)",
+                    params![encoded, updated],
+                )
+                .map_err(error)?;
+            self.db.last_insert_rowid()
+        };
         self.items.insert(
             id,
             Task::new(Status {
@@ -286,8 +404,8 @@ impl Tasks {
                 busy: false,
                 previewed: false,
                 enabled: false,
-                initialized: false,
-                message: "请先预览".into(),
+                initialized,
+                message: message.into(),
                 report: None,
             }),
         );
@@ -334,6 +452,9 @@ impl Tasks {
                     .map_err(error)?;
                 task.status.enabled = true;
                 task.schedule();
+                if task.status.job.nas {
+                    task.due = Instant::now();
+                }
             }
             "now" if task.status.enabled => task.enqueue(Action::Background),
             "pause" => {
@@ -414,10 +535,23 @@ impl Tasks {
             cancel: task.cancel.clone(),
             preview: task.preview.take(),
             data: self.data.clone(),
+            changes: std::mem::take(&mut *task.pending.lock().unwrap()),
+            checkpoint: task
+                .status
+                .report
+                .as_ref()
+                .and_then(|r| r.checkpoint.clone()),
         })
     }
 
-    fn finish(&mut self, id: i64, result: Result<(Option<Baseline>, Report)>) {
+    fn finish(&mut self, id: i64, action: Action, result: Result<(Option<Baseline>, Report)>) {
+        let operation = match action {
+            Action::Preview => "双向预览",
+            Action::Apply => "手动同步",
+            Action::Background => "自动同步",
+        };
+        let label = format!("{operation} · {}", self.items[&id].status.job.name);
+        self.record(&label, &result, |(_, report)| report.summary());
         let task = self.items.get_mut(&id).unwrap();
         task.started = None;
         task.status.busy = false;
@@ -429,13 +563,14 @@ impl Tasks {
                 if let Some(snapshot) = preview {
                     task.status.previewed = true;
                     task.preview = Some((Instant::now(), snapshot));
-                    task.status.message = "预览完成，尚未写入".into();
+                    task.status.message = "预览完成，同步目录内的文件尚未更改".into();
                 } else {
                     task.status.initialized = true;
                     task.status.message = "同步完成".into();
                 }
             }
             Err(err) => {
+                task.pending.lock().unwrap().rescan = true;
                 task.status.message = err;
                 task.status.report = None;
                 if let Err(err) = self.db.execute(
@@ -492,6 +627,7 @@ pub fn tick(tasks: &Mutex<Tasks>) {
     let work = tasks.lock().unwrap().next();
     if let Some(work) = work {
         let id = work.id;
+        let action = work.action;
         let result = work.run(|message| {
             let mut tasks = tasks.lock().unwrap();
             let task = tasks.items.get_mut(&id).unwrap();
@@ -499,7 +635,7 @@ pub fn tick(tasks: &Mutex<Tasks>) {
                 task.status.message = message;
             }
         });
-        tasks.lock().unwrap().finish(id, result);
+        tasks.lock().unwrap().finish(id, action, result);
     }
 }
 
@@ -524,8 +660,44 @@ mod tests {
             port: 22,
             delete_propagation: false,
             minutes: 10,
+            audit_hours: 24,
             watch: true,
         }
+    }
+
+    #[test]
+    fn legacy_enabled_nas_tasks_check_on_startup_and_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let mut job = test_job(root.path(), "启动检查");
+        job.nas = true;
+        job.watch = false;
+        job.user = "sync".into();
+        job.host = "192.0.2.1".into();
+        let mut tasks = Tasks::open(data.clone()).unwrap();
+        let id = tasks.save(None, job.clone()).unwrap();
+        let mut legacy = serde_json::to_value(job).unwrap();
+        legacy.as_object_mut().unwrap().remove("audit_hours");
+        tasks
+            .db
+            .execute(
+                "UPDATE tasks SET job=?1,enabled=1,baseline='[]' WHERE id=?2",
+                params![legacy.to_string(), id],
+            )
+            .unwrap();
+        drop(tasks);
+        let mut tasks = Tasks::open(data).unwrap();
+        assert!(tasks.items[&id].watcher.is_some());
+        let work = tasks.next().unwrap();
+        assert!(work.changes.rescan);
+        assert_eq!(work.job.audit_hours, 24);
+        tasks.finish(id, work.action, Err("离线".into()));
+        tasks.action(id, "pause").unwrap();
+        drop(tasks);
+        let mut tasks = Tasks::open(root.path().join("data")).unwrap();
+        assert!(tasks.next().is_none());
+        tasks.action(id, "start").unwrap();
+        assert!(tasks.next().unwrap().changes.rescan);
     }
 
     #[test]
@@ -535,7 +707,7 @@ mod tests {
         assert!(tasks.tray_rows().is_empty());
         for index in 1..=6 {
             let id = tasks
-                .save(test_job(root.path(), &index.to_string()))
+                .save(None, test_job(root.path(), &index.to_string()))
                 .unwrap();
             tasks
                 .items
@@ -554,7 +726,7 @@ mod tests {
         assert_eq!(tasks.tray_rows()[4], "排队中 · 4");
         tasks.action(1, "pause").unwrap();
         assert_eq!(tasks.tray_rows()[4], "排队中 · 5");
-        tasks.finish(6, Ok((None, Report::default())));
+        tasks.finish(6, Action::Background, Ok((None, Report::default())));
         assert_eq!(tasks.tray_rows().len(), 4);
         tasks.manual = Some("↓ 下载 · A&B\n相册".into());
         assert_eq!(tasks.counts(), (0, 5));
@@ -562,6 +734,86 @@ mod tests {
         tasks.manual = None;
         tasks.all("pause");
         assert!(tasks.tray_rows().is_empty());
+    }
+
+    #[test]
+    fn log_keeps_recent_results_across_restarts_and_bounds_error_size() {
+        let root = tempfile::tempdir().unwrap();
+        let tasks = Tasks::open(root.path().to_owned()).unwrap();
+        assert!(tasks.logs().unwrap().is_empty());
+        for i in 1..=201 {
+            tasks.record("预览", &Ok(i), i32::to_string);
+        }
+        tasks.record("手动同步", &Err("失败".repeat(1024)), i32::to_string);
+        drop(tasks);
+        let tasks = Tasks::open(root.path().to_owned()).unwrap();
+        let logs = tasks.logs().unwrap();
+        assert_eq!(logs.len(), 200);
+        assert!(logs[0].failed);
+        assert!(logs[0].message.len() <= 1024);
+        assert_eq!(logs[0].label, "手动同步");
+        assert!(!logs[1].failed);
+        assert_eq!(logs[1].message, "201");
+        assert_eq!(logs.last().unwrap().message, "3");
+    }
+
+    #[test]
+    fn edit_preserves_baseline_only_for_the_same_endpoints() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let mut tasks = Tasks::open(data.clone()).unwrap();
+        let mut job = test_job(root.path(), "original");
+        let id = tasks.save(None, job.clone()).unwrap();
+        let tasks = Mutex::new(tasks);
+        for action in ["preview", "sync", "preview"] {
+            tasks.lock().unwrap().action(id, action).unwrap();
+            tick(&tasks);
+        }
+        let mut tasks = tasks.into_inner().unwrap();
+        assert!(tasks.items[&id].status.previewed);
+        job.device = "办公电脑".into();
+        job.minutes = 30;
+        job.watch = false;
+        assert_eq!(tasks.save(Some(id), job.clone()).unwrap(), id);
+        assert!(tasks.action(id, "sync").is_err());
+        assert!(tasks.items[&id].status.report.is_none());
+        drop(tasks);
+
+        let mut tasks = Tasks::open(data.clone()).unwrap();
+        assert_eq!(tasks.list().len(), 1);
+        assert_eq!(tasks.items[&id].status.job.device, job.device);
+        assert_eq!(tasks.items[&id].status.job.minutes, 30);
+        tasks.action(id, "start").unwrap();
+        assert!(tasks.save(Some(id), job.clone()).is_err());
+        tasks.action(id, "pause").unwrap();
+        job.other = test_job(root.path(), "new").other;
+        tasks.save(Some(id), job).unwrap();
+        assert!(tasks.action(id, "start").is_err());
+        drop(tasks);
+        let tasks = Tasks::open(data).unwrap();
+        assert!(!tasks.items[&id].status.initialized);
+    }
+
+    #[test]
+    fn rejected_edits_leave_the_saved_task_and_preview_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let mut tasks = Tasks::open(root.path().join("data")).unwrap();
+        let job = test_job(root.path(), "first");
+        let other = test_job(root.path(), "second");
+        let id = tasks.save(None, job.clone()).unwrap();
+        tasks.save(None, other.clone()).unwrap();
+        tasks.action(id, "preview").unwrap();
+        assert!(tasks.save(Some(id), job.clone()).is_err());
+        let tasks = Mutex::new(tasks);
+        tick(&tasks);
+        let mut tasks = tasks.into_inner().unwrap();
+        assert!(tasks.save(Some(id), other).is_err());
+        assert!(tasks
+            .save(Some(999), test_job(root.path(), "missing"))
+            .is_err());
+        assert_eq!(tasks.list().len(), 2);
+        assert_eq!(tasks.items[&id].status.job.name, job.name);
+        tasks.action(id, "sync").unwrap();
     }
 
     #[test]
@@ -573,8 +825,8 @@ mod tests {
         let other = PathBuf::from(&job.other);
         fs::write(local.join("file"), "old").unwrap();
         let mut tasks = Tasks::open(data.clone()).unwrap();
-        let id = tasks.save(job.clone()).unwrap();
-        assert!(tasks.save(job).is_err());
+        let id = tasks.save(None, job.clone()).unwrap();
+        assert!(tasks.save(None, job).is_err());
         assert!(tasks.action(id, "start").is_err());
         assert!(tasks.action(id, "sync").is_err());
         tasks.all("now");
@@ -605,13 +857,14 @@ mod tests {
         tick(&tasks);
         assert_eq!(fs::read(local.join("file")).unwrap(), b"changed");
         let mut tasks = tasks.into_inner().unwrap();
+        assert_eq!(tasks.logs().unwrap()[0].label, "自动同步 · test");
         tasks.items.get_mut(&id).unwrap().due = Instant::now();
         let work = tasks.next().unwrap();
         assert!(tasks.list()[0].message.starts_with("已用 "));
         tasks.all("pause");
         let result = work.run(|_| {});
         assert!(result.is_err());
-        tasks.finish(id, result);
+        tasks.finish(id, Action::Background, result);
         assert!(!tasks.list()[0].message.starts_with("已用 "));
         drop(tasks);
         let mut tasks = Tasks::open(data).unwrap();

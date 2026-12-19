@@ -12,7 +12,8 @@ const taskPolicy = '双端修改不同时，对端版本保留原名，本机版
 let lastTasks = '';
 let refreshVersion = 0;
 let initialLoad = true;
-let viewedId = null;
+let selectedTask = null;
+let editing = false;
 
 function readJob() {
   return { mode: mode(), local: byId('local').value, other: byId('other').value,
@@ -27,6 +28,57 @@ function describe(bytes) {
 function status(message, error = false) {
   byId('status').textContent = message;
   byId('status').classList.toggle('error', error);
+}
+
+function setupTheme() {
+  const select = byId('theme');
+  const system = matchMedia('(prefers-color-scheme: dark)');
+  function applyColors() {
+    const preferred = system.matches ? 'dark' : 'light';
+    document.documentElement.dataset.theme = select.value === 'system' ? preferred : select.value;
+  }
+  function applyWindowTheme() {
+    const theme = select.value === 'system' ? null : select.value;
+    invoke('set_theme', { theme }).catch(error => status(String(error), true));
+  }
+  try {
+    const saved = localStorage.getItem('theme');
+    if (saved === 'light' || saved === 'dark') select.value = saved;
+  } catch (error) { status(String(error), true); }
+  applyColors();
+  if (select.value !== 'system') applyWindowTheme();
+  system.addEventListener('change', applyColors);
+  select.onchange = () => {
+    applyColors();
+    applyWindowTheme();
+    try {
+      localStorage.setItem('theme', select.value);
+    } catch (error) { status(`配色偏好保存失败：${error}`, true); }
+  };
+}
+
+async function refreshLog() {
+  const rows = byId('logRows');
+  byId('refreshLog').disabled = true;
+  try {
+    const entries = await invoke('sync_log');
+    rows.replaceChildren(...entries.map(entry => {
+      const row = document.createElement('article');
+      const title = document.createElement('div');
+      const time = node('small', new Date(entry.time * 1000).toLocaleString());
+      const label = node('strong', `${entry.failed ? '失败' : '完成'} · ${entry.label}`);
+      if (entry.failed) label.className = 'error';
+      title.append(time, label);
+      row.append(title, node('p', entry.message));
+      return row;
+    }));
+    if (!entries.length) rows.append(node('p', '暂无同步日志'));
+    rows.scrollTop = 0;
+  } catch (error) {
+    rows.replaceChildren(node('p', `读取日志失败：${error}`));
+  } finally {
+    byId('refreshLog').disabled = false;
+  }
 }
 
 function showMore() {
@@ -67,15 +119,22 @@ function invalidate() {
 }
 
 function changeMode() {
-  const viewing = viewedId !== null;
+  const viewing = selectedTask !== null && !editing;
   const offline = mode() === 'local' || (both() && byId('peer').value === 'local');
   const download = mode() === 'download';
   byId('taskOptions').hidden = byId('taskPanel').hidden = !both();
   byId('oneWay').hidden = byId('copy').hidden = both();
+  for (const radio of byId('job').elements.mode) radio.disabled = editing;
   for (const input of byId('taskOptions').querySelectorAll('input,select')) input.disabled = viewing || !both();
   for (const input of byId('settings').querySelectorAll('.path input, .path button')) input.disabled = viewing;
   byId('taskName').required = byId('interval').required = both();
-  byId('scan').textContent = viewing ? '新建任务' : both() ? '保存任务' : '预览差异';
+  byId('auditHours').parentElement.hidden = offline;
+  byId('auditHours').disabled = viewing || offline || !both();
+  byId('auditHours').required = both() && !offline;
+  byId('watch').parentElement.hidden = !offline;
+  byId('useDevice').hidden = viewing || !byId('device').defaultValue;
+  byId('cancelEdit').hidden = !editing;
+  byId('scan').textContent = both() ? '保存任务' : '预览差异';
   byId('connection').hidden = offline;
   for (const input of byId('connection').querySelectorAll('input')) input.disabled = viewing || offline;
   byId('pickOther').hidden = !offline;
@@ -87,22 +146,35 @@ function changeMode() {
   if (both()) {
     byId('localLabel').textContent = '本机目录';
     byId('otherLabel').textContent = offline ? '对端目录' : 'NAS 目录';
-    byId('hint').textContent = viewing ? '已保存的任务配置（只读）。在下方任务列表中查看其他配置或执行同步。' :
-      '新建任务 · ' + (offline ? '' : '多台电脑请填写同一 NAS 目录，各自选本机目录。rsync 通过 SSH 传输，自动同步需免交互认证。') + '默认恢复误删；各端请使用相同的删除策略。';
+    if (viewing) {
+      byId('scan').textContent = '新建任务';
+      byId('hint').textContent = '已保存的任务配置。可在任务卡片中修改配置，自动同步中的任务请先暂停。';
+    } else if (editing) {
+      byId('scan').textContent = '保存修改';
+      byId('hint').textContent = `正在修改「${selectedTask.job.name}」· 保存后原预览将失效。`;
+    } else {
+      byId('hint').textContent = '默认恢复误删，各端请使用相同的删除策略。';
+    }
+    if (!offline) byId('hint').textContent += ' 预览和同步时会通过 SSH 自动安装、更新并启动 NAS Agent。自动同步需配置免交互认证。';
   }
   invalidate();
 }
 
-function showTask(task) {
+function showTask(task, edit = false) {
   const job = task?.job;
-  viewedId = task?.id ?? null;
+  selectedTask = task ?? null;
+  editing = edit;
+  for (const button of byId('tasks').querySelectorAll('button')) {
+    button.disabled = lockAction(button.closest('article').dataset.id, button.dataset.action);
+  }
   byId('taskName').value = job?.name ?? '';
+  byId('device').value = job?.device ?? byId('device').defaultValue;
   byId('interval').value = job?.minutes ?? byId('interval').defaultValue;
+  byId('auditHours').value = job?.audit_hours ?? byId('auditHours').defaultValue;
   byId('watch').checked = job?.watch ?? false;
   byId('propagate').checked = job?.delete_propagation ?? false;
   byId('local').value = job?.local ?? '';
   if (job) {
-    byId('device').value = job.device;
     byId('peer').value = job.nas ? 'nas' : 'local';
     if (job.nas) {
       for (const field of ['host', 'user', 'port']) byId(field).value = job[field];
@@ -110,6 +182,19 @@ function showTask(task) {
   }
   changeMode();
   byId('other').value = job?.other ?? '';
+}
+
+function lockAction(id, action) {
+  return editing && (String(selectedTask.id) === id || action === 'view' || action === 'edit');
+}
+
+async function loadDeviceName() {
+  try {
+    const device = await invoke('device_name');
+    byId('device').defaultValue = device;
+    if (!selectedTask && !byId('device').value) byId('device').value = device;
+    byId('useDevice').hidden = !!selectedTask && !editing;
+  } catch (error) { status(String(error), true); }
 }
 
 function ask(title, text) {
@@ -134,23 +219,39 @@ function paths(job) {
 
 async function saveTask() {
   const job = { ...readJob(), name: byId('taskName').value.trim(), device: byId('device').value.trim(), nas: byId('peer').value === 'nas',
-    watch: byId('watch').checked, delete_propagation: byId('propagate').checked, minutes: Number(byId('interval').value) };
-  if (job.delete_propagation && !await ask('开启删除传播？', `${paths(job)}\n单端删除会让对端未修改的文件从原路径消失，转入隐藏的 .hoping-sync-trash 目录。`)) return;
+    watch: byId('peer').value === 'nas' || byId('watch').checked, delete_propagation: byId('propagate').checked,
+    minutes: Number(byId('interval').value), audit_hours: byId('peer').value === 'nas' ? Number(byId('auditHours').value) : 24 };
+  const previous = selectedTask?.job;
+  const endpoints = ['local', 'other', 'nas'];
+  if (job.nas) endpoints.push('host', 'user', 'port');
+  const moved = previous && endpoints.some(field => job[field] !== previous[field]);
+  if (moved && selectedTask.initialized) {
+    const detail = `${paths(previous)}\n改为\n${paths(job)}\n保存会清除原同步基线。请重新预览并手动同步一次，再开启自动同步。`;
+    if (!await ask('更改同步位置？', detail)) return;
+  }
+  if (job.delete_propagation && (moved || !previous?.delete_propagation)) {
+    const detail = `${paths(job)}\n单端删除会让对端未修改的文件从原路径消失，转入隐藏的 .hoping-sync-trash 目录。`;
+    if (!await ask('开启删除传播？', detail)) return;
+  }
   byId('settings').disabled = true;
+  byId('tasks').inert = true;
   try {
-    const id = await invoke('save_task', { job });
+    const id = await invoke('save_task', { id: selectedTask?.id ?? null, job });
     await refreshTasks(id);
-    status('任务已保存，尚未同步。点击任务下方的「预览差异」核对操作。');
-    byId('tasks').lastElementChild?.scrollIntoView({ block: 'nearest' });
+    status(previous ? '任务配置已更新。可点击「预览差异」核对操作。' : '任务已保存，尚未同步。点击任务下方的「预览差异」核对操作。');
+    byId('tasks').querySelector(`[data-id="${id}"]`)?.scrollIntoView({ block: 'nearest' });
   } catch (error) { status(String(error), true); }
-  finally { byId('settings').disabled = false; }
+  finally {
+    byId('settings').disabled = false;
+    byId('tasks').inert = false;
+  }
 }
 
 async function taskAction(task, action, title) {
   const { job, id, report } = task;
   let note = '';
   if (action === 'sync') note = `执行全部预览操作（包括未展示的路径）。\n${reportText(report)}\n${taskPolicy}`;
-  if (action === 'start') note = `每 ${job.minutes} 分钟自动同步，${job.watch ? '同时监听本机变化，' : ''}以后无需逐次确认。关闭窗口仍会运行，重新打开应用后继续。`;
+  if (action === 'start') note = `每 ${job.minutes} 分钟自动同步，${job.nas || job.watch ? '同时监听本机变化，' : ''}以后无需逐次确认。关闭窗口仍会运行，重新打开应用后继续。`;
   if (action === 'remove') note = '仅移除任务、同步基线和记录，不删除两端文件。';
   if (note && !await ask(title, `${job.name}\n${paths(job)}\n${note}\n${job.delete_propagation && action !== 'remove' ? '已开启删除传播，文件可能移入回收目录。' : ''}`)) return;
   try {
@@ -170,7 +271,8 @@ function taskRow(task) {
   const { job, report, busy, enabled, previewed, initialized } = task;
   const row = document.createElement('article');
   row.dataset.id = task.id;
-  row.append(node('h2', `${job.name} · ${enabled ? '自动同步中' : '手动'} · 每 ${job.minutes} 分钟${job.watch ? ' + 监听' : ''} · ${job.delete_propagation ? '传播删除' : '删除保护'}`),
+  const discovery = job.nas ? ' + 双端监听' : job.watch ? ' + 监听' : '';
+  row.append(node('h2', `${job.name} · ${enabled ? '自动同步中' : '手动'} · 每 ${job.minutes} 分钟${discovery} · ${job.delete_propagation ? '传播删除' : '删除保护'}`),
     node('small', `${job.device} · ${paths(job)}`), node('p', busy ? task.message : `${new Date(task.updated * 1000).toLocaleString()} · ${task.message}`));
   if (!busy && report) {
     row.append(node('strong', reportText(report)));
@@ -186,10 +288,11 @@ function taskRow(task) {
   function button(label, action, primary = false) {
     const control = node('button', label);
     control.dataset.action = action;
+    control.disabled = lockAction(row.dataset.id, action);
     if (primary) control.className = 'primary';
     control.onclick = () => {
-      if (action !== 'view') return taskAction(task, action, label);
-      showTask(task);
+      if (action !== 'view' && action !== 'edit') return taskAction(task, action, label);
+      showTask(task, action === 'edit');
       byId('taskOptions').scrollIntoView({ block: 'nearest' });
     };
     actions.append(control);
@@ -204,6 +307,7 @@ function taskRow(task) {
       button('确认并立即同步', 'sync', true);
       button('取消预览', 'pause');
     } else if (initialized) button('启动自动同步', 'start');
+    button('修改配置', 'edit');
     button('移除任务', 'remove');
   }
   button('查看配置', 'view');
@@ -220,7 +324,7 @@ async function refreshTasks(savedId = null) {
     const serialized = JSON.stringify(tasks.map(task => task.busy ? { ...task, message: null, report: null } : task));
     if (savedId !== null) showTask(tasks.find(task => task.id === savedId));
     else if (initialLoad && tasks.length) showTask(tasks.at(-1));
-    else if (viewedId !== null && !tasks.some(task => task.id === viewedId)) showTask(null);
+    else if (selectedTask && !tasks.some(task => task.id === selectedTask.id)) showTask(null);
     initialLoad = false;
     if (serialized === lastTasks) {
       for (const task of tasks) {
@@ -288,17 +392,23 @@ async function run(copy) {
 
 byId('job').oninput = event => {
   initialLoad = false;
-  if (event.target.name === 'mode' && viewedId !== null) showTask(null);
+  if (event.target.name === 'mode' && selectedTask) showTask(null);
   else if (event.target.name === 'mode' || event.target.id === 'peer') changeMode();
   else invalidate();
   if (event.target.name === 'mode' && both()) refreshTasks();
 };
 byId('pickLocal').onclick = () => pick('local');
 byId('pickOther').onclick = () => pick('other');
+byId('useDevice').onclick = () => {
+  initialLoad = false;
+  byId('device').value = byId('device').defaultValue;
+  invalidate();
+};
+byId('cancelEdit').onclick = () => showTask(selectedTask);
 byId('job').onsubmit = event => {
   event.preventDefault();
   if (!both()) run(false);
-  else if (viewedId !== null) showTask(null);
+  else if (selectedTask && !editing) showTask(null);
   else saveTask();
 };
 byId('filter').oninput = render;
@@ -312,5 +422,13 @@ byId('copy').onclick = () => {
   byId('confirm').showModal();
 };
 byId('confirm').onclose = () => { if (byId('confirm').returnValue === 'yes') run(true); };
+byId('showLog').onclick = () => {
+  byId('history').showModal();
+  refreshLog();
+};
+byId('refreshLog').onclick = refreshLog;
+byId('history').onclose = () => byId('logRows').replaceChildren();
 changeMode();
+setupTheme();
+loadDeviceName();
 refreshTasks();

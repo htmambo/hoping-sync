@@ -1,6 +1,14 @@
+[workspace]
+members = ["agent"]
+default-members = ["."]
+resolver = "2"
+
+[workspace.package]
+version = "0.3.0"
+
 [package]
 name = "hoping-sync"
-version = "0.3.0"
+version.workspace = true
 edition = "2021"
 build = "build.rs"
 
@@ -12,6 +20,7 @@ ui-smoke = []
 tauri-build = "2"
 
 [dependencies]
+hoping-sync-agent = { path = "agent" }
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"

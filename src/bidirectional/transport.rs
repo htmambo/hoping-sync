@@ -3,6 +3,7 @@ use super::{
     SyncJob,
 };
 use crate::platform;
+use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Read, Seek, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -13,6 +14,146 @@ use std::{
 use tempfile::{NamedTempFile, TempDir};
 
 const HELPER: &str = include_str!("endpoint.sh");
+const AGENTS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/agents.rs"));
+
+fn agent_cursor(text: &str) -> Result<(&str, u64)> {
+    text.split_once(':')
+        .filter(|(epoch, _)| epoch.len() == 32 && epoch.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|(epoch, seq)| Some((epoch, seq.parse().ok()?)))
+        .ok_or_else(|| "NAS Agent 返回了无效的变更序号".into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn test_endpoint(temp: &TempDir) -> Command {
+    let mut command = Command::new("/usr/bin/bash");
+    let fixture = HELPER.replace("$HOME/.local/bin", "$TEST_BIN");
+    command
+        .args(["-c", &fixture])
+        .env("TEST_BIN", temp.path().join("bin"))
+        .env("XDG_STATE_HOME", temp.path().join("state"));
+    command
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn agent_install_upgrade_restart_and_independent_incremental_queries() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let temp = tempfile::tempdir().unwrap();
+    let hub = temp.path().join("测试 hub");
+    let agent = temp.path().join("bin/hoping-sync-agent");
+    fs::create_dir_all(hub.join("old")).unwrap();
+    fs::write(hub.join("old/item"), "hello").unwrap();
+    fs::write(hub.join("another"), "one").unwrap();
+    let query = |previous: Option<&Snapshot>| -> Result<(Snapshot, bool, usize)> {
+        let cancel = AtomicBool::new(false);
+        let mut discard = |_| {};
+        let mut scan = ScanProgress::new(&cancel, false, &mut discard);
+        if let Some(base) = previous {
+            scan.cursor = &base.cursor;
+        }
+        let mut peer = Remote::start(
+            test_endpoint(&temp),
+            hub.to_str().unwrap(),
+            String::new(),
+            None,
+            String::new(),
+            previous.map(|p| p.identity.as_str()),
+            &mut scan,
+        )?;
+        let snapshot = peer.snapshot(previous, &mut scan)?;
+        Ok((snapshot, scan.remote_delta, scan.entries))
+    };
+    let (first, delta, count) = query(None).unwrap();
+    assert!(!delta && count == 3);
+    assert!(agent.exists());
+    let (idle, delta, count) = query(Some(&first)).unwrap();
+    assert!(delta && count == 0);
+    assert_eq!(idle.cursor, first.cursor);
+    let cancel = AtomicBool::new(false);
+    let mut discard = |_| {};
+    let mut scan = ScanProgress::new(&cancel, false, &mut discard);
+    scan.cursor = &first.cursor;
+    let mut peer = Remote::start(
+        test_endpoint(&temp),
+        hub.to_str().unwrap(),
+        String::new(),
+        None,
+        String::new(),
+        Some(&first.identity),
+        &mut scan,
+    )
+    .unwrap();
+    assert!(peer.idle(scan.remote_delta, scan.cursor).unwrap());
+    drop(peer);
+    fs::rename(hub.join("old"), hub.join("new")).unwrap();
+    fs::write(hub.join("another"), "two").unwrap();
+    let mut updated = first.clone();
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(20));
+        let (snapshot, delta, _) = query(Some(&first)).unwrap();
+        assert!(delta);
+        updated = snapshot;
+        if updated.files.contains_key("new/item")
+            && updated.files["another"] != first.files["another"]
+        {
+            break;
+        }
+    }
+    assert_ne!(updated.files["another"], first.files["another"]);
+    assert!(!updated.files.contains_key("old/item"));
+    assert_eq!(updated.files["new/item"], first.files["old/item"]);
+    assert_eq!(query(Some(&first)).unwrap().0, updated);
+    fs::remove_file(hub.join("new/item")).unwrap();
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(20));
+        let (snapshot, delta, _) = query(Some(&updated)).unwrap();
+        assert!(delta);
+        if !snapshot.files.contains_key("new/item") {
+            updated = snapshot;
+            break;
+        }
+    }
+    assert!(!updated.files.contains_key("new/item"));
+    // Replace the executable while its watcher is still live, simulating an upgrade.
+    let replace = |version: &str, protocol: &str| {
+        let script = temp.path().join("version");
+        fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'hoping-sync-agent {version} {protocol}'; else exec \"$TEST_BIN/saved\" \"$@\"; fi\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(script, &agent).unwrap();
+    };
+    replace("0.0.1", "1");
+    let old = fs::read(&agent).unwrap();
+    let mut child = test_endpoint(&temp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write!(
+        child.stdin.take().unwrap(),
+        "{}\0{}\01\0-\03\0{}\0bad",
+        hub.display(),
+        env!("CARGO_PKG_VERSION"),
+        "0".repeat(64)
+    )
+    .unwrap();
+    let failed = child.wait_with_output().unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("校验失败"));
+    assert_eq!(fs::read(&agent).unwrap(), old);
+    let (restarted, delta, _) = query(Some(&updated)).unwrap();
+    assert!(!delta);
+    assert_ne!(restarted.cursor, updated.cursor);
+    assert_eq!(updated, restarted);
+    fs::copy(&agent, agent.with_file_name("saved")).unwrap();
+    replace("99.0.0", "1");
+    let newer = fs::read(&agent).unwrap();
+    assert_eq!(query(Some(&restarted)).unwrap().0, restarted);
+    assert_eq!(fs::read(&agent).unwrap(), newer);
+    replace("99.0.0", "99");
+    assert!(query(None).unwrap_err().contains("协议不兼容"));
+    assert!(fs::read_to_string(&agent).unwrap().contains("99.0.0 99"));
+}
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
@@ -33,10 +174,8 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
     let (mut local, before) =
         Peer::open(client.to_str().unwrap(), None, false, None, &mut scan).unwrap();
     scan.begin("NAS", hub.to_str().unwrap());
-    let mut command = Command::new("/usr/bin/bash");
-    command.args(["-c", HELPER]);
-    let (remote, snapshot) = Remote::start(
-        command,
+    let mut remote = Remote::start(
+        test_endpoint(&temp),
         hub.to_str().unwrap(),
         format!("env:{}/", hub.display()),
         None,
@@ -45,6 +184,7 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
         &mut scan,
     )
     .unwrap();
+    let snapshot = remote.snapshot(None, &mut scan).unwrap();
     assert!(messages
         .iter()
         .any(|message| message.contains("NAS · 第 1 项\n")));
@@ -82,6 +222,8 @@ pub(super) struct Remote {
     root: String,
     _socket: Option<TempDir>,
     shell: String,
+    identity: String,
+    cursor: String,
 }
 
 impl Drop for Remote {
@@ -108,6 +250,21 @@ impl Peer {
             let (peer, snapshot) = Local::open(path, previous, scan)?;
             return Ok((Self::Local(peer), snapshot));
         };
+        let mut remote =
+            Remote::connect(job, background, previous.map(|s| s.identity.as_str()), scan)?;
+        let snapshot = remote.snapshot(previous, scan)?;
+        Ok((Self::Nas(remote), snapshot))
+    }
+}
+
+impl Remote {
+    pub(super) fn connect(
+        job: &SyncJob,
+        background: bool,
+        identity: Option<&str>,
+        scan: &mut ScanProgress<'_>,
+    ) -> Result<Self> {
+        let path = &job.other;
         let path = path.trim_end_matches('/');
         if path.is_empty() || path.chars().any(char::is_control) {
             return Err("无效同步目录".into());
@@ -137,10 +294,11 @@ impl Peer {
             "/usr/bin/bash --noprofile --norc -c '{}'",
             HELPER.replace('\'', "'\\''")
         ));
-        let (remote, snapshot) = Remote::start(command, path, root, socket, shell, previous, scan)?;
-        Ok((Self::Nas(remote), snapshot))
+        Self::start(command, path, root, socket, shell, identity, scan)
     }
+}
 
+impl Peer {
     pub(super) fn verify(&mut self, path: &str, hash: &str) -> Result<()> {
         match self {
             Self::Local(peer) => peer.verify(path, hash),
@@ -202,15 +360,53 @@ impl Peer {
 }
 
 impl Remote {
+    fn ensure_agent(&mut self, scan: &mut ScanProgress<'_>) -> Result<()> {
+        let version = env!("CARGO_PKG_VERSION");
+        (scan.report)(format!("NAS · 检查 Agent {version}"));
+        let mut status = self.request(&[version, hoping_sync_agent::PROTOCOL, scan.cursor])?;
+        if status == "install" {
+            let arch = self.field()?;
+            let old = self.field()?;
+            let (_, bytes) = AGENTS
+                .iter()
+                .find(|(target, _)| *target == arch)
+                .ok_or_else(|| {
+                    format!("当前客户端未内置 Linux {arch} 的 NAS Agent，请使用包含该架构的客户端")
+                })?;
+            let action = if old == "missing" {
+                "安装".into()
+            } else {
+                format!("升级 {old} →")
+            };
+            (scan.report)(format!("NAS · {action} Agent {version} ({arch})"));
+            let checksum = super::hex_digest(&Sha256::digest(bytes));
+            self.send(&[&bytes.len().to_string(), &checksum])?;
+            for chunk in bytes.chunks(65536) {
+                check(scan.cancel)?;
+                self.input
+                    .as_mut()
+                    .unwrap()
+                    .write_all(chunk)
+                    .map_err(|_| self.failure())?;
+            }
+            status = self.field()?;
+        }
+        if status != "ready" {
+            return Err("NAS Agent 安装响应异常".into());
+        }
+        (scan.report)("NAS · 正在确认目录监听状态".into());
+        Ok(())
+    }
+
     fn start(
         mut command: Command,
         path: &str,
         root: String,
         socket: Option<TempDir>,
         shell: String,
-        previous: Option<&Snapshot>,
+        previous: Option<&str>,
         scan: &mut ScanProgress<'_>,
-    ) -> Result<(Self, Snapshot)> {
+    ) -> Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -224,20 +420,68 @@ impl Remote {
             root,
             _socket: socket,
             shell,
+            identity: String::new(),
+            cursor: String::new(),
         };
         let identity = peer
             .request(&[path])
             .map_err(|err| format!("{path}：{err}"))?;
-        if previous.is_some_and(|old| old.identity != identity) {
+        if previous.is_some_and(|old| old != identity) {
             return Err("同步目录标识已改变，请检查挂载，确认后重建任务".into());
         }
-        let mut snapshot = Snapshot {
-            identity,
-            ..Default::default()
+        peer.identity = identity;
+        peer.ensure_agent(scan)?;
+        peer.cursor = peer.field()?;
+        let mode = peer.field()?;
+        let (epoch, latest) = agent_cursor(&peer.cursor)?;
+        match mode.as_str() {
+            "full" => scan.remote_delta = false,
+            "delta" if scan.cursor != "-" => {
+                let (old_epoch, since) = agent_cursor(scan.cursor)?;
+                if epoch != old_epoch || since > latest {
+                    return Err("NAS Agent 变更序号不连续".into());
+                }
+                scan.remote_delta = true;
+            }
+            _ => return Err("NAS Agent 响应异常，请检查版本".into()),
         };
+        Ok(peer)
+    }
+
+    pub(super) fn idle(&mut self, delta: bool, cursor: &str) -> Result<bool> {
+        if !delta || cursor != self.cursor {
+            return Ok(false);
+        }
+        if self.field()? != "end" {
+            return Err("NAS Agent 返回了序号以外的变更".into());
+        }
+        Ok(true)
+    }
+
+    pub(super) fn snapshot(
+        &mut self,
+        previous: Option<&Snapshot>,
+        scan: &mut ScanProgress<'_>,
+    ) -> Result<Snapshot> {
+        let peer = self;
+        let mut snapshot = if scan.remote_delta {
+            previous.ok_or("增量同步缺少原始基线")?.clone()
+        } else {
+            Snapshot {
+                identity: peer.identity.clone(),
+                last_full: scan.now,
+                ..Default::default()
+            }
+        };
+        snapshot.cursor = peer.cursor.clone();
         let mut pending = Vec::new();
         let mut bytes = 0u64;
-        (scan.report)(format!("{} · NAS · 读取目录\n{path}", scan.phase));
+        let mode = if scan.remote_delta {
+            "查询变更"
+        } else {
+            "完整核对"
+        };
+        (scan.report)(format!("{} · NAS · {mode}\n{}", scan.phase, peer.root));
         loop {
             check(scan.cancel)?;
             let kind = peer.field()?;
@@ -245,18 +489,27 @@ impl Remote {
                 break;
             }
             let name = peer.field()?;
-            let device = peer.field()?;
-            let size = peer.field()?.parse::<u64>().map_err(|_| "无效文件大小")?;
-            let stamp = peer.field()?;
-            if !snapshot.identity.starts_with(&format!("{device}:"))
-                || name.chars().any(char::is_control)
+            if name.chars().any(char::is_control)
                 || name
                     .split('/')
                     .any(|part| part.is_empty() || part.starts_with('.'))
             {
+                return Err(format!("拒绝特殊路径：{name}"));
+            }
+            if kind == "reset" && scan.remote_delta {
+                snapshot.reset_path(&name);
+                continue;
+            }
+            let device = peer.field()?;
+            let size = peer.field()?.parse::<u64>().map_err(|_| "无效文件大小")?;
+            let stamp = peer.field()?;
+            if !snapshot.identity.starts_with(&format!("{device}:")) {
                 return Err(format!("拒绝跨设备或特殊路径：{name}"));
             }
             scan.entry(&name);
+            if scan.remote_delta {
+                snapshot.add_parents(&name);
+            }
             match kind.as_str() {
                 "d" => {
                     snapshot.folders.insert(name);
@@ -312,7 +565,7 @@ impl Remote {
                 return Err("未完成文件校验".into());
             }
         }
-        Ok((peer, snapshot))
+        Ok(snapshot)
     }
 
     fn failure(&mut self) -> String {

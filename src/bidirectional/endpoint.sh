@@ -15,7 +15,58 @@ identity=$(stat -c '%d:%i' .)
 reply "$identity"
 unbuffered=()
 if command -v stdbuf >/dev/null; then unbuffered=(stdbuf -o0); fi
-find . -xdev -mindepth 1 -name '.*' -prune -o -printf '%y\0%P\0%D\0%s\0%i:%T@:%C@\0'
+field version
+field protocol
+field cursor
+[[ $(uname -s) == Linux ]] || fail 'NAS Agent 需要 Linux'
+bin="$HOME/.local/bin"
+agent="$bin/hoping-sync-agent"
+state=${XDG_STATE_HOME:-"$HOME/.local/state"}/hoping-sync-agent
+for directory in "$bin" "$state"; do
+    directory=$(realpath -m -- "$directory")
+    if [[ $root == "$directory" || $root == "$directory/"* || $directory == "$root/"* ]]; then
+        fail '同步目录与 NAS Agent 的安装或状态目录重叠'
+    fi
+done
+mkdir -p -- "$bin"
+exec 8>> "$bin/.hoping-sync-agent.lock"
+flock -w 60 8 || fail '另一客户端正在更新 NAS Agent，请稍后重试'
+[[ ! -L $agent ]] || fail 'Agent 安装路径不能是符号链接'
+install=missing
+if [[ -e $agent ]]; then
+    [[ -f $agent && -x $agent ]] || fail 'NAS Agent 无法执行，请检查安装路径和权限'
+    info=$("$agent" --version) || fail '无法读取已安装的 NAS Agent 版本'
+    [[ $info =~ ^hoping-sync-agent\ ([0-9]+\.[0-9]+\.[0-9]+)\ ([0-9]+)$ ]] || fail '无法识别现有 NAS Agent，已停止安装'
+    installed=${BASH_REMATCH[1]}
+    api=${BASH_REMATCH[2]}
+    if [[ $installed == "$version" || $(printf '%s\n' "$version" "$installed" | sort -V | tail -1) == "$installed" ]]; then
+        [[ $api == "$protocol" ]] || fail "NAS Agent $installed 协议不兼容，请更新客户端"
+        install=''
+    else
+        install=$installed
+    fi
+fi
+if [[ -n $install ]]; then
+    reply install "$(uname -m)" "$install"
+    field size
+    field checksum
+    [[ $size =~ ^[1-9][0-9]*$ && $checksum =~ ^[0-9a-f]{64}$ ]] || fail '无效的 Agent 安装包信息'
+    package=$(mktemp -- "$bin/.hoping-sync-agent.XXXXXXXXXXXX")
+    trap 'rm -f -- "$package"' EXIT
+    head -c "$size" > "$package"
+    digest=$(sha256sum < "$package")
+    [[ $(stat -c '%s' -- "$package") == "$size" && ${digest:0:64} == "$checksum" ]] || fail 'Agent 安装包校验失败'
+    chmod 700 -- "$package"
+    [[ $("$package" --version) == "hoping-sync-agent $version $protocol" ]] || fail 'Agent 版本不符或 NAS 系统无法运行该安装包'
+    mv -T -- "$package" "$agent"
+    trap - EXIT
+fi
+# Pin the checked executable across concurrent upgrades on other sync roots.
+exec 7< "$agent"
+exec 8>&-
+reply ready
+/proc/self/fd/7 changes "$root" "$cursor" 9<&-
+exec 7<&-
 reply end
 
 verify_root() {

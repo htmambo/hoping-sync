@@ -8,7 +8,7 @@ mod tasks;
 use bidirectional::SyncJob;
 use std::{sync::Mutex, thread, time::Duration};
 use sync::{Job, Plan, Summary};
-use tasks::{Status, Tasks};
+use tasks::{LogEntry, Status, Tasks};
 use tauri::{
     ipc::Channel,
     menu::{Menu, MenuItem},
@@ -36,17 +36,37 @@ async fn folder(app: tauri::AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
-async fn preview(job: Job, session: State<'_, Session>) -> Result<Summary, String> {
+fn set_theme(window: tauri::WebviewWindow, theme: Option<tauri::Theme>) -> Result<(), String> {
+    window.set_theme(theme).map_err(|err| err.to_string())
+}
+
+#[tauri::command]
+async fn sync_log(tasks: State<'_, Mutex<Tasks>>) -> Result<Vec<LogEntry>, String> {
+    tasks.lock().unwrap().logs()
+}
+
+#[tauri::command]
+async fn preview(
+    job: Job,
+    session: State<'_, Session>,
+    tasks: State<'_, Mutex<Tasks>>,
+) -> Result<Summary, String> {
     let _operation = session
         .operation
         .try_lock()
         .map_err(|_| "另一个任务正在运行")?;
     let mut slot = session.plan.try_lock().map_err(|_| "另一个任务正在运行")?;
     *slot = None;
-    let plan = Plan::preview(job)?;
-    let summary = plan.summary();
-    *slot = Some(plan);
-    Ok(summary)
+    let label = format!("单向预览 · {}", job.tray_label());
+    let result = Plan::preview(job).map(|plan| {
+        let summary = plan.summary();
+        *slot = Some(plan);
+        summary
+    });
+    tasks.lock().unwrap().record(&label, &result, |summary| {
+        format!("待新增 {} 个文件", summary.count)
+    });
+    result
 }
 
 #[tauri::command]
@@ -70,16 +90,29 @@ async fn transfer(
             let _ = progress.send(summary);
         }
     });
-    tasks.lock().unwrap().manual = None;
+    let mut tasks = tasks.lock().unwrap();
+    tasks.manual = None;
+    tasks.record(&label, &result, |summary| {
+        format!("已新增 {} 个文件", summary.count)
+    });
     result
 }
 
 #[tauri::command]
-async fn save_task(mut job: SyncJob, tasks: State<'_, Mutex<Tasks>>) -> Result<i64, String> {
+fn device_name() -> String {
+    bidirectional::device_name()
+}
+
+#[tauri::command]
+async fn save_task(
+    id: Option<i64>,
+    mut job: SyncJob,
+    tasks: State<'_, Mutex<Tasks>>,
+) -> Result<i64, String> {
     if job.device.is_empty() {
         job.device = bidirectional::device_name();
     }
-    tasks.lock().unwrap().save(job)
+    tasks.lock().unwrap().save(id, job)
 }
 
 #[tauri::command]
@@ -220,8 +253,11 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             folder,
+            set_theme,
+            sync_log,
             preview,
             transfer,
+            device_name,
             save_task,
             task_action,
             list_tasks

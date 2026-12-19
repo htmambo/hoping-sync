@@ -29,13 +29,13 @@ fn error(err: impl std::fmt::Display) -> String {
 }
 
 #[cfg(unix)]
-fn identity(meta: &Metadata) -> Result<String> {
+pub(super) fn identity(meta: &Metadata) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
     Ok(format!("{}:{}", meta.dev(), meta.ino()))
 }
 
 #[cfg(windows)]
-fn identity(meta: &Metadata) -> Result<String> {
+pub(super) fn identity(meta: &Metadata) -> Result<String> {
     use std::os::windows::fs::MetadataExt;
     Ok(format!("win:{}", meta.creation_time()))
 }
@@ -71,12 +71,7 @@ fn hash(path: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> Resu
         digest.update(&buffer[..count]);
         progress(count as u64);
     }
-    use std::fmt::Write as _;
-    let mut output = String::with_capacity(64);
-    for byte in digest.finalize() {
-        write!(output, "{byte:02x}").unwrap();
-    }
-    Ok(output)
+    Ok(super::hex_digest(&digest.finalize()))
 }
 
 fn checked(path: &Path, expected: &str) -> Result<()> {
@@ -130,64 +125,90 @@ impl Local {
         if previous.is_some_and(|old| old.identity != id) {
             return Err("本机目录标识已变化，请检查挂载".into());
         }
-        let mut snapshot = Snapshot {
-            identity: id.clone(),
-            ..Default::default()
-        };
+        let mut snapshot;
+        let mut roots = Vec::new();
+        if let (Some(changes), Some(old)) = (scan.local_changes, previous) {
+            snapshot = old.clone();
+            for name in changes.roots() {
+                check(scan.cancel)?;
+                snapshot.reset_path(name);
+                let path = root.join(name);
+                match path.symlink_metadata() {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(error(err)),
+                    Ok(_) => (),
+                }
+                if dunce::canonicalize(&path).map_err(error)? != path {
+                    return Err(format!("禁止符号链接：{name}"));
+                }
+                snapshot.add_parents(name);
+                roots.push(path);
+            }
+        } else {
+            snapshot = Snapshot {
+                identity: id.clone(),
+                ..Default::default()
+            };
+            roots.push(root.clone());
+        }
         let mut files = 0;
         let mut bytes = 0u64;
-        for entry in WalkDir::new(&root)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|entry| {
-                entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
-            })
-        {
-            check(scan.cancel)?;
-            let entry = entry.map_err(error)?;
-            if entry.depth() == 0 {
-                continue;
-            }
-            let path = entry.path();
-            let name = path
-                .strip_prefix(&root)
-                .map_err(error)?
-                .to_str()
-                .ok_or("文件名不是 UTF-8")?
-                .replace(std::path::MAIN_SEPARATOR, "/");
-            let info = entry.metadata().map_err(error)?;
-            #[cfg(unix)]
+        for start in roots {
+            for entry in WalkDir::new(start)
+                .follow_root_links(false)
+                .into_iter()
+                .filter_entry(|entry| {
+                    entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+                })
             {
-                use std::os::unix::fs::MetadataExt;
-                if info.dev() != meta.dev() {
-                    return Err(format!("禁止跨文件系统：{name}"));
+                check(scan.cancel)?;
+                let entry = entry.map_err(error)?;
+                if entry.path() == root {
+                    continue;
                 }
-            }
-            if dunce::canonicalize(path).map_err(error)? != path || entry.file_type().is_symlink() {
-                return Err(format!("禁止符号链接：{name}"));
-            }
-            scan.entry(&name);
-            if info.is_dir() {
-                snapshot.folders.insert(name);
-                continue;
-            }
-            if !info.is_file() {
-                return Err(format!("不是普通文件：{name}"));
-            }
-            let stamp = stamp(&info);
-            let size = info.len();
-            let cached = previous
-                .and_then(|old| old.files.get(&name))
-                .filter(|file| !stamp.is_empty() && file.stamp == stamp && file.size == size);
-            let hash = match cached {
-                Some(file) => file.hash.clone(),
-                None => {
-                    files += 1;
-                    bytes = bytes.saturating_add(size);
-                    String::new()
+                let path = entry.path();
+                let name = path
+                    .strip_prefix(&root)
+                    .map_err(error)?
+                    .to_str()
+                    .ok_or("文件名不是 UTF-8")?
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                let info = entry.metadata().map_err(error)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if info.dev() != meta.dev() {
+                        return Err(format!("禁止跨文件系统：{name}"));
+                    }
                 }
-            };
-            snapshot.files.insert(name, FileState { hash, size, stamp });
+                if dunce::canonicalize(path).map_err(error)? != path
+                    || entry.file_type().is_symlink()
+                {
+                    return Err(format!("禁止符号链接：{name}"));
+                }
+                scan.entry(&name);
+                if info.is_dir() {
+                    snapshot.folders.insert(name);
+                    continue;
+                }
+                if !info.is_file() {
+                    return Err(format!("不是普通文件：{name}"));
+                }
+                let stamp = stamp(&info);
+                let size = info.len();
+                let cached = previous
+                    .and_then(|old| old.files.get(&name))
+                    .filter(|file| !stamp.is_empty() && file.stamp == stamp && file.size == size);
+                let hash = match cached {
+                    Some(file) => file.hash.clone(),
+                    None => {
+                        files += 1;
+                        bytes = bytes.saturating_add(size);
+                        String::new()
+                    }
+                };
+                snapshot.files.insert(name, FileState { hash, size, stamp });
+            }
         }
         let mut digest = DigestProgress::new(files, bytes);
         let pending = snapshot

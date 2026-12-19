@@ -22,21 +22,40 @@ fn setup() -> (TempDir, PathBuf, PathBuf, SyncJob) {
         delete_propagation: false,
         watch: false,
         minutes: 5,
+        audit_hours: 24,
     };
     (root, left, right, job)
 }
 
 fn run(job: &SyncJob, old: Option<&Baseline>) -> (Baseline, Report) {
-    synchronize(
-        job,
-        old,
-        None,
-        false,
-        false,
-        &AtomicBool::new(false),
-        |_| {},
-    )
-    .unwrap()
+    synchronize(job, old, None, Run::Apply, &AtomicBool::new(false), |_| {}).unwrap()
+}
+
+#[test]
+fn local_incremental_scan_replaces_only_reported_subtrees() {
+    let (_temp, left, _, job) = setup();
+    fs::create_dir(left.join("data")).unwrap();
+    fs::write(left.join("data/document"), "test").unwrap();
+    fs::write(left.join("data-other"), "protected").unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut discard = |_| {};
+    let mut scan = ScanProgress::new(&cancel, false, &mut discard);
+    let (_, old) = Peer::open(&job.local, None, false, None, &mut scan).unwrap();
+    fs::rename(left.join("data"), left.join("renamed")).unwrap();
+    let mut changes = Changes::default();
+    changes
+        .paths
+        .extend(["data".into(), "renamed".into(), "renamed/document".into()]);
+    scan.begin("本机", &job.local);
+    scan.local_changes = Some(&changes);
+    let (_, next) = Peer::open(&job.local, None, true, Some(&old), &mut scan).unwrap();
+    assert_eq!(scan.entries, 2);
+    assert!(!next.folders.contains("data"));
+    assert_eq!(next.files["data-other"], old.files["data-other"]);
+    assert_eq!(next.files["renamed/document"], old.files["data/document"]);
+    scan.local_changes = None;
+    let (_, full) = Peer::open(&job.local, None, true, None, &mut scan).unwrap();
+    assert_eq!(next, full);
 }
 
 #[test]
@@ -65,8 +84,7 @@ fn both_directions_and_one_sided_edits() {
         &job,
         None,
         None,
-        false,
-        false,
+        Run::Apply,
         &AtomicBool::new(false),
         |phase| phases.push(phase),
     )
@@ -166,7 +184,7 @@ fn preview_never_writes_or_applies_changed_files() {
     fs::write(left.join("a"), "before").unwrap();
     let cancel = AtomicBool::new(false);
     let mut phases = Vec::new();
-    let (preview, _) = synchronize(&job, None, None, true, false, &cancel, |phase| {
+    let (preview, _) = synchronize(&job, None, None, Run::Preview, &cancel, |phase| {
         phases.push(phase)
     })
     .unwrap();
@@ -178,12 +196,12 @@ fn preview_never_writes_or_applies_changed_files() {
         .all(|phase| phase.starts_with("只读扫描中") || phase.starts_with("比对中")));
     assert!(!right.join("a").exists());
     fs::write(left.join("a"), "after").unwrap();
-    assert!(synchronize(&job, None, Some(&preview), false, false, &cancel, |_| {}).is_err());
+    assert!(synchronize(&job, None, Some(&preview), Run::Apply, &cancel, |_| {}).is_err());
     assert!(!right.join("a").exists());
     #[cfg(unix)]
     {
         symlink(&left, right.join("link")).unwrap();
-        assert!(synchronize(&job, None, None, false, false, &cancel, |_| {}).is_err());
+        assert!(synchronize(&job, None, None, Run::Apply, &cancel, |_| {}).is_err());
     }
     job.other = job.local.clone();
     assert!(job.validate(&root.path().join("data")).is_err());
@@ -198,11 +216,11 @@ fn directory_replacement_never_propagates_a_deletion() {
     fs::remove_file(left.join("same")).unwrap();
     fs::create_dir(left.join("same")).unwrap();
     let cancel = AtomicBool::new(false);
-    assert!(synchronize(&job, Some(&base), None, false, false, &cancel, |_| {}).is_err());
+    assert!(synchronize(&job, Some(&base), None, Run::Apply, &cancel, |_| {}).is_err());
     assert_eq!(fs::read(right.join("same")).unwrap(), b"keep");
     fs::rename(&left, left.with_file_name("old")).unwrap();
     fs::create_dir(&left).unwrap();
-    assert!(synchronize(&job, Some(&base), None, false, false, &cancel, |_| {}).is_err());
+    assert!(synchronize(&job, Some(&base), None, Run::Apply, &cancel, |_| {}).is_err());
     assert_eq!(fs::read(right.join("same")).unwrap(), b"keep");
 }
 
@@ -256,8 +274,7 @@ fn clients_share_a_hub_but_keep_independent_history() {
         &second,
         Some(&second_base),
         None,
-        true,
-        false,
+        Run::Preview,
         &AtomicBool::new(false),
         |_| {},
     )
@@ -269,8 +286,7 @@ fn clients_share_a_hub_but_keep_independent_history() {
         &second,
         Some(&second_base),
         Some(&preview),
-        false,
-        false,
+        Run::Apply,
         &AtomicBool::new(false),
         |_| {},
     )
@@ -300,7 +316,7 @@ fn case_conflict_is_rejected_before_writes() {
     fs::write(left.join("a.txt"), "one").unwrap();
     fs::write(right.join("A.txt"), "two").unwrap();
     let cancel = AtomicBool::new(false);
-    assert!(synchronize(&job, None, None, false, false, &cancel, |_| {}).is_err());
+    assert!(synchronize(&job, None, None, Run::Apply, &cancel, |_| {}).is_err());
     assert_eq!(fs::read(left.join("a.txt")).unwrap(), b"one");
     assert_eq!(fs::read(right.join("A.txt")).unwrap(), b"two");
 }
@@ -313,7 +329,7 @@ fn concurrent_client_must_wait_for_hub_lock() {
     let mut scan = ScanProgress::new(&cancel, false, &mut discard);
     let (lock, _) = Peer::open(hub.to_str().unwrap(), None, false, None, &mut scan).unwrap();
     fs::write(left.join("file"), "data").unwrap();
-    let err = synchronize(&job, None, None, false, false, &cancel, |_| {}).unwrap_err();
+    let err = synchronize(&job, None, None, Run::Apply, &cancel, |_| {}).unwrap_err();
     assert!(err.contains("另一客户端"), "{err}");
     assert!(!hub.join("file").exists());
     drop(lock);

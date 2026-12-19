@@ -18,6 +18,14 @@
     </svg>
     <div><h1>多端同步</h1><small>NAS 文件同步 · 非官方客户端</small></div>
     <span class="badge">关闭窗口后驻留托盘</span>
+    <label>配色
+      <select id="theme">
+        <option value="system">跟随系统</option>
+        <option value="light">亮色</option>
+        <option value="dark">暗色</option>
+      </select>
+    </label>
+    <button type="button" id="showLog">同步日志</button>
   </header>
   <main>
     <form id="job">
@@ -30,9 +38,13 @@
         </div>
         <div id="taskOptions" hidden>
           <label>任务名 <input id="taskName" maxlength="64" placeholder="如：文档同步"></label>
-          <label>设备名 <input id="device" maxlength="32" placeholder="默认使用主机名"></label>
-          <label>对端 <select id="peer"><option value="nas">NAS · rsync</option><option value="local">本地目录</option></select></label>
+          <div class="deviceField">
+            <label>本机设备名 <input id="device" maxlength="32" placeholder="留空使用本机名"></label>
+            <button type="button" id="useDevice" hidden>使用本机名</button>
+          </div>
+          <label>对端 <select id="peer"><option value="nas">NAS · Agent 增量同步</option><option value="local">本地目录</option></select></label>
           <label>每 <input id="interval" type="number" min="1" max="1440" value="15"> 分钟</label>
+          <label>完整核对周期 <input id="auditHours" type="number" min="1" max="720" value="24"> 小时</label>
           <label><input id="watch" type="checkbox"> 监听本机变化</label>
           <label><input id="propagate" type="checkbox"> 传播删除</label>
         </div>
@@ -43,7 +55,11 @@
         </div>
         <div class="path"><label id="localLabel" for="local">本机来源</label><input id="local" placeholder="请选择本机文件夹" required><button type="button" id="pickLocal">选择…</button></div>
         <div class="path"><label id="otherLabel" for="other">NAS 目标</label><input id="other" placeholder="例如 /vol1/1000/备份" required><button type="button" id="pickOther" hidden>选择…</button></div>
-        <div class="info"><small id="hint"></small><button id="scan">预览差异</button></div>
+        <div class="info">
+          <small id="hint"></small>
+          <button type="button" id="cancelEdit" hidden>取消修改</button>
+          <button id="scan">预览差异</button>
+        </div>
       </fieldset>
     </form>
     <section id="taskPanel" hidden>
@@ -56,6 +72,15 @@
     </section>
     <footer><div><p id="status" role="status">不覆盖同名文件，不删除文件。跳过隐藏项、空目录及符号链接。</p><progress id="progress" hidden></progress></div><button class="primary" id="copy" disabled>开始复制</button></footer>
   </main>
+  <dialog id="history" aria-labelledby="historyTitle">
+    <div class="heading">
+      <h2 id="historyTitle">同步日志</h2>
+      <small>最近 200 条 · 仅保存在本机</small>
+      <button type="button" id="refreshLog">刷新</button>
+    </div>
+    <div id="logRows" tabindex="0"></div>
+    <form method="dialog"><button autofocus>关闭</button></form>
+  </dialog>
   <dialog id="taskConfirm"><h2 id="taskTitle"></h2><p id="taskDetails"></p><form method="dialog"><button>取消</button><button class="primary" value="yes">确认</button></form></dialog>
   <dialog id="confirm"><h2>确认复制</h2><p id="details"></p><small>复制预览清单中各路径的当前内容。若源文件已更改，请取消并重新预览。</small><form method="dialog"><button>取消</button><button class="primary" value="yes">确认复制</button></form></dialog>
 </body>
