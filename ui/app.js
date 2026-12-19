@@ -10,7 +10,9 @@ let busy = false;
 const both = () => mode() === 'both';
 const taskPolicy = '双端修改不同时，对端版本保留原名，本机版本按设备名另存到同一目录并同步。历史版本在 .hoping-sync-versions。';
 let lastTasks = '';
-let refreshing = false;
+let refreshVersion = 0;
+let initialLoad = true;
+let viewedId = null;
 
 function readJob() {
   return { mode: mode(), local: byId('local').value, other: byId('other').value,
@@ -65,15 +67,17 @@ function invalidate() {
 }
 
 function changeMode() {
+  const viewing = viewedId !== null;
   const offline = mode() === 'local' || (both() && byId('peer').value === 'local');
   const download = mode() === 'download';
   byId('taskOptions').hidden = byId('taskPanel').hidden = !both();
   byId('oneWay').hidden = byId('copy').hidden = both();
-  for (const input of byId('taskOptions').querySelectorAll('input,select')) input.disabled = !both();
+  for (const input of byId('taskOptions').querySelectorAll('input,select')) input.disabled = viewing || !both();
+  for (const input of byId('settings').querySelectorAll('.path input, .path button')) input.disabled = viewing;
   byId('taskName').required = byId('interval').required = both();
-  byId('scan').textContent = both() ? '保存任务' : '预览差异';
+  byId('scan').textContent = viewing ? '新建任务' : both() ? '保存任务' : '预览差异';
   byId('connection').hidden = offline;
-  for (const input of byId('connection').querySelectorAll('input')) input.disabled = offline;
+  for (const input of byId('connection').querySelectorAll('input')) input.disabled = viewing || offline;
   byId('pickOther').hidden = !offline;
   byId('localLabel').textContent = download ? '本机目标' : '本机来源';
   byId('otherLabel').textContent = offline ? '本机目标' : download ? 'NAS 来源' : 'NAS 目标';
@@ -83,10 +87,29 @@ function changeMode() {
   if (both()) {
     byId('localLabel').textContent = '本机目录';
     byId('otherLabel').textContent = offline ? '对端目录' : 'NAS 目录';
-    byId('hint').textContent = (offline ? '' : '多台电脑请填写同一 NAS 目录，各自选本机目录。rsync 通过 SSH 传输，自动同步需免交互认证。') + '默认恢复误删；各端请使用相同的删除策略。';
-    refreshTasks();
+    byId('hint').textContent = viewing ? '已保存的任务配置（只读）。在下方任务列表中查看其他配置或执行同步。' :
+      '新建任务 · ' + (offline ? '' : '多台电脑请填写同一 NAS 目录，各自选本机目录。rsync 通过 SSH 传输，自动同步需免交互认证。') + '默认恢复误删；各端请使用相同的删除策略。';
   }
   invalidate();
+}
+
+function showTask(task) {
+  const job = task?.job;
+  viewedId = task?.id ?? null;
+  byId('taskName').value = job?.name ?? '';
+  byId('interval').value = job?.minutes ?? byId('interval').defaultValue;
+  byId('watch').checked = job?.watch ?? false;
+  byId('propagate').checked = job?.delete_propagation ?? false;
+  byId('local').value = job?.local ?? '';
+  if (job) {
+    byId('device').value = job.device;
+    byId('peer').value = job.nas ? 'nas' : 'local';
+    if (job.nas) {
+      for (const field of ['host', 'user', 'port']) byId(field).value = job[field];
+    }
+  }
+  changeMode();
+  byId('other').value = job?.other ?? '';
 }
 
 function ask(title, text) {
@@ -113,13 +136,14 @@ async function saveTask() {
   const job = { ...readJob(), name: byId('taskName').value.trim(), device: byId('device').value.trim(), nas: byId('peer').value === 'nas',
     watch: byId('watch').checked, delete_propagation: byId('propagate').checked, minutes: Number(byId('interval').value) };
   if (job.delete_propagation && !await ask('开启删除传播？', `${paths(job)}\n单端删除会让对端未修改的文件从原路径消失，转入隐藏的 .hoping-sync-trash 目录。`)) return;
+  byId('settings').disabled = true;
   try {
-    await invoke('save_task', { job });
-    byId('propagate').checked = false;
+    const id = await invoke('save_task', { job });
+    await refreshTasks(id);
     status('任务已保存，尚未同步。点击任务下方的「预览差异」核对操作。');
-    await refreshTasks();
     byId('tasks').lastElementChild?.scrollIntoView({ block: 'nearest' });
   } catch (error) { status(String(error), true); }
+  finally { byId('settings').disabled = false; }
 }
 
 async function taskAction(task, action, title) {
@@ -147,7 +171,7 @@ function taskRow(task) {
   const row = document.createElement('article');
   row.dataset.id = task.id;
   row.append(node('h2', `${job.name} · ${enabled ? '自动同步中' : '手动'} · 每 ${job.minutes} 分钟${job.watch ? ' + 监听' : ''} · ${job.delete_propagation ? '传播删除' : '删除保护'}`),
-    node('small', `${job.device} · ${paths(job)}`), node('p', `${new Date(task.updated * 1000).toLocaleString()} · ${task.message}`));
+    node('small', `${job.device} · ${paths(job)}`), node('p', busy ? task.message : `${new Date(task.updated * 1000).toLocaleString()} · ${task.message}`));
   if (!busy && report) {
     row.append(node('strong', reportText(report)));
     if (report.messages.length) {
@@ -163,7 +187,11 @@ function taskRow(task) {
     const control = node('button', label);
     control.dataset.action = action;
     if (primary) control.className = 'primary';
-    control.onclick = () => taskAction(task, action, label);
+    control.onclick = () => {
+      if (action !== 'view') return taskAction(task, action, label);
+      showTask(task);
+      byId('taskOptions').scrollIntoView({ block: 'nearest' });
+    };
     actions.append(control);
   }
   if (busy) button('停止并暂停', 'pause');
@@ -178,27 +206,43 @@ function taskRow(task) {
     } else if (initialized) button('启动自动同步', 'start');
     button('移除任务', 'remove');
   }
+  button('查看配置', 'view');
   row.append(actions);
   return row;
 }
 
-async function refreshTasks() {
-  if (!both() || refreshing) return;
-  refreshing = true;
+async function refreshTasks(savedId = null) {
+  if (!both()) return;
+  const version = ++refreshVersion;
   try {
     const tasks = await invoke('list_tasks');
-    const serialized = JSON.stringify(tasks);
-    if (serialized === lastTasks) return;
+    if (!both() || version !== refreshVersion) return;
+    const serialized = JSON.stringify(tasks.map(task => task.busy ? { ...task, message: null, report: null } : task));
+    if (savedId !== null) showTask(tasks.find(task => task.id === savedId));
+    else if (initialLoad && tasks.length) showTask(tasks.at(-1));
+    else if (viewedId !== null && !tasks.some(task => task.id === viewedId)) showTask(null);
+    initialLoad = false;
+    if (serialized === lastTasks) {
+      for (const task of tasks) {
+        if (!task.busy) continue;
+        const message = byId('tasks').querySelector(`[data-id="${task.id}"] p`);
+        if (message.textContent !== task.message) message.textContent = task.message;
+      }
+      return;
+    }
     byId('tasks').replaceChildren(...tasks.map(taskRow));
     byId('taskCount').textContent = `${tasks.length} 项 · 已启用 ${tasks.filter(task => task.enabled).length}`;
     lastTasks = serialized;
-  } catch (error) { status(String(error), true); }
-  finally { refreshing = false; }
+  } catch (error) {
+    if (savedId !== null) throw error;
+    status(String(error), true);
+  }
 }
 
-setInterval(refreshTasks, 900);
+setInterval(() => { if (!byId('settings').disabled) refreshTasks(); }, 900);
 
 async function pick(input) {
+  initialLoad = false;
   try {
     const path = await invoke('folder');
     if (path) { byId(input).value = path; invalidate(); }
@@ -242,10 +286,21 @@ async function run(copy) {
   }
 }
 
-byId('job').oninput = event => event.target.name === 'mode' || event.target.id === 'peer' ? changeMode() : invalidate();
+byId('job').oninput = event => {
+  initialLoad = false;
+  if (event.target.name === 'mode' && viewedId !== null) showTask(null);
+  else if (event.target.name === 'mode' || event.target.id === 'peer') changeMode();
+  else invalidate();
+  if (event.target.name === 'mode' && both()) refreshTasks();
+};
 byId('pickLocal').onclick = () => pick('local');
 byId('pickOther').onclick = () => pick('other');
-byId('job').onsubmit = event => { event.preventDefault(); if (both()) saveTask(); else run(false); };
+byId('job').onsubmit = event => {
+  event.preventDefault();
+  if (!both()) run(false);
+  else if (viewedId !== null) showTask(null);
+  else saveTask();
+};
 byId('filter').oninput = render;
 byId('more').onclick = showMore;
 byId('copy').onclick = () => {
@@ -258,3 +313,4 @@ byId('copy').onclick = () => {
 };
 byId('confirm').onclose = () => { if (byId('confirm').returnValue === 'yes') run(true); };
 changeMode();
+refreshTasks();

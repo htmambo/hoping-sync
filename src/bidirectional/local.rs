@@ -1,4 +1,4 @@
-use super::{check, FileState, Result, Snapshot};
+use super::{check, DigestProgress, FileState, Result, ScanProgress, Snapshot};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
@@ -58,7 +58,7 @@ fn stamp(_: &Metadata) -> String {
     String::new()
 }
 
-fn hash(path: &Path, cancel: &AtomicBool) -> Result<String> {
+fn hash(path: &Path, cancel: &AtomicBool, mut progress: impl FnMut(u64)) -> Result<String> {
     let mut input = File::open(path).map_err(error)?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0; 256 * 1024];
@@ -69,6 +69,7 @@ fn hash(path: &Path, cancel: &AtomicBool) -> Result<String> {
             break;
         }
         digest.update(&buffer[..count]);
+        progress(count as u64);
     }
     use std::fmt::Write as _;
     let mut output = String::with_capacity(64);
@@ -84,7 +85,7 @@ fn checked(path: &Path, expected: &str) -> Result<()> {
         Ok(meta)
             if meta.is_file()
                 && expected != "-"
-                && hash(path, &AtomicBool::new(false))? == expected =>
+                && hash(path, &AtomicBool::new(false), |_| {})? == expected =>
         {
             Ok(())
         }
@@ -106,7 +107,7 @@ impl Local {
     pub fn open(
         path: &str,
         previous: Option<&Snapshot>,
-        cancel: &AtomicBool,
+        scan: &mut ScanProgress<'_>,
     ) -> Result<(Self, Snapshot)> {
         let root = crate::sync::directory(path)?;
         #[cfg(unix)]
@@ -133,6 +134,8 @@ impl Local {
             identity: id.clone(),
             ..Default::default()
         };
+        let mut files = 0;
+        let mut bytes = 0u64;
         for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
@@ -140,7 +143,7 @@ impl Local {
                 entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
             })
         {
-            check(cancel)?;
+            check(scan.cancel)?;
             let entry = entry.map_err(error)?;
             if entry.depth() == 0 {
                 continue;
@@ -163,6 +166,7 @@ impl Local {
             if dunce::canonicalize(path).map_err(error)? != path || entry.file_type().is_symlink() {
                 return Err(format!("禁止符号链接：{name}"));
             }
+            scan.entry(&name);
             if info.is_dir() {
                 snapshot.folders.insert(name);
                 continue;
@@ -177,9 +181,38 @@ impl Local {
                 .filter(|file| !stamp.is_empty() && file.stamp == stamp && file.size == size);
             let hash = match cached {
                 Some(file) => file.hash.clone(),
-                None => hash(path, cancel)?,
+                None => {
+                    files += 1;
+                    bytes = bytes.saturating_add(size);
+                    String::new()
+                }
             };
             snapshot.files.insert(name, FileState { hash, size, stamp });
+        }
+        let mut digest = DigestProgress::new(files, bytes);
+        let pending = snapshot
+            .files
+            .iter_mut()
+            .filter(|(_, file)| file.hash.is_empty());
+        for (index, (name, file)) in pending.enumerate() {
+            check(scan.cancel)?;
+            let path = root.join(name);
+            if dunce::canonicalize(&path).map_err(error)? != path
+                || !path.symlink_metadata().map_err(error)?.is_file()
+            {
+                return Err(format!("扫描期间路径已变化：{name}"));
+            }
+            digest.update(
+                scan,
+                name,
+                index + 1,
+                index == 0 || file.size >= 32 * 1024 * 1024,
+            );
+            let cancel = scan.cancel;
+            file.hash = hash(&path, cancel, |count| {
+                digest.done = digest.done.saturating_add(count);
+                digest.update(scan, name, index + 1, false);
+            })?;
         }
         Ok((
             Self {

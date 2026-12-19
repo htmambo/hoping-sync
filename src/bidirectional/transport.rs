@@ -1,4 +1,7 @@
-use super::{check, endpoint, local::Local, FileState, Result, Snapshot, SyncJob};
+use super::{
+    check, endpoint, local::Local, DigestProgress, FileState, Result, ScanProgress, Snapshot,
+    SyncJob,
+};
 use crate::platform;
 use std::{
     io::{BufRead, BufReader, Read, Seek, Write},
@@ -24,8 +27,12 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
     fs::write(hub.join("upload"), "old").unwrap();
     fs::write(hub.join("文档 1"), "download").unwrap();
     let cancel = AtomicBool::new(false);
+    let mut messages = Vec::new();
+    let mut report = |message| messages.push(message);
+    let mut scan = ScanProgress::new(&cancel, true, &mut report);
     let (mut local, before) =
-        Peer::open(client.to_str().unwrap(), None, false, None, &cancel).unwrap();
+        Peer::open(client.to_str().unwrap(), None, false, None, &mut scan).unwrap();
+    scan.begin("NAS", hub.to_str().unwrap());
     let mut command = Command::new("/usr/bin/bash");
     command.args(["-c", HELPER]);
     let (remote, snapshot) = Remote::start(
@@ -35,9 +42,15 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
         None,
         "/usr/bin/env".into(),
         None,
-        &cancel,
+        &mut scan,
     )
     .unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message.contains("NAS · 第 1 项\n")));
+    assert!(messages
+        .iter()
+        .any(|message| message.contains("NAS · 计算摘要 1/2\n")));
     let mut peer = Peer::Nas(remote);
     local.stage(&mut peer, &["upload".into()], &cancel).unwrap();
     peer.stage(&mut local, &["文档 1".into()], &cancel).unwrap();
@@ -89,10 +102,10 @@ impl Peer {
         nas: Option<&SyncJob>,
         background: bool,
         previous: Option<&Snapshot>,
-        cancel: &AtomicBool,
+        scan: &mut ScanProgress<'_>,
     ) -> Result<(Self, Snapshot)> {
         let Some(job) = nas else {
-            let (peer, snapshot) = Local::open(path, previous, cancel)?;
+            let (peer, snapshot) = Local::open(path, previous, scan)?;
             return Ok((Self::Local(peer), snapshot));
         };
         let path = path.trim_end_matches('/');
@@ -124,8 +137,7 @@ impl Peer {
             "/usr/bin/bash --noprofile --norc -c '{}'",
             HELPER.replace('\'', "'\\''")
         ));
-        let (remote, snapshot) =
-            Remote::start(command, path, root, socket, shell, previous, cancel)?;
+        let (remote, snapshot) = Remote::start(command, path, root, socket, shell, previous, scan)?;
         Ok((Self::Nas(remote), snapshot))
     }
 
@@ -197,7 +209,7 @@ impl Remote {
         socket: Option<TempDir>,
         shell: String,
         previous: Option<&Snapshot>,
-        cancel: &AtomicBool,
+        scan: &mut ScanProgress<'_>,
     ) -> Result<(Self, Snapshot)> {
         let mut child = command
             .stdin(Stdio::piped())
@@ -224,8 +236,10 @@ impl Remote {
             ..Default::default()
         };
         let mut pending = Vec::new();
+        let mut bytes = 0u64;
+        (scan.report)(format!("{} · NAS · 读取目录\n{path}", scan.phase));
         loop {
-            check(cancel)?;
+            check(scan.cancel)?;
             let kind = peer.field()?;
             if kind == "end" {
                 break;
@@ -242,6 +256,7 @@ impl Remote {
             {
                 return Err(format!("拒绝跨设备或特殊路径：{name}"));
             }
+            scan.entry(&name);
             match kind.as_str() {
                 "d" => {
                     snapshot.folders.insert(name);
@@ -256,6 +271,7 @@ impl Remote {
                         file.hash.clone()
                     } else {
                         pending.push(name.clone());
+                        bytes = bytes.saturating_add(size);
                         String::new()
                     };
                     snapshot.files.insert(name, FileState { hash, size, stamp });
@@ -263,14 +279,24 @@ impl Remote {
                 _ => return Err(format!("请先移出符号链接或特殊文件：{name}")),
             }
         }
+        let mut index = 0;
+        let mut digest = DigestProgress::new(pending.len(), bytes);
         for batch in pending.chunks(128) {
-            check(cancel)?;
+            check(scan.cancel)?;
             let mut fields = vec!["hash"];
             fields.extend(batch.iter().map(String::as_str));
             fields.push("");
             peer.send(&fields)?;
             for path in batch {
-                check(cancel)?;
+                check(scan.cancel)?;
+                index += 1;
+                let file = snapshot.files.get_mut(path).unwrap();
+                digest.update(
+                    scan,
+                    path,
+                    index,
+                    index == 1 || file.size >= 32 * 1024 * 1024,
+                );
                 let record = peer.field()?;
                 let (hash, name) = record.split_once("  ./").ok_or("摘要格式错误")?;
                 if name != path
@@ -279,7 +305,8 @@ impl Remote {
                 {
                     return Err(format!("摘要与路径不符：{path}"));
                 }
-                snapshot.files.get_mut(path).unwrap().hash = hash.into();
+                file.hash = hash.into();
+                digest.done = digest.done.saturating_add(file.size);
             }
             if peer.field()? != "ok" {
                 return Err("未完成文件校验".into());

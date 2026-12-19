@@ -48,6 +48,7 @@ enum Action {
 
 struct Task {
     status: Status,
+    started: Option<Instant>,
     preview: Option<(Instant, Baseline)>,
     queued: Option<Action>,
     cancel: Arc<AtomicBool>,
@@ -60,6 +61,7 @@ impl Task {
     fn new(status: Status) -> Self {
         Self {
             status,
+            started: None,
             preview: None,
             queued: None,
             cancel: Arc::default(),
@@ -295,7 +297,19 @@ impl Tasks {
     pub fn list(&self) -> Vec<Status> {
         self.items
             .values()
-            .map(|task| task.status.clone())
+            .map(|task| {
+                let mut status = task.status.clone();
+                if let Some(started) = task.started {
+                    let seconds = started.elapsed().as_secs();
+                    status.message = format!(
+                        "已用 {:02}:{:02} · {}",
+                        seconds / 60,
+                        seconds % 60,
+                        status.message
+                    );
+                }
+                status
+            })
             .collect()
     }
 
@@ -384,6 +398,7 @@ impl Tasks {
             .filter(|task| task.queued.is_some())
             .min_by_key(|task| task.due)?;
         let action = task.queued.take()?;
+        task.started = Some(Instant::now());
         *task.changed.lock().unwrap() = None;
         task.status.previewed = false;
         task.status.message = if action == Action::Preview {
@@ -404,6 +419,7 @@ impl Tasks {
 
     fn finish(&mut self, id: i64, result: Result<(Option<Baseline>, Report)>) {
         let task = self.items.get_mut(&id).unwrap();
+        task.started = None;
         task.status.busy = false;
         task.status.updated = now();
         task.schedule();
@@ -455,7 +471,9 @@ impl Tasks {
             .cloned()
             .chain(busy.into_iter().map(|task| {
                 let status = &task.status;
-                format!("{} · {}", status.message, status.job.name)
+                let phase = status.message.split('\n').next().unwrap_or_default();
+                let phase = phase.split(" · 本阶段预计").next().unwrap_or_default();
+                format!("{phase} · {}", status.job.name)
             }))
             .take(TRAY_LIMIT)
             .map(|label| {
@@ -530,6 +548,9 @@ mod tests {
         active.status.message = "↑ 上传 · 3 个文件".into();
         assert_eq!(tasks.tray_rows().len(), 5);
         assert_eq!(tasks.tray_rows()[0], "↑ 上传 · 3 个文件 · 6");
+        tasks.items.get_mut(&6).unwrap().status.message =
+            "只读扫描中 · NAS · 第 3 项\n子目录/文件".into();
+        assert_eq!(tasks.tray_rows()[0], "只读扫描中 · NAS · 第 3 项 · 6");
         assert_eq!(tasks.tray_rows()[4], "排队中 · 4");
         tasks.action(1, "pause").unwrap();
         assert_eq!(tasks.tray_rows()[4], "排队中 · 5");
@@ -586,10 +607,12 @@ mod tests {
         let mut tasks = tasks.into_inner().unwrap();
         tasks.items.get_mut(&id).unwrap().due = Instant::now();
         let work = tasks.next().unwrap();
+        assert!(tasks.list()[0].message.starts_with("已用 "));
         tasks.all("pause");
         let result = work.run(|_| {});
         assert!(result.is_err());
         tasks.finish(id, result);
+        assert!(!tasks.list()[0].message.starts_with("已用 "));
         drop(tasks);
         let mut tasks = Tasks::open(data).unwrap();
         assert_eq!(tasks.counts(), (0, 0));

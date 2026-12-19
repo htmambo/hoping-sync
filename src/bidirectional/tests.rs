@@ -40,6 +40,20 @@ fn run(job: &SyncJob, old: Option<&Baseline>) -> (Baseline, Report) {
 }
 
 #[test]
+fn estimates_only_with_measured_progress() {
+    let mut digest = DigestProgress::new(4, 400);
+    let elapsed = Duration::from_secs(25);
+    assert!(digest.estimate(elapsed).is_empty());
+    digest.done = 100;
+    assert!(digest.estimate(Duration::from_millis(300)).is_empty());
+    assert_eq!(digest.estimate(elapsed), " · 本阶段预计还需 1 分 15 秒");
+    digest.done = 200;
+    assert_eq!(digest.estimate(elapsed), " · 本阶段预计还需 25 秒");
+    digest.done = 400;
+    assert!(digest.estimate(elapsed).is_empty());
+}
+
+#[test]
 fn both_directions_and_one_sided_edits() {
     let (_root, left, right, job) = setup();
     fs::create_dir(left.join("sub")).unwrap();
@@ -57,8 +71,14 @@ fn both_directions_and_one_sided_edits() {
         |phase| phases.push(phase),
     )
     .unwrap();
+    assert!(phases
+        .iter()
+        .any(|phase| phase == "扫描中 · 本机 · 计算摘要 1/1\nsub/测试"));
+    assert!(phases
+        .iter()
+        .any(|phase| phase == "扫描中 · 对端 · 计算摘要 1/1\nempty"));
     assert_eq!(
-        phases,
+        &phases[phases.len() - 3..],
         [
             "本机 → 对端 · 1 个文件",
             "对端 → 本机 · 1 个文件",
@@ -145,10 +165,17 @@ fn preview_never_writes_or_applies_changed_files() {
     let (root, left, right, mut job) = setup();
     fs::write(left.join("a"), "before").unwrap();
     let cancel = AtomicBool::new(false);
-    let (preview, _) = synchronize(&job, None, None, true, false, &cancel, |_| {
-        panic!("preview must not transfer")
+    let mut phases = Vec::new();
+    let (preview, _) = synchronize(&job, None, None, true, false, &cancel, |phase| {
+        phases.push(phase)
     })
     .unwrap();
+    assert!(phases
+        .iter()
+        .any(|phase| phase == "只读扫描中 · 本机 · 第 1 项\na"));
+    assert!(phases
+        .iter()
+        .all(|phase| phase.starts_with("只读扫描中") || phase.starts_with("比对中")));
     assert!(!right.join("a").exists());
     fs::write(left.join("a"), "after").unwrap();
     assert!(synchronize(&job, None, Some(&preview), false, false, &cancel, |_| {}).is_err());
@@ -186,9 +213,12 @@ fn rejects_redirected_parent_after_scan() {
     fs::create_dir(left.join("sub")).unwrap();
     fs::write(left.join("sub/file"), "unchanged").unwrap();
     let cancel = AtomicBool::new(false);
+    let mut discard = |_| {};
+    let mut scan = ScanProgress::new(&cancel, false, &mut discard);
     let (mut source, snapshot) =
-        Peer::open(left.to_str().unwrap(), None, false, None, &cancel).unwrap();
-    let (mut target, _) = Peer::open(right.to_str().unwrap(), None, false, None, &cancel).unwrap();
+        Peer::open(left.to_str().unwrap(), None, false, None, &mut scan).unwrap();
+    let (mut target, _) =
+        Peer::open(right.to_str().unwrap(), None, false, None, &mut scan).unwrap();
     source
         .stage(&mut target, &["sub/file".into()], &cancel)
         .unwrap();
@@ -279,7 +309,9 @@ fn case_conflict_is_rejected_before_writes() {
 fn concurrent_client_must_wait_for_hub_lock() {
     let (_root, left, hub, job) = setup();
     let cancel = AtomicBool::new(false);
-    let (lock, _) = Peer::open(hub.to_str().unwrap(), None, false, None, &cancel).unwrap();
+    let mut discard = |_| {};
+    let mut scan = ScanProgress::new(&cancel, false, &mut discard);
+    let (lock, _) = Peer::open(hub.to_str().unwrap(), None, false, None, &mut scan).unwrap();
     fs::write(left.join("file"), "data").unwrap();
     let err = synchronize(&job, None, None, false, false, &cancel, |_| {}).unwrap_err();
     assert!(err.contains("另一客户端"), "{err}");

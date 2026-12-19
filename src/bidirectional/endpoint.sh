@@ -13,6 +13,8 @@ exec 9< .
 flock -n 9 || fail '另一客户端正在同步，请稍后重试'
 identity=$(stat -c '%d:%i' .)
 reply "$identity"
+unbuffered=()
+if command -v stdbuf >/dev/null; then unbuffered=(stdbuf -o0); fi
 find . -xdev -mindepth 1 -name '.*' -prune -o -printf '%y\0%P\0%D\0%s\0%i:%T@:%C@\0'
 reply end
 
@@ -71,7 +73,7 @@ while field operation; do
                 check_path "$path"
                 names+=("./$path")
             done
-            sha256sum -z -- "${names[@]}"
+            "${unbuffered[@]}" sha256sum -z -- "${names[@]}"
             reply ok
             ;;
         stage)

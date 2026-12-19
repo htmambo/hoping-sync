@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 mod local;
@@ -206,6 +207,109 @@ fn check(cancel: &AtomicBool) -> Result<()> {
     }
 }
 
+struct ScanProgress<'a> {
+    cancel: &'a AtomicBool,
+    report: &'a mut dyn FnMut(String),
+    phase: &'static str,
+    side: &'static str,
+    entries: usize,
+    last: Option<Instant>,
+}
+
+impl<'a> ScanProgress<'a> {
+    fn new(cancel: &'a AtomicBool, preview: bool, report: &'a mut dyn FnMut(String)) -> Self {
+        Self {
+            cancel,
+            report,
+            phase: if preview {
+                "只读扫描中"
+            } else {
+                "扫描中"
+            },
+            side: "本机",
+            entries: 0,
+            last: None,
+        }
+    }
+
+    fn begin(&mut self, side: &'static str, path: &str) {
+        self.side = side;
+        self.entries = 0;
+        self.last = None;
+        let action = if side == "NAS" {
+            "正在连接"
+        } else {
+            "打开目录"
+        };
+        (self.report)(format!("{} · {side} · {action}\n{path}", self.phase));
+    }
+
+    fn due(&mut self, force: bool) -> bool {
+        if !force
+            && self
+                .last
+                .is_some_and(|last| last.elapsed() < Duration::from_millis(300))
+        {
+            return false;
+        }
+        self.last = Some(Instant::now());
+        true
+    }
+
+    fn entry(&mut self, path: &str) {
+        self.entries += 1;
+        if self.due(false) {
+            (self.report)(format!(
+                "{} · {} · 第 {} 项\n{path}",
+                self.phase, self.side, self.entries
+            ));
+        }
+    }
+}
+
+struct DigestProgress {
+    started: Instant,
+    files: usize,
+    bytes: u64,
+    done: u64,
+}
+
+impl DigestProgress {
+    fn new(files: usize, bytes: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            files,
+            bytes,
+            done: 0,
+        }
+    }
+
+    fn estimate(&self, elapsed: Duration) -> String {
+        if self.done == 0 || self.done >= self.bytes || elapsed < Duration::from_secs(1) {
+            return String::new();
+        }
+        let seconds = (elapsed.as_secs_f64() * (self.bytes - self.done) as f64 / self.done as f64)
+            .ceil() as u64;
+        let remaining = match seconds {
+            0..60 => format!("{seconds} 秒"),
+            60..3600 => format!("{} 分 {} 秒", seconds / 60, seconds % 60),
+            _ => format!("{} 小时 {} 分", seconds / 3600, seconds / 60 % 60),
+        };
+        format!(" · 本阶段预计还需 {remaining}")
+    }
+
+    fn update(&self, scan: &mut ScanProgress<'_>, path: &str, index: usize, force: bool) {
+        if !scan.due(force) {
+            return;
+        }
+        let estimate = self.estimate(self.started.elapsed());
+        (scan.report)(format!(
+            "{} · {} · 计算摘要 {index}/{}{estimate}\n{path}",
+            scan.phase, scan.side, self.files
+        ));
+    }
+}
+
 pub fn synchronize(
     job: &SyncJob,
     previous: Option<&Baseline>,
@@ -217,15 +321,24 @@ pub fn synchronize(
 ) -> Result<(Baseline, Report)> {
     check(cancel)?;
     let cached = |index: usize| previous.map(|base| &base[index]);
-    let (left, local) = Peer::open(&job.local, None, background, cached(0), cancel)?;
+    let mut scan = ScanProgress::new(cancel, dry_run, &mut progress);
+    scan.begin("本机", &job.local);
+    let (left, local) = Peer::open(&job.local, None, background, cached(0), &mut scan)?;
     check(cancel)?;
+    scan.begin(if job.nas { "NAS" } else { "对端" }, &job.other);
     let (right, other) = Peer::open(
         &job.other,
         job.nas.then_some(job),
         background,
         cached(1),
-        cancel,
+        &mut scan,
     )?;
+    progress(format!(
+        "比对中 · 本机 {} 项 · {} {} 项",
+        local.files.len() + local.folders.len(),
+        if job.nas { "NAS" } else { "对端" },
+        other.files.len() + other.folders.len()
+    ));
     if let Some(path) = local
         .files
         .keys()
