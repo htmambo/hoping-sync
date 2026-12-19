@@ -1,0 +1,298 @@
+use super::{check, FileState, Result, Snapshot};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, Metadata},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
+use tempfile::{NamedTempFile, TempDir};
+use walkdir::WalkDir;
+
+pub(super) struct Local {
+    pub root: PathBuf,
+    identity: String,
+    _lock: File,
+    stage: Option<TempDir>,
+}
+
+#[cfg(unix)]
+impl Drop for Local {
+    fn drop(&mut self) {
+        self.stage.take();
+        let _ = self._lock.unlock();
+    }
+}
+
+fn error(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+#[cfg(unix)]
+fn identity(meta: &Metadata) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn identity(meta: &Metadata) -> Result<String> {
+    use std::os::windows::fs::MetadataExt;
+    Ok(format!("win:{}", meta.creation_time()))
+}
+
+#[cfg(unix)]
+fn stamp(meta: &Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "{}:{}:{}:{}:{}",
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    )
+}
+
+#[cfg(windows)]
+fn stamp(_: &Metadata) -> String {
+    String::new()
+}
+
+fn hash(path: &Path, cancel: &AtomicBool) -> Result<String> {
+    let mut input = File::open(path).map_err(error)?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        check(cancel)?;
+        let count = input.read(&mut buffer).map_err(error)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(output, "{byte:02x}").unwrap();
+    }
+    Ok(output)
+}
+
+fn checked(path: &Path, expected: &str) -> Result<()> {
+    match path.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && expected == "-" => Ok(()),
+        Ok(meta)
+            if meta.is_file()
+                && expected != "-"
+                && hash(path, &AtomicBool::new(false))? == expected =>
+        {
+            Ok(())
+        }
+        _ => Err(format!("文件在扫描后变化：{}", path.display())),
+    }
+}
+
+fn copy_new(from: &Path, to: &Path) -> Result<()> {
+    let mut input = File::open(from).map_err(error)?;
+    let mut temp = NamedTempFile::new_in(to.parent().unwrap()).map_err(error)?;
+    std::io::copy(&mut input, &mut temp).map_err(error)?;
+    temp.flush().map_err(error)?;
+    temp.as_file().sync_all().map_err(error)?;
+    temp.persist_noclobber(to).map_err(error)?;
+    Ok(())
+}
+
+impl Local {
+    pub fn open(
+        path: &str,
+        previous: Option<&Snapshot>,
+        cancel: &AtomicBool,
+    ) -> Result<(Self, Snapshot)> {
+        let root = crate::sync::directory(path)?;
+        #[cfg(unix)]
+        let lock = File::open(&root).map_err(error)?;
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .custom_flags(0x02000000)
+                .share_mode(1)
+                .open(&root)
+                .map_err(error)?
+        };
+        #[cfg(unix)]
+        lock.try_lock()
+            .map_err(|_| "另一客户端正在同步，请稍后重试")?;
+        let meta = lock.metadata().map_err(error)?;
+        let id = identity(&meta)?;
+        if previous.is_some_and(|old| old.identity != id) {
+            return Err("本机目录标识已变化，请检查挂载".into());
+        }
+        let mut snapshot = Snapshot {
+            identity: id.clone(),
+            ..Default::default()
+        };
+        for entry in WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+            })
+        {
+            check(cancel)?;
+            let entry = entry.map_err(error)?;
+            if entry.depth() == 0 {
+                continue;
+            }
+            let path = entry.path();
+            let name = path
+                .strip_prefix(&root)
+                .map_err(error)?
+                .to_str()
+                .ok_or("文件名不是 UTF-8")?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            let info = entry.metadata().map_err(error)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if info.dev() != meta.dev() {
+                    return Err(format!("禁止跨文件系统：{name}"));
+                }
+            }
+            if dunce::canonicalize(path).map_err(error)? != path || entry.file_type().is_symlink() {
+                return Err(format!("禁止符号链接：{name}"));
+            }
+            if info.is_dir() {
+                snapshot.folders.insert(name);
+                continue;
+            }
+            if !info.is_file() {
+                return Err(format!("不是普通文件：{name}"));
+            }
+            let stamp = stamp(&info);
+            let size = info.len();
+            let cached = previous
+                .and_then(|old| old.files.get(&name))
+                .filter(|file| !stamp.is_empty() && file.stamp == stamp && file.size == size);
+            let hash = match cached {
+                Some(file) => file.hash.clone(),
+                None => hash(path, cancel)?,
+            };
+            snapshot.files.insert(name, FileState { hash, size, stamp });
+        }
+        Ok((
+            Self {
+                root,
+                identity: id,
+                _lock: lock,
+                stage: None,
+            },
+            snapshot,
+        ))
+    }
+
+    fn resolve(&self, relative: &str) -> Result<PathBuf> {
+        if identity(&self.root.symlink_metadata().map_err(error)?)? != self.identity
+            || dunce::canonicalize(&self.root).map_err(error)? != self.root
+        {
+            return Err("同步目录已改变".into());
+        }
+        let mut path = self.root.clone();
+        for part in relative.split('/') {
+            if part.is_empty() || matches!(part, "." | "..") || part.contains(['\\', ':']) {
+                return Err("路径无效".into());
+            }
+            path.push(part);
+            match path.symlink_metadata() {
+                Ok(meta)
+                    if meta.is_symlink() || dunce::canonicalize(&path).map_err(error)? != path =>
+                {
+                    return Err(format!("拒绝重定向路径：{relative}"))
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(error(err)),
+                _ => (),
+            }
+        }
+        Ok(path)
+    }
+
+    pub fn verify(&self, path: &str, expected: &str) -> Result<()> {
+        checked(&self.resolve(path)?, expected)
+    }
+
+    pub fn fork(&self, path: &str, expected: &str, saved: &str) -> Result<()> {
+        self.verify(path, expected)?;
+        copy_new(&self.resolve(path)?, &self.resolve(saved)?)?;
+        self.verify(saved, expected)
+    }
+
+    fn archive(&self, path: &str, expected: &str, trash: bool) -> Result<String> {
+        self.verify(path, expected)?;
+        let folder = self.resolve(if trash {
+            ".hoping-sync-trash"
+        } else {
+            ".hoping-sync-versions"
+        })?;
+        fs::create_dir_all(&folder).map_err(error)?;
+        let batch = tempfile::Builder::new()
+            .prefix("version-")
+            .tempdir_in(folder)
+            .map_err(error)?
+            .keep();
+        let saved = batch.join(path);
+        fs::create_dir_all(saved.parent().unwrap()).map_err(error)?;
+        let from = self.resolve(path)?;
+        if trash {
+            fs::rename(from, &saved).map_err(error)?;
+        } else {
+            copy_new(&from, &saved)?;
+        }
+        checked(&saved, expected)?;
+        Ok(saved.display().to_string())
+    }
+
+    pub fn trash(&self, path: &str, expected: &str) -> Result<String> {
+        self.archive(path, expected, true)
+    }
+
+    pub fn stage_dir(&mut self) -> Result<PathBuf> {
+        let temp = tempfile::Builder::new()
+            .prefix(".hoping-sync-stage-")
+            .tempdir_in(&self.root)
+            .map_err(error)?;
+        let path = temp.path().to_owned();
+        self.stage = Some(temp);
+        Ok(path)
+    }
+
+    pub fn stage(&self, target: &mut Self, paths: &[String], cancel: &AtomicBool) -> Result<()> {
+        let stage = target.stage_dir()?;
+        for path in paths {
+            check(cancel)?;
+            let dest = stage.join(path);
+            fs::create_dir_all(dest.parent().unwrap()).map_err(error)?;
+            copy_new(&self.resolve(path)?, &dest)?;
+        }
+        Ok(())
+    }
+
+    pub fn commit(&self, path: &str, old: &str, incoming: &str) -> Result<()> {
+        let stage = self.stage.as_ref().ok_or("没有暂存目录")?.path().join(path);
+        if dunce::canonicalize(&stage).map_err(error)? != stage {
+            return Err("暂存目录已改变".into());
+        }
+        checked(&stage, incoming)?;
+        self.verify(path, old)?;
+        let dest = self.resolve(path)?;
+        if old == "-" {
+            fs::create_dir_all(dest.parent().unwrap()).map_err(error)?;
+            fs::hard_link(stage, self.resolve(path)?).map_err(error)?;
+        } else {
+            self.archive(path, old, false)?;
+            self.verify(path, old)?;
+            fs::rename(stage, dest).map_err(error)?;
+        }
+        Ok(())
+    }
+}

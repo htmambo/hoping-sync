@@ -1,0 +1,231 @@
+mod bidirectional;
+mod platform;
+#[cfg(feature = "ui-smoke")]
+mod smoke;
+mod sync;
+mod tasks;
+
+use bidirectional::SyncJob;
+use std::{sync::Mutex, thread, time::Duration};
+use sync::{Job, Plan, Summary};
+use tasks::{Status, Tasks};
+use tauri::{
+    ipc::Channel,
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Manager, State,
+};
+use tauri_plugin_dialog::DialogExt;
+
+#[derive(Default)]
+struct Session {
+    plan: Mutex<Option<Plan>>,
+    operation: Mutex<()>,
+}
+
+#[tauri::command]
+async fn folder(app: tauri::AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .blocking_pick_folder()?
+        .into_path()
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+#[tauri::command]
+async fn preview(job: Job, session: State<'_, Session>) -> Result<Summary, String> {
+    let _operation = session
+        .operation
+        .try_lock()
+        .map_err(|_| "另一个任务正在运行")?;
+    let mut slot = session.plan.try_lock().map_err(|_| "另一个任务正在运行")?;
+    *slot = None;
+    let plan = Plan::preview(job)?;
+    let summary = plan.summary();
+    *slot = Some(plan);
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn transfer(
+    job: Job,
+    session: State<'_, Session>,
+    tasks: State<'_, Mutex<Tasks>>,
+    progress: Channel<Summary>,
+) -> Result<Summary, String> {
+    let _operation = session
+        .operation
+        .try_lock()
+        .map_err(|_| "另一个任务正在运行")?;
+    let mut slot = session.plan.try_lock().map_err(|_| "另一个任务正在运行")?;
+    let plan = slot.take().ok_or("请先预览")?;
+    let label = job.tray_label();
+    tasks.lock().unwrap().manual = Some("单向补传 · 检查中…".into());
+    let result = plan.transfer(job, |summary| {
+        tasks.lock().unwrap().manual = Some(format!("{label} · 已传 {} 个文件", summary.count));
+        if summary.count > 0 {
+            let _ = progress.send(summary);
+        }
+    });
+    tasks.lock().unwrap().manual = None;
+    result
+}
+
+#[tauri::command]
+async fn save_task(mut job: SyncJob, tasks: State<'_, Mutex<Tasks>>) -> Result<i64, String> {
+    if job.device.is_empty() {
+        job.device = bidirectional::device_name();
+    }
+    tasks.lock().unwrap().save(job)
+}
+
+#[tauri::command]
+async fn task_action(
+    id: i64,
+    action: String,
+    tasks: State<'_, Mutex<Tasks>>,
+) -> Result<(), String> {
+    tasks.lock().unwrap().action(id, &action)
+}
+
+#[tauri::command]
+async fn list_tasks(tasks: State<'_, Mutex<Tasks>>) -> Result<Vec<Status>, String> {
+    Ok(tasks.lock().unwrap().list())
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn update_rows(
+    menu: &Menu<tauri::Wry>,
+    rows: &mut Vec<(MenuItem<tauri::Wry>, String)>,
+    labels: Vec<String>,
+) -> tauri::Result<()> {
+    while rows.len() > labels.len() {
+        menu.remove(&rows.last().unwrap().0)?;
+        rows.pop();
+    }
+    for (index, label) in labels.into_iter().enumerate() {
+        if let Some((item, previous)) = rows.get_mut(index) {
+            if *previous != label {
+                item.set_text(&label)?;
+                *previous = label;
+            }
+        } else {
+            let item = MenuItem::new(menu.app_handle(), &label, false, None::<&str>)?;
+            menu.insert(&item, index + 1)?;
+            rows.push((item, label));
+        }
+    }
+    Ok(())
+}
+
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "ui-smoke"))]
+    let data = app.path().app_data_dir()?;
+    #[cfg(feature = "ui-smoke")]
+    let data = {
+        let temporary = tempfile::tempdir()?;
+        let data = temporary.path().to_owned();
+        app.manage(temporary);
+        data
+    };
+    app.manage(Mutex::new(Tasks::open(data)?));
+    let item = |id, label| MenuItem::with_id(app, id, label, true, None::<&str>);
+    let open = item("open", "打开多端同步")?;
+    let run = item("now", "立即同步全部已启用任务")?;
+    let pause = item("pause", "暂停全部")?;
+    let quit = item("quit", "安全退出")?;
+    let menu = Menu::with_items(app, &[&open, &run, &pause, &quit])?;
+    TrayIconBuilder::new()
+        .menu(&menu)
+        .icon(app.default_window_icon().ok_or("缺少应用图标")?.clone())
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "quit" => app.state::<Mutex<Tasks>>().lock().unwrap().shutdown(),
+            action @ ("now" | "pause") => app.state::<Mutex<Tasks>>().lock().unwrap().all(action),
+            _ => (),
+        })
+        .build(app)?;
+    #[cfg(feature = "ui-smoke")]
+    smoke::check_tray(&menu)?;
+    let handle = app.handle().clone();
+    thread::spawn(move || {
+        let mut last = None;
+        let mut rows = Vec::new();
+        loop {
+            let (counts, labels, quitting) = {
+                let tasks = handle.state::<Mutex<Tasks>>();
+                let tasks = tasks.lock().unwrap();
+                (tasks.counts(), tasks.tray_rows(), tasks.quitting)
+            };
+            if quitting {
+                let session = handle.state::<Session>();
+                let _operation = session.operation.lock().unwrap();
+                handle.exit(0);
+                return;
+            }
+            if last != Some(counts) {
+                let _ = open.set_text(format!(
+                    "打开多端同步 · 已启用 {} · 处理中 {}",
+                    counts.0, counts.1
+                ));
+                last = Some(counts);
+            }
+            if let Err(err) = update_rows(&menu, &mut rows, labels) {
+                eprintln!("刷新托盘任务失败：{err}");
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+    });
+    let handle = app.handle().clone();
+    thread::spawn(move || loop {
+        let session = handle.state::<Session>();
+        if let Ok(_operation) = session.operation.try_lock() {
+            tasks::tick(&handle.state::<Mutex<Tasks>>());
+        }
+        thread::sleep(Duration::from_millis(300));
+    });
+    Ok(())
+}
+
+fn main() {
+    let builder = tauri::Builder::default();
+    let builder = if cfg!(feature = "ui-smoke") {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main(app)
+        }))
+    };
+    #[cfg(feature = "ui-smoke")]
+    let builder = smoke::attach(builder);
+    builder
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Session::default())
+        .setup(setup)
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            folder,
+            preview,
+            transfer,
+            save_task,
+            task_action,
+            list_tasks
+        ])
+        .run(tauri::generate_context!())
+        .expect("无法启动桌面窗口");
+}

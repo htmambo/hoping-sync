@@ -1,0 +1,289 @@
+use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{fs, path::PathBuf};
+use tempfile::TempDir;
+
+fn setup() -> (TempDir, PathBuf, PathBuf, SyncJob) {
+    let root = tempfile::tempdir().unwrap();
+    let left = root.path().join("本机");
+    let right = root.path().join("对端 2");
+    fs::create_dir(&left).unwrap();
+    fs::create_dir(&right).unwrap();
+    let job = SyncJob {
+        name: "测试".into(),
+        device: "hoping-pc1".into(),
+        local: left.display().to_string(),
+        other: right.display().to_string(),
+        nas: false,
+        host: String::new(),
+        user: String::new(),
+        port: 22,
+        delete_propagation: false,
+        watch: false,
+        minutes: 5,
+    };
+    (root, left, right, job)
+}
+
+fn run(job: &SyncJob, old: Option<&Baseline>) -> (Baseline, Report) {
+    synchronize(
+        job,
+        old,
+        None,
+        false,
+        false,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap()
+}
+
+#[test]
+fn both_directions_and_one_sided_edits() {
+    let (_root, left, right, job) = setup();
+    fs::create_dir(left.join("sub")).unwrap();
+    fs::write(left.join("sub/测试"), vec![123; 600000]).unwrap();
+    fs::write(right.join("empty"), "").unwrap();
+    fs::write(right.join(".hidden"), "hidden").unwrap();
+    let mut phases = Vec::new();
+    let (base, report) = synchronize(
+        &job,
+        None,
+        None,
+        false,
+        false,
+        &AtomicBool::new(false),
+        |phase| phases.push(phase),
+    )
+    .unwrap();
+    assert_eq!(
+        phases,
+        [
+            "本机 → 对端 · 1 个文件",
+            "对端 → 本机 · 1 个文件",
+            "校验并写入中…"
+        ]
+    );
+    assert_eq!((report.uploaded, report.downloaded), (1, 1));
+    assert_eq!(fs::read(right.join("sub/测试")).unwrap().len(), 600000);
+    assert!(!left.join(".hidden").exists());
+    fs::write(right.join("sub/测试"), "new").unwrap();
+    fs::write(left.join("empty"), "local").unwrap();
+    let (base, report) = run(&job, Some(&base));
+    assert_eq!((report.uploaded, report.downloaded), (1, 1));
+    assert_eq!(fs::read(left.join("sub/测试")).unwrap(), b"new");
+    assert_eq!(fs::read(right.join("empty")).unwrap(), b"local");
+    assert!(left.join(".hoping-sync-versions").exists());
+    assert_eq!(run(&job, Some(&base)).1.bytes, 0);
+}
+
+#[test]
+fn conflicting_versions_converge_without_duplicate_copies() {
+    let (_root, left, right, job) = setup();
+    fs::write(left.join("file"), "one").unwrap();
+    let (base, _) = run(&job, None);
+    fs::write(left.join("file"), "local").unwrap();
+    fs::write(right.join("file"), "other").unwrap();
+    let (base, report) = run(&job, Some(&base));
+    assert_eq!(report.conflicts, 1);
+    let saved = base[0]
+        .files
+        .keys()
+        .find(|name| name.contains("冲突-hoping-pc1"))
+        .unwrap();
+    for folder in [&left, &right] {
+        assert_eq!(fs::read(folder.join("file")).unwrap(), b"other");
+        assert_eq!(fs::read(folder.join(saved)).unwrap(), b"local");
+    }
+    let (base, report) = run(&job, Some(&base));
+    assert_eq!(
+        (base[0].files.len(), report.conflicts, report.bytes),
+        (2, 0, 0)
+    );
+    fs::write(left.join("file"), "same").unwrap();
+    fs::write(right.join("file"), "same").unwrap();
+    let (base, report) = run(&job, Some(&base));
+    assert_eq!(
+        (base[0].files.len(), report.conflicts, report.bytes),
+        (2, 0, 0)
+    );
+}
+
+#[test]
+fn restores_by_default_and_recycles_only_unchanged_files() {
+    let (_root, left, right, mut job) = setup();
+    fs::write(left.join("same"), "one").unwrap();
+    let (base, _) = run(&job, None);
+    fs::remove_file(left.join("same")).unwrap();
+    let (base, report) = run(&job, Some(&base));
+    assert_eq!(report.protected_deletions, 1);
+    assert!(left.join("same").exists());
+    job.delete_propagation = true;
+    fs::remove_file(right.join("same")).unwrap();
+    fs::write(left.join("same"), "modified").unwrap();
+    let (base, report) = run(&job, Some(&base));
+    assert_eq!(report.protected_deletions, 1);
+    assert_eq!(fs::read(right.join("same")).unwrap(), b"modified");
+    fs::remove_file(right.join("same")).unwrap();
+    let (_, report) = run(&job, Some(&base));
+    assert_eq!(report.recycled, 1);
+    assert!(!left.join("same").exists());
+    let saved = left
+        .join(".hoping-sync-trash")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(saved.join("same")).unwrap(), b"modified");
+}
+
+#[test]
+fn preview_never_writes_or_applies_changed_files() {
+    let (root, left, right, mut job) = setup();
+    fs::write(left.join("a"), "before").unwrap();
+    let cancel = AtomicBool::new(false);
+    let (preview, _) = synchronize(&job, None, None, true, false, &cancel, |_| {
+        panic!("preview must not transfer")
+    })
+    .unwrap();
+    assert!(!right.join("a").exists());
+    fs::write(left.join("a"), "after").unwrap();
+    assert!(synchronize(&job, None, Some(&preview), false, false, &cancel, |_| {}).is_err());
+    assert!(!right.join("a").exists());
+    #[cfg(unix)]
+    {
+        symlink(&left, right.join("link")).unwrap();
+        assert!(synchronize(&job, None, None, false, false, &cancel, |_| {}).is_err());
+    }
+    job.other = job.local.clone();
+    assert!(job.validate(&root.path().join("data")).is_err());
+}
+
+#[test]
+fn directory_replacement_never_propagates_a_deletion() {
+    let (_root, left, right, mut job) = setup();
+    job.delete_propagation = true;
+    fs::write(left.join("same"), "keep").unwrap();
+    let (base, _) = run(&job, None);
+    fs::remove_file(left.join("same")).unwrap();
+    fs::create_dir(left.join("same")).unwrap();
+    let cancel = AtomicBool::new(false);
+    assert!(synchronize(&job, Some(&base), None, false, false, &cancel, |_| {}).is_err());
+    assert_eq!(fs::read(right.join("same")).unwrap(), b"keep");
+    fs::rename(&left, left.with_file_name("old")).unwrap();
+    fs::create_dir(&left).unwrap();
+    assert!(synchronize(&job, Some(&base), None, false, false, &cancel, |_| {}).is_err());
+    assert_eq!(fs::read(right.join("same")).unwrap(), b"keep");
+}
+
+#[test]
+#[cfg(unix)]
+fn rejects_redirected_parent_after_scan() {
+    let (root, left, right, _) = setup();
+    fs::create_dir(left.join("sub")).unwrap();
+    fs::write(left.join("sub/file"), "unchanged").unwrap();
+    let cancel = AtomicBool::new(false);
+    let (mut source, snapshot) =
+        Peer::open(left.to_str().unwrap(), None, false, None, &cancel).unwrap();
+    let (mut target, _) = Peer::open(right.to_str().unwrap(), None, false, None, &cancel).unwrap();
+    source
+        .stage(&mut target, &["sub/file".into()], &cancel)
+        .unwrap();
+    symlink(root.path(), right.join("sub")).unwrap();
+    assert!(target
+        .commit("sub/file", "-", &snapshot.files["sub/file"].hash)
+        .is_err());
+    assert!(!root.path().join("file").exists());
+}
+
+#[test]
+fn clients_share_a_hub_but_keep_independent_history() {
+    let (root, left, hub, first) = setup();
+    let right = root.path().join("另一台电脑");
+    fs::create_dir(&right).unwrap();
+    let second = SyncJob {
+        local: right.display().to_string(),
+        device: "hoping-pc2".into(),
+        ..first.clone()
+    };
+    let name = "方案 'demo' [1] $x.txt";
+    fs::write(left.join(name), "one").unwrap();
+    let (first_base, _) = run(&first, None);
+    let (second_base, _) = run(&second, None);
+    assert_eq!(fs::read(right.join(name)).unwrap(), b"one");
+    fs::write(right.join(name), "two").unwrap();
+    let (second_base, _) = run(&second, Some(&second_base));
+    let (first_base, report) = run(&first, Some(&first_base));
+    assert_eq!(report.downloaded, 1);
+    assert_eq!(fs::read(left.join(name)).unwrap(), b"two");
+    fs::write(left.join(name), "new from first").unwrap();
+    fs::write(right.join(name), "new from second").unwrap();
+    let (first_base, _) = run(&first, Some(&first_base));
+    let (preview, report) = synchronize(
+        &second,
+        Some(&second_base),
+        None,
+        true,
+        false,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.conflicts, 1);
+    assert_eq!(fs::read(right.join(name)).unwrap(), b"new from second");
+    assert_eq!(right.read_dir().unwrap().count(), 1);
+    let (second_base, report) = synchronize(
+        &second,
+        Some(&second_base),
+        Some(&preview),
+        false,
+        false,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.conflicts, 1);
+    let saved = second_base[0]
+        .files
+        .keys()
+        .find(|file| file.contains("冲突-hoping-pc2"))
+        .unwrap();
+    assert!(saved.ends_with(".txt"));
+    run(&first, Some(&first_base));
+    for folder in [&left, &right, &hub] {
+        assert_eq!(fs::read(folder.join(name)).unwrap(), b"new from first");
+        assert_eq!(fs::read(folder.join(saved)).unwrap(), b"new from second");
+    }
+    assert!(!hub.read_dir().unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".hoping-sync-stage-")));
+}
+
+#[test]
+fn case_conflict_is_rejected_before_writes() {
+    let (_root, left, right, job) = setup();
+    fs::write(left.join("a.txt"), "one").unwrap();
+    fs::write(right.join("A.txt"), "two").unwrap();
+    let cancel = AtomicBool::new(false);
+    assert!(synchronize(&job, None, None, false, false, &cancel, |_| {}).is_err());
+    assert_eq!(fs::read(left.join("a.txt")).unwrap(), b"one");
+    assert_eq!(fs::read(right.join("A.txt")).unwrap(), b"two");
+}
+
+#[test]
+fn concurrent_client_must_wait_for_hub_lock() {
+    let (_root, left, hub, job) = setup();
+    let cancel = AtomicBool::new(false);
+    let (lock, _) = Peer::open(hub.to_str().unwrap(), None, false, None, &cancel).unwrap();
+    fs::write(left.join("file"), "data").unwrap();
+    let err = synchronize(&job, None, None, false, false, &cancel, |_| {}).unwrap_err();
+    assert!(err.contains("另一客户端"), "{err}");
+    assert!(!hub.join("file").exists());
+    drop(lock);
+    assert_eq!(run(&job, None).1.uploaded, 1);
+}

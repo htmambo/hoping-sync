@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>多端同步</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header>
+    <svg width="42" height="42" viewBox="0 0 128 128" aria-hidden="true">
+      <rect width="128" height="128" rx="32" fill="#0d5654"/>
+      <g stroke-linejoin="round" stroke-linecap="round" stroke-width="10" fill="none">
+        <path stroke="#9af2c6" d="M21 74 Q64 2 105 60 M84 60 H105 V39"/>
+        <path stroke="white" d="M107 54 Q64 126 23 68 M44 68 H23 V89"/>
+      </g>
+    </svg>
+    <div><h1>多端同步</h1><small>NAS 文件同步 · 非官方客户端</small></div>
+    <span class="badge">关闭窗口后驻留托盘</span>
+  </header>
+  <main>
+    <form id="job">
+      <fieldset id="settings">
+        <div class="modes">
+          <label><input type="radio" name="mode" value="upload"><span>本机 → NAS</span></label>
+          <label><input type="radio" name="mode" value="download"><span>NAS → 本机</span></label>
+          <label><input type="radio" name="mode" value="local"><span>本地复制</span></label>
+          <label><input type="radio" name="mode" value="both" checked><span>双向同步</span></label>
+        </div>
+        <div id="taskOptions" hidden>
+          <label>任务名 <input id="taskName" maxlength="64" placeholder="如：文档同步"></label>
+          <label>设备名 <input id="device" maxlength="32" placeholder="默认使用主机名"></label>
+          <label>对端 <select id="peer"><option value="nas">NAS · rsync</option><option value="local">本地目录</option></select></label>
+          <label>每 <input id="interval" type="number" min="1" max="1440" value="15"> 分钟</label>
+          <label><input id="watch" type="checkbox"> 监听本机变化</label>
+          <label><input id="propagate" type="checkbox"> 传播删除</label>
+        </div>
+        <div id="connection">
+          <label>NAS 地址<input id="host" value="192.168.50.50" required></label>
+          <label>SSH 用户<input id="user" value="hoping" required></label>
+          <label>端口<input id="port" type="number" value="22" min="1" max="65535" required></label>
+        </div>
+        <div class="path"><label id="localLabel" for="local">本机来源</label><input id="local" placeholder="请选择本机文件夹" required><button type="button" id="pickLocal">选择…</button></div>
+        <div class="path"><label id="otherLabel" for="other">NAS 目标</label><input id="other" placeholder="例如 /vol1/1000/备份" required><button type="button" id="pickOther" hidden>选择…</button></div>
+        <div class="info"><small id="hint"></small><button id="scan">预览差异</button></div>
+      </fieldset>
+    </form>
+    <section id="taskPanel" hidden>
+      <div class="heading"><h2>双向任务</h2><strong id="taskCount"></strong><small>保存后先预览，首次同步完成才能启动定时任务。</small></div>
+      <div id="tasks"></div>
+    </section>
+    <section id="oneWay">
+      <div class="heading"><h2>待复制文件</h2><strong id="stats"></strong><input type="search" id="filter" placeholder="筛选路径" hidden></div>
+      <div id="list"><div id="rows"></div><button type="button" id="more" hidden>显示更多</button><p id="empty">选择目录后，点击「预览差异」查看新增文件。</p></div>
+    </section>
+    <footer><div><p id="status" role="status">不覆盖同名文件，不删除文件。跳过隐藏项、空目录及符号链接。</p><progress id="progress" hidden></progress></div><button class="primary" id="copy" disabled>开始复制</button></footer>
+  </main>
+  <dialog id="taskConfirm"><h2 id="taskTitle"></h2><p id="taskDetails"></p><form method="dialog"><button>取消</button><button class="primary" value="yes">确认</button></form></dialog>
+  <dialog id="confirm"><h2>确认复制</h2><p id="details"></p><small>复制预览清单中各路径的当前内容。若源文件已更改，请取消并重新预览。</small><form method="dialog"><button>取消</button><button class="primary" value="yes">确认复制</button></form></dialog>
+</body>
+</html>
