@@ -95,7 +95,10 @@ dialog form { margin-top: 20px; justify-content: flex-end; }
 #useDevice { font-size: 13px; padding: 8px; }
 #interval, #auditHours { width: 80px; }
 #taskOptions label { white-space: nowrap; }
-#taskOptions input[type=checkbox] { accent-color: var(--focus); }
+#taskOptions input[type=checkbox], #filters input { accent-color: var(--focus); }
+#filterFields { display: grid; gap: 12px; margin-top: 18px; }
+#filterFields label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+#exclude { font: inherit; padding: 8px; color: inherit; background: var(--surface); border: 1px solid var(--control); border-radius: 8px; resize: vertical; }
 #tasks { overflow: auto; padding: 0 18px; }
 article { padding: 14px 0; display: grid; gap: 7px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 article button { padding: 5px 12px; font-size: 13px; }

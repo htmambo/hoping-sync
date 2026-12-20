@@ -1,5 +1,5 @@
 use crate::sync::{directory, endpoint};
-use hoping_sync_agent::Changes;
+use hoping_sync_agent::{Changes, Filters};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,6 +39,8 @@ pub enum SyncMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncJob {
     pub name: String,
+    #[serde(default)]
+    pub filters: Filters,
     #[serde(default)]
     pub sync_mode: SyncMode,
     #[serde(default = "device_name")]
@@ -122,6 +124,7 @@ impl SyncJob {
     }
 
     pub fn validate(&self, data: &Path) -> Result<()> {
+        self.filters.compile()?;
         if self.device.is_empty()
             || self.device.chars().count() > 32
             || !self
@@ -168,12 +171,38 @@ impl PartialEq for FileState {
     }
 }
 
+// The Agent and Unix client stamp is inode:mtime_sec:mtime_nsec:ctime_sec:ctime_nsec.
+fn stamp_time(stamp: &str) -> Result<i128> {
+    let mut parts = stamp.split(':').skip(1);
+    let mut number = || {
+        parts
+            .next()
+            .and_then(|part| part.parse::<i128>().ok())
+            .ok_or("无效的文件时间戳")
+    };
+    let seconds = number()?;
+    let nanos = number()?;
+    if i64::try_from(seconds).is_err() || !(0..1_000_000_000).contains(&nanos) {
+        return Err("无效的文件时间戳".into());
+    }
+    Ok(seconds * 1_000_000_000 + nanos)
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     identity: String,
+    #[serde(default)]
+    filters: Filters,
+    // The last common content survives a temporary truncation. The live
+    // snapshot still needs the zero size for incremental scans on either side.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    before_empty: BTreeMap<String, FileState>,
     files: BTreeMap<String, FileState>,
     #[serde(default)]
     folders: BTreeSet<String>,
+    // Only needed between a full manual preview and its confirmation.
+    #[serde(skip)]
+    modified: BTreeMap<String, i128>,
     #[serde(default)]
     cursor: String,
     #[serde(default)]
@@ -227,8 +256,7 @@ fn check_names(snapshots: &Baseline) -> Result<()> {
     for snapshot in snapshots {
         for path in snapshot.files.keys().chain(&snapshot.folders) {
             for part in path.split('/') {
-                if part.is_empty()
-                    || part.starts_with('.')
+                if hoping_sync_agent::reserved(part)
                     || part.contains(['\\', ':'])
                     || part.chars().any(char::is_control)
                 {
@@ -270,6 +298,8 @@ pub struct Report {
     planned_dirs: usize,
     #[serde(default)]
     removed_dirs: usize,
+    #[serde(default)]
+    corrected_times: usize,
     bytes: u64,
     messages: Vec<String>,
     #[serde(skip)]
@@ -300,6 +330,9 @@ impl Report {
         }
         if self.removed_dirs > 0 {
             summary.push_str(&format!(" · 清理空目录 {}", self.removed_dirs));
+        }
+        if self.corrected_times > 0 {
+            summary.push_str(&format!(" · 校正 NAS 修改时间 {}", self.corrected_times));
         }
         summary
     }
@@ -333,6 +366,8 @@ struct ScanProgress<'a> {
     cursor: &'a str,
     now: u64,
     remote_delta: bool,
+    track_times: bool,
+    filters: Filters,
 }
 
 impl<'a> ScanProgress<'a> {
@@ -355,6 +390,8 @@ impl<'a> ScanProgress<'a> {
                 .unwrap_or_default()
                 .as_secs(),
             remote_delta: false,
+            track_times: false,
+            filters: Filters::default(),
         }
     }
 
@@ -464,6 +501,7 @@ impl Checkpoint {
     ) -> Result<Option<Poll>> {
         check(cancel)?;
         let mut scan = ScanProgress::new(cancel, false, progress);
+        scan.filters = job.filters.clone();
         if !within_audit(scan.now, self.last_full, job) {
             return Ok(None);
         }
@@ -495,6 +533,14 @@ pub enum Run<'a> {
     Background(&'a Changes, Option<Box<Poll>>),
 }
 
+fn include_parents(dirs: &mut BTreeSet<String>, path: &str) {
+    for (end, _) in path.rmatch_indices('/') {
+        if !dirs.insert(path[..end].to_owned()) {
+            break;
+        }
+    }
+}
+
 pub fn synchronize(
     job: &SyncJob,
     previous: Option<&Baseline>,
@@ -508,8 +554,14 @@ pub fn synchronize(
     let background = matches!(run, Run::Background(..));
     let cached = |index: usize| previous.map(|base| &base[index]);
     let mut scan = ScanProgress::new(cancel, dry_run, &mut progress);
+    scan.filters = job.filters.clone();
+    scan.track_times = job.nas && !background;
     if let (Run::Background(changes, _), Some([_, remote])) = (&run, previous) {
-        if job.nas && !remote.cursor.is_empty() && within_audit(scan.now, remote.last_full, job) {
+        if job.nas
+            && remote.filters == job.filters
+            && !remote.cursor.is_empty()
+            && within_audit(scan.now, remote.last_full, job)
+        {
             scan.cursor = &remote.cursor;
             if !changes.rescan {
                 scan.local_changes = Some(changes);
@@ -555,13 +607,25 @@ pub fn synchronize(
         return Err(format!("文件与目录同名，请先处理：{path}"));
     }
     let mut current = [local, other];
+    for snapshot in &mut current {
+        snapshot.filters = job.filters.clone();
+        snapshot.before_empty.clear();
+    }
     check_names(&current)?;
-    if preview.is_some_and(|expected| expected != &current) {
+    if preview.is_some_and(|expected| {
+        expected != &current
+            || expected
+                .iter()
+                .zip(&current)
+                .any(|(old, new)| old.modified != new.modified)
+    }) {
         return Err("文件与预览不一致，请重新预览".into());
     }
     let mut peers = [left, right];
     let mut transfers = [Vec::new(), Vec::new()];
     let mut recycle = Vec::new();
+    let mut time_updates = Vec::new();
+    let mut upload_dirs = BTreeSet::new();
     let mut forks = Vec::new();
     let mut report = Report::default();
     if job.nas {
@@ -586,11 +650,41 @@ pub fn synchronize(
     for path in paths {
         check(cancel)?;
         let [local, remote] = current.each_ref().map(|snapshot| snapshot.files.get(&path));
-        if local == remote {
+        let empty = job.filters.empty
+            && [local, remote]
+                .into_iter()
+                .flatten()
+                .any(|file| file.size == 0);
+        if !empty && local == remote {
+            if job.nas && !background && current[0].modified[&path] != current[1].modified[&path] {
+                report.corrected_times += 1;
+                report.log(format!("校正 NAS 文件修改时间：{path}"));
+                time_updates.push(path);
+            }
             continue;
         }
-        let [old_local, old_remote] =
+        let mut old_files =
             [0, 1].map(|index| previous.and_then(|old| old[index].files.get(&path)));
+        if let Some(old) = previous.filter(|old| old[0].filters.empty) {
+            if old_files.iter().flatten().any(|file| file.size == 0) {
+                let common = old[0]
+                    .before_empty
+                    .get(&path)
+                    .filter(|_| local.is_some() && remote.is_some());
+                old_files = [common, common];
+            }
+        }
+        let [old_local, old_remote] = old_files;
+        // A zero-length file may be a placeholder or mid-write. Ignore the
+        // entire pair so the other copy cannot be deleted or restored over it.
+        if empty {
+            if old_local == old_remote {
+                if let Some(common) = old_local {
+                    current[0].before_empty.insert(path, common.clone());
+                }
+            }
+            continue;
+        }
         let conflict = old_local != old_remote || (local != old_local && remote != old_remote);
         let side = match (local, remote) {
             (Some(file), Some(_)) if conflict => {
@@ -608,6 +702,9 @@ pub fn synchronize(
                 let source = usize::from(local.is_none());
                 if old_local.is_some() || old_remote.is_some() {
                     if job.delete_propagation && !conflict {
+                        if job.nas && source == 1 {
+                            include_parents(&mut upload_dirs, &path);
+                        }
                         report.recycled += 1;
                         report.log(format!(
                             "移入{}回收目录：{path}",
@@ -650,6 +747,26 @@ pub fn synchronize(
             }
         ));
         transfers[side].push(path);
+    }
+    if job.nas {
+        for path in &transfers[0] {
+            include_parents(&mut upload_dirs, path);
+        }
+        if !background {
+            let mut download_dirs = BTreeSet::new();
+            for path in &transfers[1] {
+                include_parents(&mut download_dirs, path);
+            }
+            for path in current[0].folders.intersection(&current[1].folders) {
+                if !download_dirs.contains(path)
+                    && current[0].modified[path] != current[1].modified[path]
+                    && upload_dirs.insert(path.clone())
+                {
+                    report.corrected_times += 1;
+                    report.log(format!("校正 NAS 目录修改时间：{path}"));
+                }
+            }
+        }
     }
     if !dry_run {
         for (path, saved) in &forks {
@@ -748,12 +865,33 @@ pub fn synchronize(
             }
             peers[1 - side].verify(path, "-")?;
             if peers[side].remove_empty_dir(path)? {
+                if job.nas && side == 1 {
+                    include_parents(&mut upload_dirs, path);
+                }
                 current[side].folders.remove(path);
                 report.removed_dirs += 1;
                 report.log(format!("已移除{label}空目录：{path}"));
             } else {
                 report.log(format!("保留{label}非空目录：{path}"));
             }
+        }
+    }
+    if !dry_run {
+        if let [Peer::Local(local), Peer::Nas(remote)] = &mut peers {
+            upload_dirs.retain(|path| {
+                current[0].folders.contains(path) && current[1].folders.contains(path)
+            });
+            let count = time_updates.len() + upload_dirs.len();
+            if count > 0 {
+                progress(format!("同步 NAS 修改时间 · {count} 项"));
+                remote.sync_times(local, &current, &time_updates, &upload_dirs, cancel)?;
+                for path in time_updates {
+                    current[1].files.get_mut(&path).unwrap().stamp.clear();
+                }
+            }
+        }
+        for snapshot in &mut current {
+            snapshot.modified = BTreeMap::new();
         }
     }
     check(cancel)?;

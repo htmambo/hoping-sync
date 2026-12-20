@@ -48,6 +48,7 @@
           <label>完整核对周期 <input id="auditHours" type="number" min="1" max="720" value="24"> 小时</label>
           <label><input id="watch" type="checkbox"> 监听本机变化</label>
           <label><input id="propagate" type="checkbox"> 传播删除</label>
+          <button type="button" id="openFilters">同步过滤</button>
         </div>
         <div id="connection">
           <label>NAS 地址<input id="host" value="192.168.50.50" required></label>
@@ -73,6 +74,20 @@
     </section>
     <footer><div><p id="status" role="status">不覆盖同名文件，不删除文件。跳过隐藏项、空目录及符号链接。</p><progress id="progress" hidden></progress></div><button class="primary" id="copy" disabled>开始复制</button></footer>
   </main>
+  <dialog id="filters" aria-labelledby="filtersTitle">
+    <h2 id="filtersTitle">同步过滤</h2>
+    <div id="filterFields">
+      <label><input type="checkbox" id="system"> 系统文件与目录 <small>.DS_Store、Thumbs.db、desktop.ini</small></label>
+      <label><input type="checkbox" id="temporary"> 临时文件 <small>Vim 交换文件、Office 锁文件、*.tmp、*~</small></label>
+      <label><input type="checkbox" id="emptyFiles"> 零字节文件</label>
+      <label><input type="checkbox" id="dotFiles"> 点开头的文件 <small>.env、.gitignore</small></label>
+      <label><input type="checkbox" id="dotDirs"> 点开头的文件夹 <small>.config、.git</small></label>
+      <label for="exclude">额外排除的文件或文件夹名称 <small>每行一条，支持 * 和 ?</small></label>
+      <textarea id="exclude" rows="4" placeholder=".git&#10;*.bak&#10;node_modules" spellcheck="false"></textarea>
+      <small>勾选的项目在两端都会跳过。应用的暂存、历史和回收目录始终排除。</small>
+    </div>
+    <form method="dialog"><button id="cancelFilters">取消</button><button class="primary" id="applyFilters" value="apply">应用到表单</button></form>
+  </dialog>
   <dialog id="history" aria-labelledby="historyTitle">
     <div class="heading">
       <h2 id="historyTitle">同步日志</h2>

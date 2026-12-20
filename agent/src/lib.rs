@@ -1,9 +1,126 @@
 //! Shared path tracking for the desktop watcher and the Linux NAS agent.
-use notify::{event::AccessKind, Event, EventKind};
+use notify::{
+    event::{AccessKind, ModifyKind},
+    Event, EventKind,
+};
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
 pub const MAX_PATHS: usize = 50_000;
 pub const PROTOCOL: &str = "1";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Filters {
+    pub dot_files: bool,
+    pub dot_dirs: bool,
+    pub system: bool,
+    pub temporary: bool,
+    pub empty: bool,
+    pub exclude: Vec<String>,
+}
+
+// Existing tasks and older clients excluded all dot-prefixed names.
+impl Default for Filters {
+    fn default() -> Self {
+        Self {
+            dot_files: true,
+            dot_dirs: true,
+            system: false,
+            temporary: false,
+            empty: false,
+            exclude: Vec::new(),
+        }
+    }
+}
+
+pub fn reserved(name: &str) -> bool {
+    const PREFIX: &str = ".hoping-sync-";
+    matches!(name, "" | "." | "..")
+        || name
+            .get(..PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
+
+pub struct Rules {
+    filters: Filters,
+    patterns: Vec<glob::Pattern>,
+}
+
+impl Filters {
+    pub fn compile(&self) -> Result<Rules, String> {
+        if self.exclude.len() > 100 {
+            return Err("自定义过滤规则最多 100 条".into());
+        }
+        let mut patterns = Vec::new();
+        for text in &self.exclude {
+            if text.is_empty()
+                || text.len() > 255
+                || text.contains(['/', '\\'])
+                || text.chars().any(char::is_control)
+            {
+                return Err(format!("请填写文件或目录名称，每条最多 255 字节：{text}"));
+            }
+            patterns.push(glob::Pattern::new(text).map_err(|_| format!("无效的过滤规则：{text}"))?);
+        }
+        Ok(Rules {
+            filters: self.clone(),
+            patterns,
+        })
+    }
+}
+
+impl Rules {
+    // A removed path has no type. Keep the reset if either type was visible.
+    pub fn excludes_path(&self, path: &str) -> bool {
+        let mut parts = path.rsplit('/');
+        let name = parts.next().unwrap_or_default();
+        (self.excludes(name, true) && self.excludes(name, false))
+            || parts.any(|part| self.excludes(part, true))
+    }
+
+    pub fn excludes(&self, name: &str, directory: bool) -> bool {
+        let filters = &self.filters;
+        let skip_dot = if directory {
+            filters.dot_dirs
+        } else {
+            filters.dot_files
+        };
+        if reserved(name) || skip_dot && name.starts_with('.') {
+            return true;
+        }
+        if filters.system
+            && (name.starts_with("._")
+                || matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    ".ds_store"
+                        | ".appledouble"
+                        | ".spotlight-v100"
+                        | ".trashes"
+                        | ".fseventsd"
+                        | "thumbs.db"
+                        | "desktop.ini"
+                        | "$recycle.bin"
+                        | "system volume information"
+                ))
+        {
+            return true;
+        }
+        if filters.temporary && !directory {
+            let lower = name.to_ascii_lowercase();
+            if name.starts_with("~$")
+                || name.starts_with(".~lock.")
+                || name.ends_with('~')
+                || [".swp", ".swo", ".swn", ".swm", ".tmp"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+            {
+                return true;
+            }
+        }
+        self.patterns.iter().any(|rule| rule.matches(name))
+    }
+}
 
 #[derive(Default)]
 pub struct Changes {
@@ -28,6 +145,13 @@ impl Changes {
         }
         let mut dirty = false;
         for path in event.paths {
+            // Restoring a directory's mtime produces IN_ATTRIB, not a change
+            // to its children. Recording it would rescan the whole subtree.
+            if matches!(event.kind, EventKind::Modify(ModifyKind::Metadata(_)))
+                && path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            {
+                continue;
+            }
             let Some(name) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
                 self.rescan = true;
                 return true;
@@ -37,7 +161,7 @@ impl Changes {
                 self.rescan = true;
                 return true;
             }
-            if !name.split('/').any(|part| part.starts_with('.')) {
+            if !name.split('/').any(reserved) {
                 self.paths.insert(name);
                 dirty = true;
             }

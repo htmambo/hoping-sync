@@ -14,6 +14,32 @@ let refreshVersion = 0;
 let initialLoad = true;
 let selectedTask = null;
 let editing = false;
+const newFilters = { system: true, temporary: true, empty: false, dot_files: true, dot_dirs: true, exclude: [] };
+let filters = newFilters;
+const filterInputs = { system: 'system', temporary: 'temporary', empty: 'emptyFiles', dot_files: 'dotFiles', dot_dirs: 'dotDirs' };
+
+byId('openFilters').onclick = () => {
+  const viewing = selectedTask !== null && !editing;
+  for (const [key, id] of Object.entries(filterInputs)) {
+    byId(id).checked = filters[key];
+    byId(id).disabled = viewing;
+  }
+  byId('exclude').value = filters.exclude.join('\n');
+  byId('exclude').readOnly = viewing;
+  byId('applyFilters').hidden = viewing;
+  byId('cancelFilters').textContent = viewing ? '关闭' : '取消';
+  byId('filters').returnValue = '';
+  byId('filters').showModal();
+};
+
+byId('filters').onclose = () => {
+  if (byId('filters').returnValue !== 'apply') return;
+  const exclude = byId('exclude').value.split('\n').map(line => line.trim()).filter(Boolean);
+  filters = { exclude: [...new Set(exclude)] };
+  for (const [key, id] of Object.entries(filterInputs)) filters[key] = byId(id).checked;
+  initialLoad = false;
+  invalidate();
+};
 
 function readJob() {
   return { mode: mode(), local: byId('local').value, other: byId('other').value,
@@ -181,6 +207,7 @@ function updateSchedule() {
 function showTask(task, edit = false) {
   const job = task?.job;
   selectedTask = task ?? null;
+  filters = job?.filters ?? newFilters;
   editing = edit;
   for (const button of byId('tasks').querySelectorAll('button')) {
     button.disabled = lockAction(button.closest('article').dataset.id, button.dataset.action);
@@ -233,6 +260,7 @@ function reportText(report) {
   let text = `本机 → 对端 ${report.uploaded} · 对端 → 本机 ${report.downloaded} · ${describe(report.bytes)} · 冲突 ${report.conflicts} · 保护删除 ${report.protected_deletions} · 回收 ${report.recycled}`;
   if (report.planned_dirs) text += ` · 待检查空目录 ${report.planned_dirs}`;
   if (report.removed_dirs) text += ` · 清理空目录 ${report.removed_dirs}`;
+  if (report.corrected_times) text += ` · 校正 NAS 修改时间 ${report.corrected_times}`;
   return text;
 }
 
@@ -257,7 +285,7 @@ async function saveTask() {
   const automatic = byId('automatic').checked;
   const inactiveMode = previous?.sync_mode === 'paused' ? 'paused' : 'manual';
   const job = { ...readJob(), name: byId('taskName').value.trim(), device: byId('device').value.trim(), nas: byId('peer').value === 'nas',
-    sync_mode: automatic ? 'automatic' : inactiveMode,
+    sync_mode: automatic ? 'automatic' : inactiveMode, filters,
     watch: byId('peer').value === 'nas' || byId('watch').checked, delete_propagation: byId('propagate').checked,
     minutes: Number(byId('interval').value), audit_hours: byId('peer').value === 'nas' ? Number(byId('auditHours').value) : 24 };
   const moved = endpointsChanged(job);

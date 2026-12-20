@@ -1,4 +1,4 @@
-use hoping_sync_agent::{Changes, MAX_PATHS};
+use hoping_sync_agent::{reserved, Changes, Filters, Rules, MAX_PATHS};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -178,7 +178,8 @@ impl Root {
         }
     }
 
-    fn changes(&self, cursor: &str) -> Result<()> {
+    fn changes(&self, cursor: &str, filters: Filters) -> Result<()> {
+        let rules = filters.compile()?;
         self.ensure_running()?;
         let mut db = Connection::open_with_flags(&self.db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let tx = db.transaction()?;
@@ -207,24 +208,27 @@ impl Root {
         if since.is_some() {
             write!(output, "delta\0")?;
             for name in dirty.roots() {
+                if rules.excludes_path(name) {
+                    continue;
+                }
                 write!(output, "reset\0{name}\0")?;
-                self.scan(name, &mut output)?;
+                self.scan(name, &rules, &mut output)?;
             }
         } else {
             write!(output, "full\0")?;
-            self.scan("", &mut output)?;
+            self.scan("", &rules, &mut output)?;
         }
         self.check()?;
         output.flush()?;
         Ok(())
     }
 
-    fn scan(&self, name: &str, out: &mut impl Write) -> Result<()> {
+    fn scan(&self, name: &str, rules: &Rules, out: &mut impl Write) -> Result<()> {
         let mut start = self.path.clone();
         let device = self.path.metadata()?.dev();
         if !name.is_empty() {
             for part in name.split('/') {
-                if part.is_empty() || part.starts_with('.') {
+                if reserved(part) {
                     return Err("无效的变更路径".into());
                 }
                 start.push(part);
@@ -241,7 +245,10 @@ impl Root {
         for entry in WalkDir::new(start)
             .follow_root_links(false)
             .into_iter()
-            .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| {
+                e.path() == self.path
+                    || !rules.excludes(&e.file_name().to_string_lossy(), e.file_type().is_dir())
+            })
         {
             let entry = entry?;
             let relative = entry
@@ -285,7 +292,12 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         [op, path] if op == "watch" => Root::open(path)?.watch(),
-        [op, path, cursor] if op == "changes" => Root::open(path)?.changes(cursor),
+        [op, path, cursor] if op == "changes" => {
+            Root::open(path)?.changes(cursor, Filters::default())
+        }
+        [op, path, cursor, filters] if op == "changes" => {
+            Root::open(path)?.changes(cursor, serde_json::from_str(filters)?)
+        }
         _ => Err("用法：hoping-sync-agent watch /同步目录 或 changes /同步目录 序号".into()),
     }
 }

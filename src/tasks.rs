@@ -397,6 +397,7 @@ impl Tasks {
             initialized = current.initialized && current.job.same_endpoints(&job);
             keep_listener = initialized
                 && current.enabled
+                && current.job.filters == job.filters
                 && job.sync_mode == SyncMode::Automatic
                 && (job.nas || current.job.watch == job.watch);
         }
@@ -743,6 +744,7 @@ mod tests {
         fs::create_dir(&other).unwrap();
         SyncJob {
             name: name.into(),
+            filters: Default::default(),
             sync_mode: SyncMode::Manual,
             device: "test-pc".into(),
             local: local.display().to_string(),
@@ -772,6 +774,7 @@ mod tests {
         let mut legacy = serde_json::to_value(job).unwrap();
         legacy.as_object_mut().unwrap().remove("audit_hours");
         legacy.as_object_mut().unwrap().remove("sync_mode");
+        legacy.as_object_mut().unwrap().remove("filters");
         tasks
             .db
             .execute(
@@ -786,6 +789,7 @@ mod tests {
         let work = tasks.next().unwrap();
         assert!(work.changes.rescan);
         assert_eq!(work.job.audit_hours, 24);
+        assert_eq!(work.job.filters, hoping_sync_agent::Filters::default());
         tasks.finish(id, work.action, Err("离线".into()));
         tasks.action(id, "pause").unwrap();
         drop(tasks);

@@ -18,6 +18,7 @@ if command -v stdbuf >/dev/null; then unbuffered=(stdbuf -o0); fi
 field version
 field protocol
 field cursor
+field filters
 [[ $(uname -s) == Linux ]] || fail 'NAS Agent 需要 Linux'
 bin="$HOME/.local/bin"
 agent="$bin/hoping-sync-agent"
@@ -65,7 +66,7 @@ fi
 exec 7< "$agent"
 exec 8>&-
 reply ready
-/proc/self/fd/7 changes "$root" "$cursor" 9<&-
+/proc/self/fd/7 changes "$root" "$cursor" "$filters" 9<&-
 exec 7<&-
 reply end
 
@@ -74,7 +75,8 @@ verify_root() {
 }
 
 check_path() {
-    [[ -n $1 && $1 != /* && $1 != .* && $1 != */.* && $1 != *//* && $1 != *$'\n'* && $1 != *$'\r'* ]] || fail '拒绝非法路径'
+    [[ -n $1 && $1 != /* && $1 != *//* && $1 != *$'\n'* && $1 != *$'\r'* ]] || fail '拒绝非法路径'
+    case /${1,,}/ in */./*|*/../*|*/.hoping-sync-*) fail '拒绝保留路径' ;; esac
 }
 
 check_real() {
@@ -103,7 +105,7 @@ backup() {
     if [[ $1 == trash ]]; then
         mv -T -- "$path" "$saved"
     else
-        cp --reflink=auto -- "$path" "$saved"
+        cp --reflink=auto --preserve=timestamps -- "$path" "$saved"
         verify "$saved" "$expected"
     fi
 }
@@ -118,6 +120,26 @@ trap cleanup EXIT
 while field operation; do
     verify_root
     case $operation in
+        times)
+            while field path && [[ -n $path ]]; do
+                field expected
+                field modified
+                check_path "$path"
+                check_real "$path"
+                [[ $modified =~ ^-?[0-9]+\.[0-9]{9}$ ]] || fail '时间戳无效'
+                if [[ $expected == dir ]]; then
+                    [[ -d $path ]] || fail "目录已变化：$path"
+                else
+                    [[ -f $path ]] || fail "文件已变化：$path"
+                    read -r inode mtime _ mt _ ctime _ ct _ links < <(stat -c '%i %Y %y %Z %z %h' -- "$path")
+                    mn=$((10#${mt#*.}))
+                    cn=$((10#${ct#*.}))
+                    [[ $links == 1 && $inode:$mtime:$mn:$ctime:$cn == "$expected" ]] || fail "文件已变化或存在硬链接：$path"
+                fi
+                touch -hcm -d "@$modified" -- "$path" || fail "无法设置修改时间：$path"
+            done
+            reply ok
+            ;;
         hash)
             names=()
             while field path && [[ -n $path ]]; do

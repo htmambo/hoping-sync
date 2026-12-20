@@ -12,6 +12,7 @@ fn setup() -> (TempDir, PathBuf, PathBuf, SyncJob) {
     fs::create_dir(&right).unwrap();
     let job = SyncJob {
         name: "测试".into(),
+        filters: Default::default(),
         sync_mode: SyncMode::Manual,
         device: "hoping-pc1".into(),
         local: left.display().to_string(),
@@ -30,6 +31,91 @@ fn setup() -> (TempDir, PathBuf, PathBuf, SyncJob) {
 
 fn run(job: &SyncJob, old: Option<&Baseline>) -> (Baseline, Report) {
     synchronize(job, old, None, Run::Apply, &AtomicBool::new(false), |_| {}).unwrap()
+}
+
+#[test]
+fn task_filters_treat_dot_files_and_directories_independently() {
+    let (_temp, left, right, mut job) = setup();
+    job.filters = Filters {
+        system: true,
+        temporary: true,
+        dot_files: false,
+        dot_dirs: true,
+        empty: true,
+        exclude: vec!["*.bak".into(), "cache?".into()],
+    };
+    fs::create_dir(left.join(".config")).unwrap();
+    fs::create_dir(left.join("cache1")).unwrap();
+    fs::create_dir(left.join(".hoping-sync-trash")).unwrap();
+    for name in [
+        ".env",
+        ".config/settings",
+        ".config/.secret",
+        "cache1/data",
+        "skip.bak",
+        ".DS_Store",
+        "._doc",
+        "Thumbs.db",
+        "desktop.ini",
+        "~$book.xlsx",
+        "~$doc.docx",
+        "file.tmp",
+        ".doc.swp",
+        "doc.swo",
+        "doc~",
+        ".hoping-sync-trash/item",
+    ] {
+        fs::write(left.join(name), "content").unwrap();
+    }
+    fs::write(right.join(".gitignore"), "right").unwrap();
+    fs::write(right.join("empty"), "").unwrap();
+    let (base, report) = run(&job, None);
+    assert_eq!((report.uploaded, report.downloaded), (1, 1));
+    assert!(right.join(".env").exists());
+    assert!(left.join(".gitignore").exists());
+    assert!(!left.join("empty").exists());
+    job.filters.dot_dirs = false;
+    job.filters.dot_files = true;
+    job.delete_propagation = true;
+    fs::remove_file(left.join(".env")).unwrap();
+    let (base, report) = run(&job, Some(&base));
+    assert_eq!((report.uploaded, report.recycled), (1, 0));
+    assert!(right.join(".env").exists());
+    assert!(right.join(".config/settings").exists());
+    assert!(!right.join(".config/.secret").exists());
+    assert!(!right.join(".hoping-sync-trash/item").exists());
+    job.filters.dot_files = false;
+    let (_, report) = run(&job, Some(&base));
+    assert_eq!((report.uploaded, report.downloaded), (1, 1));
+    assert_eq!(fs::read(left.join(".env")).unwrap(), b"content");
+}
+
+#[test]
+fn filtering_zero_bytes_does_not_recycle_or_overwrite_the_other_copy() {
+    let (_temp, left, right, mut job) = setup();
+    job.delete_propagation = true;
+    job.filters.empty = true;
+    fs::write(left.join("file"), "keep").unwrap();
+    let (base, _) = run(&job, None);
+    fs::write(left.join("file"), "").unwrap();
+    let (base, report) = run(&job, Some(&base));
+    assert_eq!(
+        (report.uploaded, report.downloaded, report.recycled),
+        (0, 0, 0)
+    );
+    assert_eq!(fs::read(right.join("file")).unwrap(), b"keep");
+    assert!(fs::read(left.join("file")).unwrap().is_empty());
+    let base: Baseline = serde_json::from_str(&serde_json::to_string(&base).unwrap()).unwrap();
+    fs::write(left.join("file"), "edited").unwrap();
+    let (base, report) = run(&job, Some(&base));
+    assert_eq!((report.conflicts, report.uploaded), (0, 1));
+    assert_eq!(fs::read(right.join("file")).unwrap(), b"edited");
+    fs::write(left.join("file"), "").unwrap();
+    let (base, _) = run(&job, Some(&base));
+    fs::remove_file(left.join("file")).unwrap();
+    let (_, report) = run(&job, Some(&base));
+    assert_eq!(report.recycled, 0);
+    assert_eq!(fs::read(right.join("file")).unwrap(), b"edited");
 }
 
 #[test]

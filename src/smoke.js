@@ -27,6 +27,10 @@ void (async () => {
     sessionStorage.removeItem('smokeDevice');
     if (!customDevice || tasks[0].job.device !== customDevice || element('device').value !== customDevice) return;
     if (element('automatic').checked) return;
+    element('openFilters').click();
+    if (!element('dotFiles').disabled || element('dotFiles').checked || !element('dotDirs').checked ||
+        !element('emptyFiles').checked || element('exclude').value !== '*.bak\n.git') return;
+    element('cancelFilters').click();
     element('scan').click();
     if (element('propagate').checked || element('propagate').disabled || element('taskName').value) return;
     if (element('device').value !== hostname || !element('automatic').checked) return;
@@ -90,6 +94,13 @@ void (async () => {
   element('peer').value = 'local';
   element('peer').dispatchEvent(new Event('input', { bubbles: true }));
   element('taskName').value = '双向自测';
+  element('openFilters').click();
+  if (!element('system').checked || !element('temporary').checked || element('emptyFiles').checked) return;
+  element('emptyFiles').click();
+  element('dotFiles').click();
+  element('exclude').value = '*.bak\n.git';
+  element('applyFilters').click();
+  await new Promise(resolve => element('filters').addEventListener('close', resolve, { once: true }));
   element('device').value = `测试设备-${Date.now()}`;
   sessionStorage.setItem('smokeDevice', element('device').value);
   element('other').value = '__ROOT__/peer';

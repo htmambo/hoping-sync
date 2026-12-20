@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 use walkdir::WalkDir;
 
 pub(super) struct Local {
@@ -26,6 +26,14 @@ impl Drop for Local {
 
 fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
+}
+
+fn modified(meta: &Metadata) -> Result<i128> {
+    let time = meta.modified().map_err(error)?;
+    Ok(match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
+    })
 }
 
 #[cfg(unix)]
@@ -90,9 +98,15 @@ fn checked(path: &Path, expected: &str) -> Result<()> {
 
 fn copy_new(from: &Path, to: &Path) -> Result<()> {
     let mut input = File::open(from).map_err(error)?;
-    let mut temp = NamedTempFile::new_in(to.parent().unwrap()).map_err(error)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".hoping-sync-copy-")
+        .tempfile_in(to.parent().unwrap())
+        .map_err(error)?;
     std::io::copy(&mut input, &mut temp).map_err(error)?;
     temp.flush().map_err(error)?;
+    temp.as_file()
+        .set_modified(input.metadata().map_err(error)?.modified().map_err(error)?)
+        .map_err(error)?;
     temp.as_file().sync_all().map_err(error)?;
     temp.persist_noclobber(to).map_err(error)?;
     Ok(())
@@ -126,16 +140,23 @@ impl Local {
             return Err("本机目录标识已变化，请检查挂载".into());
         }
         let mut snapshot;
+        let rules = scan.filters.compile()?;
         let mut roots = Vec::new();
         if let (Some(changes), Some(old)) = (scan.local_changes, previous) {
             snapshot = old.clone();
             for name in changes.roots() {
                 check(scan.cancel)?;
                 snapshot.reset_path(name);
+                if rules.excludes_path(name) {
+                    continue;
+                }
                 let path = root.join(name);
                 match path.symlink_metadata() {
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(err) => return Err(error(err)),
+                    Ok(meta) if rules.excludes(name.rsplit('/').next().unwrap(), meta.is_dir()) => {
+                        continue
+                    }
                     Ok(_) => (),
                 }
                 if dunce::canonicalize(&path).map_err(error)? != path {
@@ -158,7 +179,11 @@ impl Local {
                 .follow_root_links(false)
                 .into_iter()
                 .filter_entry(|entry| {
-                    entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+                    entry.path() == root
+                        || !rules.excludes(
+                            &entry.file_name().to_string_lossy(),
+                            entry.file_type().is_dir(),
+                        )
                 })
             {
                 check(scan.cancel)?;
@@ -187,6 +212,9 @@ impl Local {
                     return Err(format!("禁止符号链接：{name}"));
                 }
                 scan.entry(&name);
+                if scan.track_times {
+                    snapshot.modified.insert(name.clone(), modified(&info)?);
+                }
                 if info.is_dir() {
                     snapshot.folders.insert(name);
                     continue;
@@ -273,6 +301,14 @@ impl Local {
 
     pub fn verify(&self, path: &str, expected: &str) -> Result<()> {
         checked(&self.resolve(path)?, expected)
+    }
+
+    pub fn modified(&self, path: &str, directory: bool) -> Result<i128> {
+        let meta = self.resolve(path)?.symlink_metadata().map_err(error)?;
+        if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+            return Err(format!("路径类型已变化：{path}"));
+        }
+        modified(&meta)
     }
 
     pub fn fork(&self, path: &str, expected: &str, saved: &str) -> Result<()> {

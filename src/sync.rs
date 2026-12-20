@@ -104,7 +104,6 @@ impl Job {
         let mut command = platform::rsync();
         command.args([
             "--times",
-            "--omit-dir-times",
             "--ignore-existing",
             "--exclude=.*",
             "--secluded-args",
@@ -112,6 +111,9 @@ impl Job {
             "--out-format=%i %l %b %n",
             "--timeout=180",
         ]);
+        if self.mode != Mode::Upload {
+            command.arg("--omit-dir-times");
+        }
         command
             .env("LC_ALL", "C.UTF-8")
             .env_remove("RSYNC_RSH")

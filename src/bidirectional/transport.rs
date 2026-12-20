@@ -131,7 +131,7 @@ fn agent_install_upgrade_restart_and_independent_incremental_queries() {
         .unwrap();
     write!(
         child.stdin.take().unwrap(),
-        "{}\0{}\01\0-\03\0{}\0bad",
+        "{}\0{}\01\0-\0{{}}\03\0{}\0bad",
         hub.display(),
         env!("CARGO_PKG_VERSION"),
         "0".repeat(64)
@@ -172,6 +172,7 @@ fn incremental_removal_cleans_up_the_nas_tree() {
     let job = SyncJob {
         name: "test".into(),
         sync_mode: SyncMode::Automatic,
+        filters: Default::default(),
         device: "client".into(),
         local: client.display().to_string(),
         other: hub.display().to_string(),
@@ -191,9 +192,9 @@ fn incremental_removal_cleans_up_the_nas_tree() {
         Remote::start(
             test_endpoint(&temp),
             &job.other,
-            String::new(),
+            format!("env:{}/", hub.display()),
             None,
-            String::new(),
+            "/usr/bin/env".into(),
             None,
             scan,
         )
@@ -226,6 +227,120 @@ fn incremental_removal_cleans_up_the_nas_tree() {
     assert!(next
         .iter()
         .all(|side| side.folders.is_empty() && side.files.is_empty()));
+
+    fs::create_dir_all(client.join("tree/new")).unwrap();
+    fs::write(client.join("tree/new/item"), "new").unwrap();
+    let timestamp = std::time::UNIX_EPOCH + Duration::new(1_600_000_001, 123_456_789);
+    for path in ["tree/new/item", "tree/new", "tree"] {
+        fs::File::open(client.join(path))
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+    }
+    let mut scan = ScanProgress::new(&cancel, false, &mut discard);
+    scan.cursor = &next[1].cursor;
+    let poll = Poll {
+        remote: connect(&mut scan),
+        delta: scan.remote_delta,
+    };
+    let (_, report) = synchronize(
+        &job,
+        Some(&next),
+        None,
+        Run::Background(&changes, Some(Box::new(poll))),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.uploaded, 1);
+    for path in ["tree/new/item", "tree/new", "tree"] {
+        assert_eq!(
+            hub.join(path).metadata().unwrap().modified().unwrap(),
+            timestamp,
+            "{path}"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn nas_filters_and_time_only_updates_work_with_hidden_paths() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let client = temp.path().join("client");
+    let hub = temp.path().join("hub");
+    let file = ".config/.文 档";
+    for root in [&client, &hub] {
+        fs::create_dir_all(root.join(".config")).unwrap();
+        for name in [file, ".DS_Store", ".config/~$temp.xlsx", "skip.bak"] {
+            fs::write(root.join(name), "data").unwrap();
+        }
+    }
+    let time = std::time::UNIX_EPOCH + Duration::new(1_500_000_001, 123_456);
+    for path in [file, ".config"] {
+        fs::File::open(client.join(path))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+    let cancel = AtomicBool::new(false);
+    let mut discard = |_| {};
+    let mut scan = ScanProgress::new(&cancel, true, &mut discard);
+    scan.track_times = true;
+    scan.filters = super::Filters {
+        dot_dirs: false,
+        dot_files: false,
+        temporary: true,
+        system: true,
+        empty: false,
+        exclude: vec!["*.bak".into()],
+    };
+    let connect = |scan: &mut ScanProgress<'_>| {
+        Remote::start(
+            test_endpoint(&temp),
+            hub.to_str().unwrap(),
+            String::new(),
+            None,
+            String::new(),
+            None,
+            scan,
+        )
+        .unwrap()
+    };
+    let (local, before) = Local::open(client.to_str().unwrap(), None, &mut scan).unwrap();
+    let mut remote = connect(&mut scan);
+    let snapshot = remote.snapshot(None, &mut scan).unwrap();
+    assert_eq!(snapshot.files.len(), 1);
+    assert_eq!(snapshot.files[file], before.files[file]);
+    let base = [before, snapshot];
+    remote
+        .sync_times(
+            &local,
+            &base,
+            &[file.to_owned()],
+            &std::collections::BTreeSet::from([".config".into()]),
+            &cancel,
+        )
+        .unwrap();
+    drop(remote);
+    for path in [file, ".config"] {
+        assert_eq!(hub.join(path).metadata().unwrap().modified().unwrap(), time);
+    }
+    fs::write(hub.join(".config/.new"), "update").unwrap();
+    fs::write(hub.join(".ignored.swp"), "temp").unwrap();
+    scan.cursor = &base[1].cursor;
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(20));
+        let next = connect(&mut scan)
+            .snapshot(Some(&base[1]), &mut scan)
+            .unwrap();
+        assert!(scan.remote_delta);
+        assert!(!next.files.contains_key(".ignored.swp"));
+        if next.files.contains_key(".config/.new") {
+            return;
+        }
+    }
+    panic!("missing incremental update to a dotfile");
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -452,10 +567,67 @@ impl Peer {
 }
 
 impl Remote {
+    pub(super) fn sync_times(
+        &mut self,
+        local: &Local,
+        current: &super::Baseline,
+        files: &[String],
+        dirs: &std::collections::BTreeSet<String>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let items = files
+            .iter()
+            .map(|path| (path, false))
+            .chain(dirs.iter().rev().map(|path| (path, true)));
+        let mut batch = Vec::new();
+        for (path, directory) in items {
+            check(cancel)?;
+            let modified = local.modified(path, directory)?;
+            let expected = if directory {
+                "dir"
+            } else {
+                if current[0].modified[path] != modified {
+                    return Err(format!("本机文件时间已变化：{path}"));
+                }
+                &current[1].files[path].stamp
+            };
+            let sign = if modified < 0 { "-" } else { "" };
+            let nanos = modified.unsigned_abs();
+            let time = format!(
+                "{sign}{}.{:09}",
+                nanos / 1_000_000_000,
+                nanos % 1_000_000_000
+            );
+            batch.push((path, expected, time));
+            if batch.len() == 64 {
+                self.send_times(&batch)?;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            self.send_times(&batch)?;
+        }
+        Ok(())
+    }
+
+    fn send_times(&mut self, batch: &[(&String, &str, String)]) -> Result<()> {
+        let mut fields = vec!["times"];
+        for (path, expected, time) in batch {
+            fields.extend([path.as_str(), *expected, time.as_str()]);
+        }
+        fields.push("");
+        if self.request(&fields)? != "ok" {
+            return Err("NAS 修改时间写入失败".into());
+        }
+        Ok(())
+    }
+
     fn ensure_agent(&mut self, scan: &mut ScanProgress<'_>) -> Result<()> {
         let version = env!("CARGO_PKG_VERSION");
         (scan.report)(format!("NAS · 检查 Agent {version}"));
-        let mut status = self.request(&[version, hoping_sync_agent::PROTOCOL, scan.cursor])?;
+        let filters = serde_json::to_string(&scan.filters).map_err(|err| err.to_string())?;
+        let mut status =
+            self.request(&[version, hoping_sync_agent::PROTOCOL, scan.cursor, &filters])?;
         if status == "install" {
             let arch = self.field()?;
             let old = self.field()?;
@@ -582,9 +754,7 @@ impl Remote {
             }
             let name = peer.field()?;
             if name.chars().any(char::is_control)
-                || name
-                    .split('/')
-                    .any(|part| part.is_empty() || part.starts_with('.'))
+                || name.split('/').any(hoping_sync_agent::reserved)
             {
                 return Err(format!("拒绝特殊路径：{name}"));
             }
@@ -601,6 +771,11 @@ impl Remote {
             scan.entry(&name);
             if scan.remote_delta {
                 snapshot.add_parents(&name);
+            }
+            if scan.track_times {
+                snapshot
+                    .modified
+                    .insert(name.clone(), super::stamp_time(&stamp)?);
             }
             match kind.as_str() {
                 "d" => {
@@ -733,6 +908,7 @@ impl Remote {
             .arg(platform::rsync_path(list.path())?)
             .args([
                 "--ignore-times",
+                "--times",
                 "--no-whole-file",
                 "--copy-dest=..",
                 "--timeout=180",
