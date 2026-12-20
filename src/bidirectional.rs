@@ -266,6 +266,10 @@ pub struct Report {
     conflicts: usize,
     protected_deletions: usize,
     recycled: usize,
+    #[serde(default)]
+    planned_dirs: usize,
+    #[serde(default)]
+    removed_dirs: usize,
     bytes: u64,
     messages: Vec<String>,
     #[serde(skip)]
@@ -287,10 +291,17 @@ impl Report {
         } else {
             String::new()
         };
-        format!(
+        let mut summary = format!(
             "{mode}本机 → 对端 {} · 对端 → 本机 {} · 冲突 {} · 保护删除 {} · 回收 {}",
             self.uploaded, self.downloaded, self.conflicts, self.protected_deletions, self.recycled
-        )
+        );
+        if self.planned_dirs > 0 {
+            summary.push_str(&format!(" · 待检查空目录 {}", self.planned_dirs));
+        }
+        if self.removed_dirs > 0 {
+            summary.push_str(&format!(" · 清理空目录 {}", self.removed_dirs));
+        }
+        summary
     }
 
     fn log(&mut self, text: String) {
@@ -298,7 +309,7 @@ impl Report {
             self.messages.push(text);
         } else if self.messages.len() == 500 {
             self.messages
-                .push("仅显示前 500 条，操作作用于全部文件".into());
+                .push("仅显示前 500 条，操作作用于全部项目".into());
         }
     }
 }
@@ -709,6 +720,40 @@ pub fn synchronize(
             let saved = peers[side].trash(&path, &current[side].files[&path].hash)?;
             report.log(saved);
             current[side].files.remove(&path);
+        }
+    }
+    if let Some(old) =
+        previous.filter(|_| job.delete_propagation && current[0].folders != current[1].folders)
+    {
+        // Reverse lexical order visits every child before its parent. Only a
+        // previously shared directory can be deleted by the opposite side.
+        for path in old[0].folders.iter().rev() {
+            check(cancel)?;
+            let side = match (
+                current[0].folders.contains(path),
+                current[1].folders.contains(path),
+            ) {
+                (true, false) => 0,
+                (false, true) => 1,
+                _ => continue,
+            };
+            if !old[1].folders.contains(path) {
+                continue;
+            }
+            let label = if side == 0 { "本机" } else { "对端" };
+            if dry_run {
+                report.planned_dirs += 1;
+                report.log(format!("仅在目录为空时移除{label}目录：{path}"));
+                continue;
+            }
+            peers[1 - side].verify(path, "-")?;
+            if peers[side].remove_empty_dir(path)? {
+                current[side].folders.remove(path);
+                report.removed_dirs += 1;
+                report.log(format!("已移除{label}空目录：{path}"));
+            } else {
+                report.log(format!("保留{label}非空目录：{path}"));
+            }
         }
     }
     check(cancel)?;

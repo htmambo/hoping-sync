@@ -180,6 +180,83 @@ fn restores_by_default_and_recycles_only_unchanged_files() {
 }
 
 #[test]
+fn deleting_a_shared_tree_removes_empty_directories_in_both_directions() {
+    let (_root, left, right, mut job) = setup();
+    job.delete_propagation = true;
+    for root in [&left, &right] {
+        fs::create_dir_all(root.join("保留/删除/空目录")).unwrap();
+    }
+    fs::create_dir(left.join("保留/删除/sub")).unwrap();
+    fs::write(left.join("保留/删除/sub/file"), "one").unwrap();
+    fs::create_dir(right.join("反向")).unwrap();
+    fs::write(right.join("反向/file"), "two").unwrap();
+    let (base, _) = run(&job, None);
+    fs::remove_dir_all(left.join("保留/删除")).unwrap();
+    fs::remove_dir_all(right.join("反向")).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (preview, plan) =
+        synchronize(&job, Some(&base), None, Run::Preview, &cancel, |_| {}).unwrap();
+    assert!(right.join("保留/删除/sub/file").exists());
+    assert!(left.join("反向/file").exists());
+    let (next, report) = synchronize(
+        &job,
+        Some(&base),
+        Some(&preview),
+        Run::Apply,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(!right.join("保留/删除").exists());
+    assert!(!left.join("反向").exists());
+    assert_eq!(report.recycled, 2);
+    assert_eq!(report.removed_dirs, 4);
+    assert_eq!(plan.planned_dirs, 4);
+    assert!(plan
+        .messages
+        .iter()
+        .any(|line| line.contains("对端目录：保留/删除/sub")));
+    for snapshot in &next {
+        assert_eq!(snapshot.folders, BTreeSet::from(["保留".to_owned()]));
+    }
+    assert_eq!(run(&job, Some(&next)).0, next);
+}
+
+#[test]
+fn preserve_nonempty_unshared_and_intentionally_empty_directories() {
+    let (_root, left, right, mut job) = setup();
+    job.delete_propagation = true;
+    for folder in ["hidden", "changed", "new", "empty"] {
+        fs::create_dir(left.join(folder)).unwrap();
+        fs::write(left.join(folder).join("file"), "one").unwrap();
+    }
+    fs::create_dir(right.join("unshared")).unwrap();
+    let (base, _) = run(&job, None);
+    for folder in ["hidden", "changed", "new"] {
+        fs::remove_dir_all(left.join(folder)).unwrap();
+    }
+    fs::remove_file(left.join("empty/file")).unwrap();
+    fs::write(right.join("hidden/.hidden"), "keep").unwrap();
+    fs::write(right.join("changed/file"), "edited").unwrap();
+    fs::write(right.join("new/other"), "added").unwrap();
+    let (next, report) = run(&job, Some(&base));
+    assert_eq!(report.removed_dirs, 0);
+    assert_eq!(fs::read(right.join("hidden/.hidden")).unwrap(), b"keep");
+    assert!(next[1].folders.contains("hidden"));
+    assert!(right.join("unshared").is_dir());
+    for root in [&left, &right] {
+        assert_eq!(fs::read(root.join("changed/file")).unwrap(), b"edited");
+        assert_eq!(fs::read(root.join("new/other")).unwrap(), b"added");
+        assert!(root.join("empty").is_dir());
+        assert!(!root.join("empty/file").exists());
+    }
+    job.delete_propagation = false;
+    fs::remove_dir(left.join("empty")).unwrap();
+    assert_eq!(run(&job, Some(&next)).1.removed_dirs, 0);
+    assert!(right.join("empty").is_dir());
+}
+
+#[test]
 fn preview_never_writes_or_applies_changed_files() {
     let (root, left, right, mut job) = setup();
     fs::write(left.join("a"), "before").unwrap();

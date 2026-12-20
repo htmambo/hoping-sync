@@ -132,6 +132,15 @@ while field operation; do
             stage=$(mktemp -d .hoping-sync-stage-XXXXXXXXXXXX)
             reply "$stage"
             ;;
+        rmdir)
+            field path
+            check_path "$path"
+            check_real "$path"
+            if [[ -e $path ]]; then
+                rmdir --ignore-fail-on-non-empty -- "$path"
+            fi
+            if [[ -d $path ]]; then reply kept; else reply removed; fi
+            ;;
         verify|trash|commit)
             field path
             field expected

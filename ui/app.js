@@ -230,7 +230,10 @@ function ask(title, text) {
 
 function reportText(report) {
   if (!report) return '';
-  return `本机 → 对端 ${report.uploaded} · 对端 → 本机 ${report.downloaded} · ${describe(report.bytes)} · 冲突 ${report.conflicts} · 保护删除 ${report.protected_deletions} · 回收 ${report.recycled}`;
+  let text = `本机 → 对端 ${report.uploaded} · 对端 → 本机 ${report.downloaded} · ${describe(report.bytes)} · 冲突 ${report.conflicts} · 保护删除 ${report.protected_deletions} · 回收 ${report.recycled}`;
+  if (report.planned_dirs) text += ` · 待检查空目录 ${report.planned_dirs}`;
+  if (report.removed_dirs) text += ` · 清理空目录 ${report.removed_dirs}`;
+  return text;
 }
 
 function paths(job) {
@@ -264,7 +267,7 @@ async function saveTask() {
     if (!await ask('更改同步位置？', detail)) return;
   }
   if (job.delete_propagation && (moved || !previous?.delete_propagation)) {
-    const detail = `${paths(job)}\n单端删除会让对端未修改的文件从原路径消失，转入隐藏的 .hoping-sync-trash 目录。`;
+    const detail = `${paths(job)}\n单端删除后，对端未修改的文件会移入隐藏的 .hoping-sync-trash 目录。删除整个目录时，对端对应的目录会在清空后移除。`;
     if (!await ask('开启删除传播？', detail)) return;
   }
   if (automatic && !needsPreview && !selectedTask.enabled) {

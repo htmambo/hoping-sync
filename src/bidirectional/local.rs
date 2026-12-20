@@ -310,6 +310,16 @@ impl Local {
         self.archive(path, expected, true)
     }
 
+    pub fn remove_empty_dir(&self, path: &str) -> Result<bool> {
+        let directory = self.resolve(path)?;
+        match fs::remove_dir(directory) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(err) => Err(format!("无法移除空目录 {path}：{err}")),
+        }
+    }
+
     pub fn stage_dir(&mut self) -> Result<PathBuf> {
         let temp = tempfile::Builder::new()
             .prefix(".hoping-sync-stage-")

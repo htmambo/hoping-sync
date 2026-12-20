@@ -157,6 +157,79 @@ fn agent_install_upgrade_restart_and_independent_incremental_queries() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
+fn incremental_removal_cleans_up_the_nas_tree() {
+    use super::{synchronize, Poll, Run, SyncMode};
+    use hoping_sync_agent::Changes;
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let client = temp.path().join("client");
+    let hub = temp.path().join("hub");
+    for root in [&client, &hub] {
+        fs::create_dir_all(root.join("tree/sub")).unwrap();
+        fs::write(root.join("tree/sub/file"), "before").unwrap();
+    }
+    let job = SyncJob {
+        name: "test".into(),
+        sync_mode: SyncMode::Automatic,
+        device: "client".into(),
+        local: client.display().to_string(),
+        other: hub.display().to_string(),
+        nas: true,
+        host: "192.0.2.1".into(),
+        user: "test".into(),
+        port: 22,
+        delete_propagation: true,
+        watch: true,
+        minutes: 5,
+        audit_hours: 24,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut discard = |_| {};
+    let mut scan = ScanProgress::new(&cancel, false, &mut discard);
+    let connect = |scan: &mut ScanProgress<'_>| {
+        Remote::start(
+            test_endpoint(&temp),
+            &job.other,
+            String::new(),
+            None,
+            String::new(),
+            None,
+            scan,
+        )
+        .unwrap()
+    };
+    let (_, local) = Local::open(&job.local, None, &mut scan).unwrap();
+    let remote = connect(&mut scan).snapshot(None, &mut scan).unwrap();
+    let base = [local, remote];
+    fs::remove_dir_all(client.join("tree")).unwrap();
+    let mut changes = Changes::default();
+    changes.paths.insert("tree".into());
+    scan.cursor = &base[1].cursor;
+    let remote = connect(&mut scan);
+    assert!(scan.remote_delta);
+    let poll = Poll {
+        remote,
+        delta: scan.remote_delta,
+    };
+    let (next, report) = synchronize(
+        &job,
+        Some(&base),
+        None,
+        Run::Background(&changes, Some(Box::new(poll))),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!((report.recycled, report.removed_dirs), (1, 2));
+    assert!(!hub.join("tree").exists());
+    assert!(next
+        .iter()
+        .all(|side| side.folders.is_empty() && side.files.is_empty()));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
 fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
     use std::fs;
     let temp = tempfile::tempdir().unwrap();
@@ -208,6 +281,14 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
     assert_eq!(fs::read(client.join("文档 1")).unwrap(), b"download");
     let saved = peer.trash("upload", &before.files["upload"].hash).unwrap();
     assert_eq!(fs::read(hub.join(saved)).unwrap(), b"new");
+    fs::create_dir_all(hub.join("-目录/子 目录")).unwrap();
+    fs::write(hub.join("-目录/.hidden"), "keep").unwrap();
+    assert!(peer.remove_empty_dir("-目录/子 目录").unwrap());
+    assert!(!hub.join("-目录/子 目录").exists());
+    assert!(!peer.remove_empty_dir("-目录").unwrap());
+    assert_eq!(fs::read(hub.join("-目录/.hidden")).unwrap(), b"keep");
+    assert!(peer.remove_empty_dir("-目录/子 目录").unwrap());
+    assert!(peer.remove_empty_dir("../client").is_err());
 }
 
 pub(super) enum Peer {
@@ -317,6 +398,17 @@ impl Peer {
         match self {
             Self::Local(peer) => peer.trash(path, hash),
             Self::Nas(peer) => peer.request(&["trash", path, hash]),
+        }
+    }
+
+    pub(super) fn remove_empty_dir(&mut self, path: &str) -> Result<bool> {
+        match self {
+            Self::Local(peer) => peer.remove_empty_dir(path),
+            Self::Nas(peer) => match peer.request(&["rmdir", path])?.as_str() {
+                "removed" => Ok(true),
+                "kept" => Ok(false),
+                _ => Err(format!("NAS 移除空目录响应异常：{path}")),
+            },
         }
     }
 
