@@ -44,7 +44,7 @@
 
 NAS 双向任务直接使用增强模式。本机保留完整文件，可离线编辑。客户端在应用启动时依次检查已启用的 NAS 任务，预览、恢复自动同步和后续连接时也会检查。暂停的任务等待手动操作。可通过 Tailscale 或 ZeroTier 的 IPv4 地址使用原有 SSH 连接，Agent 通过 Linux inotify 监听目录，无需另开网络端口。
 
-- 首次连接会在 SSH 账号下安装 `~/.local/bin/hoping-sync-agent` 并启动监听。这一步也会在首次预览时执行。后台同步需配置免交互 SSH 认证，该账号需有可写且允许执行程序的家目录，以及同步目录的读写权限。NAS 需支持 Linux inotify，并提供 `/usr/bin/bash`、GNU find/coreutils、`flock`、`setsid` 和 rsync。
+- 首次连接会在 SSH 账号下安装 `~/.local/bin/hoping-sync-agent` 并启动监听。这一步也会在首次预览时执行。后台同步需配置免交互认证，参见[SSH 密钥登录](#ssh-密钥登录)。该账号需有可写且允许执行程序的家目录，以及同步目录的读写权限。NAS 需支持 Linux inotify，并提供 `/usr/bin/bash`、GNU find/coreutils、`flock`、`setsid` 和 rsync。
 - 客户端与 Agent 共用发行版本。安装或升级会先校验长度、SHA-256、可执行性、版本和协议，再原子替换。多个客户端按账号串行更新，同版复用运行中的进程。较新版协议兼容时沿用，协议不兼容时提示升级客户端。异常退出或 NAS 重启后，客户端下次连接会重新拉起监听。
 - 每个账号每个同步根目录运行一个监听进程。状态库和最近一次启动日志位于 `~/.local/state/hoping-sync-agent/`，设置了 `XDG_STATE_HOME` 时使用该目录下的 `hoping-sync-agent/`。默认保留最近 50,000 条变更路径。各客户端只在同步成功后保存自己的变更序号。两端空闲时只查询序号，发现变化后按路径或变更子目录读取磁盘，再用本地基线比较。
 - 首次同步、手动预览及确认会完整核对。自动同步默认每 24 小时完整核对一次，可在任务中设置为 1–720 小时。本机重新开启监听会核对本机目录。Agent 重启、更新或历史过期后会核对 NAS 目录，以覆盖监听空档。同步日志中可查看核对方式。
@@ -68,15 +68,87 @@ NAS 双向任务直接使用增强模式。本机保留完整文件，可离线�
 
 ## NAS 连接与单向传输
 
-NAS 模式两端需安装现代 rsync。不读取 SSH 配置文件，不接受未知主机密钥。先在终端通过可信渠道核对 NAS 主机指纹并完成首次连接，如 `ssh -F /dev/null hoping@192.168.50.50`。建议使用仅有指定目录权限的普通账号。应用不记录密码，系统认证框可能询问是否存入钱包。预览和传输分别连接，可能多次要求认证。
+NAS 模式两端需安装现代 rsync。建议使用仅有指定目录权限的普通账号。应用不记录密码，系统认证框可能询问是否存入钱包。预览和传输分别连接，可能多次要求认证。
 
 手动填写 NAS 上的绝对路径，例如 `/vol1/1000/测试备份`，不是飞牛网页显示的虚拟路径。请先创建目标目录并确认权限，rsync 在上传时也可能创建缺失的末级目标目录。仅操作可信目录，避免在任务期间更改挂载、链接或文件；检查与复制不是原子操作。请勿在传输时关闭应用。没有执行完整性回读校验，不要凭复制完成提示删除原件。
+
+### SSH 密钥登录
+
+后台自动同步和 Windows 上的 NAS 连接都需要免交互登录。每台电脑分别配置一次。Linux、macOS 使用终端，Windows 使用安装了 OpenSSH 和 rsync 的 **MSYS2 MSYS** 终端，确保使用客户端调用的 `C:\msys64\usr\bin\ssh.exe`。
+
+下面用 `syncuser@192.0.2.10` 和端口 `22` 举例。请将每条命令中的用户名、IPv4 地址和端口替换为任务中的「SSH 用户」「NAS 地址」和「端口」。客户端使用 `-F /dev/null`，跳过 `~/.ssh/config` 中的别名、端口和 `IdentityFile` 设置。
+
+**1. 在本机准备密钥。** 已有 `~/.ssh/id_ed25519` 和对应的 `.pub` 文件时可以复用。首次生成时按提示设置口令，遇到覆盖提示请取消，保留已有密钥。
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
+```
+
+**2. 核对 NAS 主机指纹并授权公钥。** 先从 NAS 管理界面或管理员处取得主机密钥指纹。运行下面的命令，核对指纹一致后输入 `yes`，将主机记录保存到本机 `known_hosts`。首次安装公钥时可按提示输入 NAS 账号密码。
+
+```sh
+ssh-copy-id -F /dev/null -p 22 -i ~/.ssh/id_ed25519.pub syncuser@192.0.2.10
+```
+
+如果没有 `ssh-copy-id`，或 NAS 只允许公钥登录，可通过 NAS 管理界面为该账号导入 `~/.ssh/id_ed25519.pub` 的完整一行，或将这一行追加到该账号的 `~/.ssh/authorized_keys`。私钥 `~/.ssh/id_ed25519` 只保留在生成它的电脑上。手动导入后运行 `/usr/bin/ssh -F /dev/null -p 22 syncuser@192.0.2.10 true` 核对并保存主机指纹。
+
+**3. 让后台任务可以使用密钥。** 私钥有口令或使用了自定义文件名时，在本机登录会话中用 `ssh-add` 加载对应私钥。若提示无法连接到认证代理，可先运行 `ssh-agent bash`，再在新开的 shell 中执行下面的命令，并从该 shell 启动应用。
+
+```sh
+ssh-add ~/.ssh/id_ed25519
+ssh-add -l
+```
+
+**4. 验证免交互登录。** 在启动应用的同一环境中运行下面的命令。无需输入密码或口令且输出 `SSH OK` 后，在应用中填写相同的连接信息。单向任务点击「预览差异」，新建双向自动任务点击「保存并预览」。
+
+```sh
+/usr/bin/ssh -T -F /dev/null -p 22 -oStrictHostKeyChecking=yes -oBatchMode=yes -oPreferredAuthentications=publickey -oConnectTimeout=10 syncuser@192.0.2.10 'echo SSH OK'
+```
+
+- `Host key verification failed` 时，检查地址和端口是否与首次连接一致。若指纹已变更，先向管理员核实，再更新对应的主机记录。
+- `Permission denied (publickey)` 时，核对 NAS 账号和公钥。手动配置时，NAS 上的 `~/.ssh` 和 `authorized_keys` 应归该账号所有，权限分别为 `700` 和 `600`。
+- 终端验证通过但后台失败时，检查桌面应用是否能通过 `SSH_AUTH_SOCK` 访问同一个 `ssh-agent`。先从托盘「安全退出」，再从验证成功的终端启动应用。重新登录系统后如需再次解锁密钥，可重新执行 `ssh-add`。
+
+## 自动打包
+
+在目标系统的项目根目录运行同一份脚本。需要 Python 3.10+、Rust、下节列出的平台构建依赖和 Tauri CLI 2.13 或更高的 2.x 版本。可用 `cargo install tauri-cli --version "^2.13" --locked` 安装。脚本依次查找 `cargo tauri` 和 `tauri`，均未安装时通过 `npx` 获取并运行 `@tauri-apps/cli@2.13.1`。首次打包可能需要联网下载平台工具。
+
+```sh
+python3 scripts/package.py --dry-run
+python3 scripts/package.py
+```
+
+Windows 可用 `py -3 scripts/package.py`。预览会输出系统、Rust 目标、包格式和目录，并校验两份 NAS Agent。打包使用本机 Rust 工具链的架构，默认输出到 `target/<Rust 目标>/release/bundle/`，设置了 Cargo 输出目录时以脚本打印的路径为准。
+
+| 构建系统 | 默认产物 | 说明 |
+| --- | --- | --- |
+| Debian、Ubuntu 及衍生版 | `.deb` | 根据系统的 ID、ID_LIKE 识别 |
+| Manjaro、Arch 及衍生版 | `.pkg.tar.zst` | 普通用户运行，需 base-devel、makepkg、rsync 和 openssh |
+| Fedora、RHEL、openSUSE 等 | `.rpm` | 使用系统的 WebKitGTK 和托盘库 |
+| 其他 Linux | `.AppImage` | NAS 功能需另装 rsync 和 OpenSSH 客户端 |
+| macOS Intel、Apple Silicon | `.dmg` | 可用 `--format app` 生成应用目录 |
+| Windows x64、ARM64、x86 | NSIS `.exe` | 使用 MSVC 工具链，可选 `--format msi` |
+
+Linux 可用 `--format deb`、`--format pacman`、`--format rpm` 或 `--format appimage` 指定格式。系统库及托盘依赖取决于构建环境，分发时请在准备支持的发行版上构建。ARM64 电脑使用 x86_64 Rust 工具链时会生成 x86_64 应用，原生 ARM64 包需使用 aarch64 工具链。
+
+### 各客户端共用 NAS Agent
+
+打包脚本校验 `agent/prebuilt/manifest.json` 的版本、协议和 SHA-256，通过 `build.rs` 将仓库中的两份静态 Linux Agent 一起嵌入客户端。首次安装或需要升级时按 NAS 返回的 `uname -m` 选择 x86_64 或 aarch64。同一 NAS 账号下，其他客户端会复用已安装且协议兼容的同版或新版 Agent。
+
+更新 Agent 时，在具备对应 musl Rust 标准库和 C 编译工具链的 Linux 环境分别构建 `x86_64-unknown-linux-musl` 和 `aarch64-unknown-linux-musl`。以 x86_64 为例，运行以下命令。
+
+```sh
+CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release -p hoping-sync-agent --target x86_64-unknown-linux-musl
+target/x86_64-unknown-linux-musl/release/hoping-sync-agent --version
+```
+
+核对两份程序输出的版本与工作区、协议与 `agent/src/lib.rs` 一致，验证监听和增量查询后，分别替换 `agent/prebuilt/hoping-sync-agent-x86_64` 和 `agent/prebuilt/hoping-sync-agent-aarch64`。用 `sha256sum agent/prebuilt/hoping-sync-agent-*` 计算摘要，同步更新清单。需要 NAS 自动升级时同时提高客户端和 Agent 版本。
 
 ## 构建和验证
 
 Linux 上需 Rust、GTK3、WebKitGTK 4.1、AppIndicator 及对应构建依赖，SQLite 随应用编译，界面无需 Node 打包。已在 Linux 测试。macOS 与 Windows 适配尚未实机验证：macOS 需 Homebrew rsync；Windows 预期使用 `C:\msys64\usr\bin` 下的 MSYS2 rsync、OpenSSH 及本地盘符路径，需配置免交互认证。各平台另需 Tauri 2 对应的编译环境。
 
-Linux x86_64 或 aarch64 构建机会自动编译并内置同架构的 Linux Agent。其他平台或需要额外架构时，在对应 Linux 构建环境执行 `cargo build --locked --release -p hoping-sync-agent`，构建客户端前将 `HOPING_SYNC_AGENT_X86_64` 或 `HOPING_SYNC_AGENT_AARCH64` 设为相应发行版二进制的路径。NAS 需要兼容所用二进制的架构和运行库。缺少匹配安装包时，客户端会提示所需架构。
+直接使用 Cargo 开发构建时，Linux x86_64 或 aarch64 构建机会自动编译并内置同架构的 Linux Agent。其他平台或需要额外架构时，可将 `HOPING_SYNC_AGENT_X86_64` 和 `HOPING_SYNC_AGENT_AARCH64` 分别设为上述预编译文件的路径。缺少匹配安装包时，客户端会提示所需架构。
 
 ```sh
 cargo test --workspace --locked

@@ -17,7 +17,7 @@ default = ["tauri/custom-protocol"]
 ui-smoke = []
 
 [build-dependencies]
-tauri-build = "2"
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
 hoping-sync-agent = { path = "agent" }

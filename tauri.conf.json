@@ -9,5 +9,27 @@
     "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'" },
     "withGlobalTauri": true
   },
-  "bundle": { "active": false }
+  "bundle": {
+    "active": false,
+    "category": "Utility",
+    "shortDescription": "多端同步",
+    "longDescription": "本地目录和 NAS 之间的文件补传与双向同步。",
+    "publisher": "hoping-sync",
+    "icon": ["icons/icon.png"],
+    "linux": {
+      "deb": {
+        "desktopTemplate": "scripts/hoping-sync.desktop",
+        "depends": ["rsync", "openssh-client"]
+      },
+      "rpm": {
+        "desktopTemplate": "scripts/hoping-sync.desktop",
+        "depends": ["rsync", "openssh-clients"]
+      },
+      "pacman": {
+        "pkgname": "hoping-sync",
+        "desktopTemplate": "scripts/hoping-sync.desktop",
+        "depends": ["rsync", "openssh"]
+      }
+    }
+  }
 }
