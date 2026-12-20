@@ -15,7 +15,8 @@
     "shortDescription": "多端同步",
     "longDescription": "本地目录和 NAS 之间的文件补传与双向同步。",
     "publisher": "hoping-sync",
-    "icon": ["icons/icon.png"],
+    "icon": ["icons/icon.png", "icons/icon.icns"],
+    "macOS": { "signingIdentity": "-" },
     "linux": {
       "deb": {
         "desktopTemplate": "scripts/hoping-sync.desktop",
