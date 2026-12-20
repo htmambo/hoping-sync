@@ -57,6 +57,7 @@ fn task_filters_treat_dot_files_and_directories_independently() {
         "._doc",
         "Thumbs.db",
         "desktop.ini",
+        "Icon\r",
         "~$book.xlsx",
         "~$doc.docx",
         "file.tmp",
@@ -73,6 +74,7 @@ fn task_filters_treat_dot_files_and_directories_independently() {
     assert_eq!((report.uploaded, report.downloaded), (1, 1));
     assert!(right.join(".env").exists());
     assert!(left.join(".gitignore").exists());
+    assert!(!right.join("Icon\r").exists());
     assert!(!left.join("empty").exists());
     job.filters.dot_dirs = false;
     job.filters.dot_files = true;

@@ -100,6 +100,7 @@ impl Rules {
                         | ".fseventsd"
                         | "thumbs.db"
                         | "desktop.ini"
+                        | "icon\r"
                         | "$recycle.bin"
                         | "system volume information"
                 ))

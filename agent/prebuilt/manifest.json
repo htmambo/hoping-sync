@@ -1,8 +1,8 @@
 {
-  "version": "0.4.0",
+  "version": "0.4.1",
   "protocol": "1",
   "sha256": {
-    "x86_64": "c3e3d36bc7532f947d8e9c59898c376b0a25b669c99b64890cc1d6ed2c98cb2d",
-    "aarch64": "d3a2d227f487c36ec17322613b567b64db9c4a155d400fb7c492aedd5d9bfdcb"
+    "x86_64": "39c5a919311ce809cb3b70f68c032c8ec955cf0770e6300aa1706a2ab3339455",
+    "aarch64": "671f7566927df41ea6d3edfdd10808a10649407750468449c9655fa71087c03d"
   }
 }
