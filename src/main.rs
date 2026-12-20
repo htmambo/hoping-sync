@@ -5,7 +5,7 @@ mod smoke;
 mod sync;
 mod tasks;
 
-use bidirectional::SyncJob;
+use bidirectional::{SyncJob, SyncMode};
 use std::{sync::Mutex, thread, time::Duration};
 use sync::{Job, Plan, Summary};
 use tasks::{LogEntry, Status, Tasks};
@@ -107,12 +107,13 @@ fn device_name() -> String {
 async fn save_task(
     id: Option<i64>,
     mut job: SyncJob,
+    previous_mode: Option<SyncMode>,
     tasks: State<'_, Mutex<Tasks>>,
 ) -> Result<i64, String> {
     if job.device.is_empty() {
         job.device = bidirectional::device_name();
     }
-    tasks.lock().unwrap().save(id, job)
+    tasks.lock().unwrap().save(id, job, previous_mode)
 }
 
 #[tauri::command]

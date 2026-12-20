@@ -12,6 +12,7 @@ fn setup() -> (TempDir, PathBuf, PathBuf, SyncJob) {
     fs::create_dir(&right).unwrap();
     let job = SyncJob {
         name: "测试".into(),
+        sync_mode: SyncMode::Manual,
         device: "hoping-pc1".into(),
         local: left.display().to_string(),
         other: right.display().to_string(),

@@ -1,4 +1,4 @@
-use crate::bidirectional::{synchronize, Baseline, Checkpoint, Report, Run, SyncJob};
+use crate::bidirectional::{synchronize, Baseline, Checkpoint, Report, Run, SyncJob, SyncMode};
 use hoping_sync_agent::Changes;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{params, Connection};
@@ -84,6 +84,42 @@ impl Task {
 
     fn schedule(&mut self) {
         self.due = Instant::now() + Duration::from_secs(self.status.job.minutes as u64 * 60);
+    }
+
+    fn activate(&mut self) -> Result<()> {
+        self.listen().map_err(|err| format!("监听失败：{err}"))?;
+        self.status.enabled = true;
+        self.schedule();
+        if self.status.job.nas {
+            self.due = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn set_mode(&mut self, db: &Connection, mode: SyncMode) -> Result<()> {
+        let mut job = self.status.job.clone();
+        job.sync_mode = mode;
+        let encoded = serde_json::to_string(&job).map_err(error)?;
+        let enabled = mode == SyncMode::Automatic;
+        if enabled {
+            self.activate()?;
+        }
+        if let Err(err) = db.execute(
+            "UPDATE tasks SET job=?1, enabled=?2 WHERE id=?3",
+            params![encoded, enabled, self.status.id],
+        ) {
+            if enabled {
+                self.status.enabled = false;
+                self.watcher = None;
+            }
+            return Err(error(err));
+        }
+        self.status.job = job;
+        if !enabled {
+            self.watcher = None;
+            self.status.enabled = false;
+        }
+        Ok(())
     }
 
     fn listen(&mut self) -> Result<()> {
@@ -280,15 +316,19 @@ impl Tasks {
                     previewed: false,
                 };
                 let mut task = Task::new(status);
-                if task.status.enabled {
-                    if let Err(err) = task.listen() {
+                // Older tasks only stored the enabled flag. A baseline is always
+                // required, even if an earlier client set that flag prematurely.
+                if task.status.enabled && task.status.initialized {
+                    task.status.job.sync_mode = SyncMode::Automatic;
+                    if let Err(err) = task.activate() {
                         task.status.enabled = false;
-                        task.status.message = format!("监听失败，已暂停：{err}");
+                        task.status.job.sync_mode = SyncMode::Paused;
+                        task.status.message = format!("已暂停，{err}");
                     }
-                    task.schedule();
-                    if task.status.job.nas && task.status.enabled {
-                        task.due = Instant::now();
-                    }
+                } else if !task.status.initialized {
+                    task.status.enabled = false;
+                } else if task.status.job.sync_mode == SyncMode::Automatic {
+                    task.status.job.sync_mode = SyncMode::Paused;
                 }
                 items.insert(task.status.id, task);
             }
@@ -335,17 +375,30 @@ impl Tasks {
         rows.collect::<rusqlite::Result<_>>().map_err(error)
     }
 
-    pub fn save(&mut self, id: Option<i64>, job: SyncJob) -> Result<i64> {
+    pub fn save(
+        &mut self,
+        id: Option<i64>,
+        job: SyncJob,
+        previous_mode: Option<SyncMode>,
+    ) -> Result<i64> {
         if self.quitting {
             return Err("正在退出".into());
         }
         let mut initialized = false;
+        let mut keep_listener = false;
         if let Some(id) = id {
             let current = &self.items.get(&id).ok_or("未找到任务")?.status;
-            if current.busy || current.enabled {
-                return Err("请先暂停任务，等待任务停止后再修改配置".into());
+            if current.busy {
+                return Err("任务正在运行，请等待本次同步结束后再保存".into());
+            }
+            if previous_mode.is_some_and(|mode| mode != current.job.sync_mode) {
+                return Err("同步状态已变化，请取消修改后重新编辑".into());
             }
             initialized = current.initialized && current.job.same_endpoints(&job);
+            keep_listener = initialized
+                && current.enabled
+                && job.sync_mode == SyncMode::Automatic
+                && (job.nas || current.job.watch == job.watch);
         }
         job.validate(&self.data)?;
         for item in self.items.values() {
@@ -367,19 +420,44 @@ impl Tasks {
             }
         }
         let updated = now();
-        let encoded = serde_json::to_string(&job).map_err(error)?;
         let message = if initialized {
             "配置已更新"
         } else {
             "请先预览"
         };
+        let mut task = Task::new(Status {
+            id: id.unwrap_or_default(),
+            job,
+            updated,
+            busy: false,
+            previewed: false,
+            enabled: false,
+            initialized,
+            message: message.into(),
+            report: None,
+        });
+        if keep_listener {
+            task.status.enabled = true;
+        } else if initialized && task.status.job.sync_mode == SyncMode::Automatic {
+            task.activate()?;
+        }
+        let encoded = serde_json::to_string(&task.status.job).map_err(error)?;
         let id = if let Some(id) = id {
             let changed = self
                 .db
                 .execute(
-                    "UPDATE tasks SET job=?1, updated=?2, message=?3, enabled=0, report=NULL,
-                 baseline=CASE WHEN ?4 THEN baseline ELSE NULL END WHERE id=?5",
-                    params![encoded, updated, message, initialized, id],
+                    "UPDATE tasks SET job=?1, updated=?2, message=?3, enabled=?4,
+                     report=CASE WHEN ?5 THEN report ELSE NULL END,
+                     baseline=CASE WHEN ?6 THEN baseline ELSE NULL END WHERE id=?7",
+                    params![
+                        encoded,
+                        updated,
+                        message,
+                        task.status.enabled,
+                        keep_listener,
+                        initialized,
+                        id
+                    ],
                 )
                 .map_err(error)?;
             if changed == 0 {
@@ -395,20 +473,22 @@ impl Tasks {
                 .map_err(error)?;
             self.db.last_insert_rowid()
         };
-        self.items.insert(
-            id,
-            Task::new(Status {
-                id,
-                job,
-                updated,
-                busy: false,
-                previewed: false,
-                enabled: false,
-                initialized,
-                message: message.into(),
-                report: None,
-            }),
-        );
+        task.status.id = id;
+        if keep_listener {
+            // Retain changes accumulated while the settings form was open.
+            let current = self.items.get_mut(&id).unwrap();
+            task.status.report = current.status.report.take();
+            let interval_changed = task.status.job.minutes != current.status.job.minutes;
+            current.status = task.status;
+            if interval_changed {
+                current.schedule();
+            }
+            return Ok(id);
+        }
+        if !initialized && task.status.job.sync_mode == SyncMode::Automatic {
+            task.enqueue(Action::Preview);
+        }
+        self.items.insert(id, task);
         Ok(id)
     }
 
@@ -445,23 +525,24 @@ impl Tasks {
                 task.enqueue(Action::Preview);
             }
             "sync" if task.status.previewed && !task.status.enabled => task.enqueue(Action::Apply),
-            "start" if task.status.initialized && !task.status.previewed => {
-                task.listen()?;
-                self.db
-                    .execute("UPDATE tasks SET enabled=1 WHERE id=?1", [id])
-                    .map_err(error)?;
-                task.status.enabled = true;
-                task.schedule();
-                if task.status.job.nas {
-                    task.due = Instant::now();
-                }
+            "start"
+                if task.status.initialized && !task.status.previewed && !task.status.enabled =>
+            {
+                task.set_mode(&self.db, SyncMode::Automatic)?;
+                task.status.message = "已启动自动同步".into();
             }
             "now" if task.status.enabled => task.enqueue(Action::Background),
-            "pause" => {
-                task.cancel.store(true, Ordering::Relaxed);
-                task.watcher = None;
+            "cancel_preview" if task.status.previewed => {
                 task.clear_preview();
-                task.status.enabled = false;
+                task.status.report = None;
+                task.status.message = "已取消预览".into();
+            }
+            "pause" => {
+                if task.status.job.sync_mode == SyncMode::Automatic {
+                    task.set_mode(&self.db, SyncMode::Paused)?;
+                }
+                task.cancel.store(true, Ordering::Relaxed);
+                task.clear_preview();
                 if task.queued.take().is_some() {
                     task.status.busy = false;
                 }
@@ -471,9 +552,6 @@ impl Tasks {
                     "已暂停"
                 }
                 .into();
-                self.db
-                    .execute("UPDATE tasks SET enabled=0 WHERE id=?1", [id])
-                    .map_err(error)?;
             }
             "remove" if !task.status.enabled => {
                 self.db
@@ -561,12 +639,26 @@ impl Tasks {
             Ok((preview, report)) => {
                 task.status.report = Some(report);
                 if let Some(snapshot) = preview {
+                    if task.cancel.load(Ordering::Relaxed) {
+                        task.status.report = None;
+                        task.status.message = "已取消预览".into();
+                        return;
+                    }
                     task.status.previewed = true;
                     task.preview = Some((Instant::now(), snapshot));
                     task.status.message = "预览完成，同步目录内的文件尚未更改".into();
                 } else {
                     task.status.initialized = true;
                     task.status.message = "同步完成".into();
+                    if action == Action::Apply && task.status.job.sync_mode == SyncMode::Automatic {
+                        if let Err(err) = task.set_mode(&self.db, SyncMode::Automatic) {
+                            task.status.job.sync_mode = SyncMode::Paused;
+                            task.status.message = format!("同步完成，自动同步启动失败：{err}");
+                        } else {
+                            // The confirmed sync just checked both sides in full.
+                            task.schedule();
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -651,6 +743,7 @@ mod tests {
         fs::create_dir(&other).unwrap();
         SyncJob {
             name: name.into(),
+            sync_mode: SyncMode::Manual,
             device: "test-pc".into(),
             local: local.display().to_string(),
             other: other.display().to_string(),
@@ -675,9 +768,10 @@ mod tests {
         job.user = "sync".into();
         job.host = "192.0.2.1".into();
         let mut tasks = Tasks::open(data.clone()).unwrap();
-        let id = tasks.save(None, job.clone()).unwrap();
+        let id = tasks.save(None, job.clone(), None).unwrap();
         let mut legacy = serde_json::to_value(job).unwrap();
         legacy.as_object_mut().unwrap().remove("audit_hours");
+        legacy.as_object_mut().unwrap().remove("sync_mode");
         tasks
             .db
             .execute(
@@ -688,6 +782,7 @@ mod tests {
         drop(tasks);
         let mut tasks = Tasks::open(data).unwrap();
         assert!(tasks.items[&id].watcher.is_some());
+        assert_eq!(tasks.list()[0].job.sync_mode, SyncMode::Automatic);
         let work = tasks.next().unwrap();
         assert!(work.changes.rescan);
         assert_eq!(work.job.audit_hours, 24);
@@ -707,7 +802,7 @@ mod tests {
         assert!(tasks.tray_rows().is_empty());
         for index in 1..=6 {
             let id = tasks
-                .save(None, test_job(root.path(), &index.to_string()))
+                .save(None, test_job(root.path(), &index.to_string()), None)
                 .unwrap();
             tasks
                 .items
@@ -763,7 +858,7 @@ mod tests {
         let data = root.path().join("data");
         let mut tasks = Tasks::open(data.clone()).unwrap();
         let mut job = test_job(root.path(), "original");
-        let id = tasks.save(None, job.clone()).unwrap();
+        let id = tasks.save(None, job.clone(), None).unwrap();
         let tasks = Mutex::new(tasks);
         for action in ["preview", "sync", "preview"] {
             tasks.lock().unwrap().action(id, action).unwrap();
@@ -774,7 +869,12 @@ mod tests {
         job.device = "办公电脑".into();
         job.minutes = 30;
         job.watch = false;
-        assert_eq!(tasks.save(Some(id), job.clone()).unwrap(), id);
+        assert_eq!(
+            tasks
+                .save(Some(id), job.clone(), Some(SyncMode::Manual))
+                .unwrap(),
+            id
+        );
         assert!(tasks.action(id, "sync").is_err());
         assert!(tasks.items[&id].status.report.is_none());
         drop(tasks);
@@ -784,10 +884,12 @@ mod tests {
         assert_eq!(tasks.items[&id].status.job.device, job.device);
         assert_eq!(tasks.items[&id].status.job.minutes, 30);
         tasks.action(id, "start").unwrap();
-        assert!(tasks.save(Some(id), job.clone()).is_err());
+        assert!(tasks
+            .save(Some(id), job.clone(), Some(SyncMode::Manual))
+            .is_err());
         tasks.action(id, "pause").unwrap();
         job.other = test_job(root.path(), "new").other;
-        tasks.save(Some(id), job).unwrap();
+        tasks.save(Some(id), job, Some(SyncMode::Paused)).unwrap();
         assert!(tasks.action(id, "start").is_err());
         drop(tasks);
         let tasks = Tasks::open(data).unwrap();
@@ -800,20 +902,112 @@ mod tests {
         let mut tasks = Tasks::open(root.path().join("data")).unwrap();
         let job = test_job(root.path(), "first");
         let other = test_job(root.path(), "second");
-        let id = tasks.save(None, job.clone()).unwrap();
-        tasks.save(None, other.clone()).unwrap();
+        let id = tasks.save(None, job.clone(), None).unwrap();
+        tasks.save(None, other.clone(), None).unwrap();
         tasks.action(id, "preview").unwrap();
-        assert!(tasks.save(Some(id), job.clone()).is_err());
+        assert!(tasks
+            .save(Some(id), job.clone(), Some(SyncMode::Manual))
+            .is_err());
         let tasks = Mutex::new(tasks);
         tick(&tasks);
         let mut tasks = tasks.into_inner().unwrap();
-        assert!(tasks.save(Some(id), other).is_err());
+        assert!(tasks.save(Some(id), other, Some(SyncMode::Manual)).is_err());
         assert!(tasks
-            .save(Some(999), test_job(root.path(), "missing"))
+            .save(Some(999), test_job(root.path(), "missing"), None)
             .is_err());
         assert_eq!(tasks.list().len(), 2);
         assert_eq!(tasks.items[&id].status.job.name, job.name);
         tasks.action(id, "sync").unwrap();
+    }
+
+    #[test]
+    fn automatic_tasks_wait_for_successful_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let mut job = test_job(root.path(), "自动");
+        job.sync_mode = SyncMode::Automatic;
+        let source = Path::new(&job.local).join("file");
+        let target = Path::new(&job.other).join("file");
+        fs::write(&source, "first").unwrap();
+        let mut tasks = Tasks::open(data.clone()).unwrap();
+        let id = tasks.save(None, job, None).unwrap();
+        let tasks = Mutex::new(tasks);
+        tick(&tasks);
+        let mut tasks = tasks.into_inner().unwrap();
+        assert!(tasks.list()[0].previewed);
+        assert!(!target.exists());
+        tasks.action(id, "cancel_preview").unwrap();
+        assert!(!tasks.list()[0].previewed);
+        drop(tasks);
+
+        let mut tasks = Tasks::open(data.clone()).unwrap();
+        assert_eq!(tasks.list()[0].job.sync_mode, SyncMode::Automatic);
+        assert!(tasks.next().is_none());
+        assert_eq!(tasks.counts(), (0, 0));
+        let tasks = Mutex::new(tasks);
+        let run = |action| {
+            tasks.lock().unwrap().action(id, action).unwrap();
+            tick(&tasks);
+        };
+        run("preview");
+        fs::write(&source, "modified").unwrap();
+        run("sync");
+        assert!(!target.exists());
+        assert_eq!(tasks.lock().unwrap().counts(), (0, 0));
+        run("preview");
+        run("sync");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "modified");
+        assert_eq!(tasks.lock().unwrap().counts(), (1, 0));
+        drop(tasks);
+        let tasks = Tasks::open(data).unwrap();
+        assert_eq!(tasks.counts(), (1, 0));
+        assert!(tasks.items[&id].watcher.is_some());
+    }
+
+    #[test]
+    fn editing_automatic_tasks_respects_pauses_and_endpoint_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let mut job = test_job(root.path(), "test");
+        job.sync_mode = SyncMode::Automatic;
+        let mut tasks = Tasks::open(data.clone()).unwrap();
+        let id = tasks.save(None, job.clone(), None).unwrap();
+        let tasks = Mutex::new(tasks);
+        tick(&tasks);
+        tasks.lock().unwrap().action(id, "sync").unwrap();
+        tick(&tasks);
+        let mut tasks = tasks.into_inner().unwrap();
+        let changed = tasks.items[&id].changed.clone();
+        *changed.lock().unwrap() = Some(Instant::now());
+        job.minutes = 5;
+        tasks
+            .save(Some(id), job.clone(), Some(SyncMode::Automatic))
+            .unwrap();
+        assert_eq!(tasks.counts(), (1, 0));
+        assert!(tasks.items[&id].watcher.is_some());
+        assert!(Arc::ptr_eq(&changed, &tasks.items[&id].changed));
+        tasks.all("pause");
+        assert!(tasks
+            .save(Some(id), job.clone(), Some(SyncMode::Automatic))
+            .is_err());
+        drop(tasks);
+
+        let mut tasks = Tasks::open(data.clone()).unwrap();
+        assert_eq!(tasks.list()[0].job.sync_mode, SyncMode::Paused);
+        assert_eq!(tasks.counts(), (0, 0));
+        tasks
+            .save(Some(id), job.clone(), Some(SyncMode::Paused))
+            .unwrap();
+        assert_eq!(tasks.counts(), (1, 0));
+        job.other = test_job(root.path(), "换位置").other;
+        tasks
+            .save(Some(id), job, Some(SyncMode::Automatic))
+            .unwrap();
+        assert!(!tasks.list()[0].initialized);
+        assert_eq!(tasks.counts(), (0, 1));
+        assert!(tasks.next().unwrap().action == Action::Preview);
+        drop(tasks);
+        assert_eq!(Tasks::open(data).unwrap().counts(), (0, 0));
     }
 
     #[test]
@@ -825,8 +1019,8 @@ mod tests {
         let other = PathBuf::from(&job.other);
         fs::write(local.join("file"), "old").unwrap();
         let mut tasks = Tasks::open(data.clone()).unwrap();
-        let id = tasks.save(None, job.clone()).unwrap();
-        assert!(tasks.save(None, job).is_err());
+        let id = tasks.save(None, job.clone(), None).unwrap();
+        assert!(tasks.save(None, job, None).is_err());
         assert!(tasks.action(id, "start").is_err());
         assert!(tasks.action(id, "sync").is_err());
         tasks.all("now");

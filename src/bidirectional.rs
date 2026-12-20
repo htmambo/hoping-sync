@@ -27,9 +27,20 @@ fn hex_digest(bytes: &[u8]) -> String {
     output
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncMode {
+    #[default]
+    Manual,
+    Automatic,
+    Paused,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SyncJob {
     pub name: String,
+    #[serde(default)]
+    pub sync_mode: SyncMode,
     #[serde(default = "device_name")]
     pub device: String,
     pub local: String,

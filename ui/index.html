@@ -43,6 +43,7 @@
             <button type="button" id="useDevice" hidden>使用本机名</button>
           </div>
           <label>对端 <select id="peer"><option value="nas">NAS · Agent 增量同步</option><option value="local">本地目录</option></select></label>
+          <label><input id="automatic" type="checkbox" checked> 自动同步</label>
           <label>每 <input id="interval" type="number" min="1" max="1440" value="15"> 分钟</label>
           <label>完整核对周期 <input id="auditHours" type="number" min="1" max="720" value="24"> 小时</label>
           <label><input id="watch" type="checkbox"> 监听本机变化</label>
@@ -63,7 +64,7 @@
       </fieldset>
     </form>
     <section id="taskPanel" hidden>
-      <div class="heading"><h2>双向任务</h2><strong id="taskCount"></strong><small>保存后先预览，首次同步完成才能启动定时任务。</small></div>
+      <div class="heading"><h2>双向任务</h2><strong id="taskCount"></strong><small>自动任务首次需预览并确认，同步成功后自动运行。</small></div>
       <div id="tasks"></div>
     </section>
     <section id="oneWay">
