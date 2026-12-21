@@ -36,15 +36,18 @@ flock -w 60 8 || fail '另一客户端正在更新 NAS Agent，请稍后重试'
 install=missing
 if [[ -e $agent ]]; then
     [[ -f $agent && -x $agent ]] || fail 'NAS Agent 无法执行，请检查安装路径和权限'
-    info=$("$agent" --version) || fail '无法读取已安装的 NAS Agent 版本'
-    [[ $info =~ ^hoping-sync-agent\ ([0-9]+\.[0-9]+\.[0-9]+)\ ([0-9]+)$ ]] || fail '无法识别现有 NAS Agent，已停止安装'
-    installed=${BASH_REMATCH[1]}
-    api=${BASH_REMATCH[2]}
-    if [[ $installed == "$version" || $(printf '%s\n' "$version" "$installed" | sort -V | tail -1) == "$installed" ]]; then
-        [[ $api == "$protocol" ]] || fail "NAS Agent $installed 协议不兼容，请更新客户端"
-        install=''
+    info=$("$agent" --version 2>/dev/null) || info=''
+    if [[ $info =~ ^hoping-sync-agent\ ([0-9]+\.[0-9]+\.[0-9]+)\ ([0-9]+)$ ]]; then
+        installed=${BASH_REMATCH[1]}
+        api=${BASH_REMATCH[2]}
+        if [[ $installed == "$version" || $(printf '%s\n' "$version" "$installed" | sort -V | tail -1) == "$installed" ]]; then
+            [[ $api == "$protocol" ]] || fail "NAS Agent $installed 协议不兼容，请更新客户端"
+            install=''
+        else
+            install=$installed
+        fi
     else
-        install=$installed
+        install=unreadable
     fi
 fi
 if [[ -n $install ]]; then

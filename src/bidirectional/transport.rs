@@ -150,6 +150,8 @@ fn agent_install_upgrade_restart_and_independent_incremental_queries() {
     let newer = fs::read(&agent).unwrap();
     assert_eq!(query(Some(&restarted)).unwrap().0, restarted);
     assert_eq!(fs::read(&agent).unwrap(), newer);
+    fs::write(&agent, "#!/bin/sh\nexit 1\n").unwrap();
+    assert_eq!(query(Some(&restarted)).unwrap().0, restarted);
     replace("99.0.0", "99");
     assert!(query(None).unwrap_err().contains("协议不兼容"));
     assert!(fs::read_to_string(&agent).unwrap().contains("99.0.0 99"));
@@ -637,10 +639,10 @@ impl Remote {
                 .ok_or_else(|| {
                     format!("当前客户端未内置 Linux {arch} 的 NAS Agent，请使用包含该架构的客户端")
                 })?;
-            let action = if old == "missing" {
-                "安装".into()
-            } else {
-                format!("升级 {old} →")
+            let action = match old.as_str() {
+                "missing" => "安装".into(),
+                "unreadable" => "替换无法运行的".into(),
+                _ => format!("升级 {old} →"),
             };
             (scan.report)(format!("NAS · {action} Agent {version} ({arch})"));
             let checksum = super::hex_digest(&Sha256::digest(bytes));
