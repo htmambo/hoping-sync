@@ -366,10 +366,17 @@ impl Local {
         Ok(path)
     }
 
-    pub fn stage(&self, target: &mut Self, paths: &[String], cancel: &AtomicBool) -> Result<()> {
+    pub fn stage(
+        &self,
+        target: &mut Self,
+        paths: &[String],
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, &str),
+    ) -> Result<()> {
         let stage = target.stage_dir()?;
-        for path in paths {
+        for (index, path) in paths.iter().enumerate() {
             check(cancel)?;
+            progress(index, path);
             let dest = stage.join(path);
             fs::create_dir_all(dest.parent().unwrap()).map_err(error)?;
             copy_new(&self.resolve(path)?, &dest)?;

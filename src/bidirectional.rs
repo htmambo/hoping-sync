@@ -800,8 +800,21 @@ pub fn synchronize(
                         },
                     )
                 };
-                progress(format!("{direction} · {} 个文件", paths.len()));
-                from.stage(to, paths, cancel)?;
+                let total = paths.len();
+                progress(format!(
+                    "{direction} · 已完成 0/{total} 个文件 · 剩余 {total}\n等待传输开始…"
+                ));
+                let mut last: Option<Instant> = None;
+                from.stage(to, paths, cancel, &mut |completed, path| {
+                    if last.is_some_and(|time| time.elapsed() < Duration::from_millis(300)) {
+                        return;
+                    }
+                    last = Some(Instant::now());
+                    progress(format!(
+                        "{direction} · 已完成 {completed}/{total} 个文件 · 剩余 {}\n正在传输：{path}",
+                        total - completed
+                    ));
+                })?;
             }
         }
         if transfers.iter().any(|paths| !paths.is_empty()) || !recycle.is_empty() {

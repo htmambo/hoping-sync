@@ -184,14 +184,9 @@ fn both_directions_and_one_sided_edits() {
     assert!(phases
         .iter()
         .any(|phase| phase == "扫描中 · 对端 · 计算摘要 1/1\nempty"));
-    assert_eq!(
-        &phases[phases.len() - 3..],
-        [
-            "本机 → 对端 · 1 个文件",
-            "对端 → 本机 · 1 个文件",
-            "校验并写入中…"
-        ]
-    );
+    assert!(phases.contains(&"本机 → 对端 · 已完成 0/1 个文件 · 剩余 1\n正在传输：sub/测试".into()));
+    assert!(phases.contains(&"对端 → 本机 · 已完成 0/1 个文件 · 剩余 1\n正在传输：empty".into()));
+    assert_eq!(phases.last().unwrap(), "校验并写入中…");
     assert_eq!((report.uploaded, report.downloaded), (1, 1));
     assert_eq!(fs::read(right.join("sub/测试")).unwrap().len(), 600000);
     assert!(!left.join(".hidden").exists());
@@ -404,7 +399,7 @@ fn rejects_redirected_parent_after_scan() {
     let (mut target, _) =
         Peer::open(right.to_str().unwrap(), None, false, None, &mut scan).unwrap();
     source
-        .stage(&mut target, &["sub/file".into()], &cancel)
+        .stage(&mut target, &["sub/file".into()], &cancel, &mut |_, _| {})
         .unwrap();
     symlink(root.path(), right.join("sub")).unwrap();
     assert!(target

@@ -5,9 +5,10 @@ use super::{
 use crate::platform;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     io::{BufRead, BufReader, Read, Seek, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::atomic::AtomicBool,
+    sync::{atomic::AtomicBool, mpsc},
     thread,
     time::Duration,
 };
@@ -382,8 +383,23 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
         .iter()
         .any(|message| message.contains("NAS · 计算摘要 1/2\n")));
     let mut peer = Peer::Nas(remote);
-    local.stage(&mut peer, &["upload".into()], &cancel).unwrap();
-    peer.stage(&mut local, &["文档 1".into()], &cancel).unwrap();
+    let mut transfers = Vec::new();
+    local
+        .stage(
+            &mut peer,
+            &["upload".into()],
+            &cancel,
+            &mut |completed, path| transfers.push(format!("上传 {completed} {path}")),
+        )
+        .unwrap();
+    peer.stage(
+        &mut local,
+        &["文档 1".into()],
+        &cancel,
+        &mut |completed, path| transfers.push(format!("下载 {completed} {path}")),
+    )
+    .unwrap();
+    assert_eq!(transfers, ["上传 0 upload", "下载 0 文档 1"]);
     assert_eq!(fs::read(hub.join("upload")).unwrap(), b"old");
     peer.commit(
         "upload",
@@ -541,10 +557,11 @@ impl Peer {
         target: &mut Peer,
         paths: &[String],
         cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, &str),
     ) -> Result<()> {
         check(cancel)?;
         match (self, target) {
-            (Self::Local(from), Self::Local(to)) => from.stage(to, paths, cancel),
+            (Self::Local(from), Self::Local(to)) => from.stage(to, paths, cancel, progress),
             (Self::Local(from), Self::Nas(to)) => {
                 let stage = to.request(&["stage"])?;
                 if !stage.strip_prefix(".hoping-sync-stage-").is_some_and(|id| {
@@ -557,11 +574,12 @@ impl Peer {
                     &format!("{}{stage}/", to.root),
                     paths,
                     cancel,
+                    progress,
                 )
             }
             (Self::Nas(from), Self::Local(to)) => {
                 let dest = platform::rsync_path(&to.stage_dir()?)?;
-                from.transfer(&from.root, &format!("{dest}/"), paths, cancel)
+                from.transfer(&from.root, &format!("{dest}/"), paths, cancel, progress)
             }
             _ => Err("不支持 NAS 之间直接传输".into()),
         }
@@ -895,6 +913,7 @@ impl Remote {
         dest: &str,
         paths: &[String],
         cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize, &str),
     ) -> Result<()> {
         check(cancel)?;
         let mut list = NamedTempFile::new().map_err(error)?;
@@ -916,6 +935,8 @@ impl Remote {
                 "--timeout=180",
                 "--perms",
                 "--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=",
+                "--outbuf=L",
+                "--out-format=%n",
             ]);
         command.arg("-e").arg(&self.shell);
         let mut errors = tempfile::tempfile().map_err(error)?;
@@ -924,26 +945,54 @@ impl Remote {
             .arg(source)
             .arg(dest)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(errors.try_clone().map_err(error)?)
             .spawn()
             .map_err(error)?;
-        loop {
-            if let Some(status) = child.try_wait().map_err(error)? {
-                if status.success() {
-                    return Ok(());
+        let output = child.stdout.take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                if sender.send(line).is_err() {
+                    break;
                 }
-                errors.rewind().map_err(error)?;
-                let mut message = String::new();
-                let _ = errors.take(8192).read_to_string(&mut message);
-                return Err(format!("rsync 暂存失败（{status}）：{message}"));
             }
-            if let Err(err) = check(cancel) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
+        });
+        let result = (|| {
+            let mut pending: HashSet<&str> = paths.iter().map(String::as_str).collect();
+            loop {
+                for name in receiver.try_iter() {
+                    let name = match name.map_err(error) {
+                        Ok(name) => name,
+                        Err(err) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(err);
+                        }
+                    };
+                    if pending.remove(name.as_str()) {
+                        let completed = paths.len() - pending.len() - 1;
+                        progress(completed, &name);
+                    }
+                }
+                if let Some(status) = child.try_wait().map_err(error)? {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    errors.rewind().map_err(error)?;
+                    let mut message = String::new();
+                    let _ = errors.take(8192).read_to_string(&mut message);
+                    return Err(format!("rsync 暂存失败（{status}）：{message}"));
+                }
+                if let Err(err) = check(cancel) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+                thread::sleep(Duration::from_millis(50));
             }
-            thread::sleep(Duration::from_millis(50));
-        }
+        })();
+        let _ = reader.join();
+        result
     }
 }
