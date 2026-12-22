@@ -23,6 +23,8 @@ fn setup() -> (TempDir, PathBuf, PathBuf, SyncJob) {
         port: 22,
         delete_propagation: false,
         watch: false,
+        pack_small_files: false,
+        chunk_large_files: false,
         minutes: 5,
         audit_hours: 24,
     };
@@ -258,6 +260,72 @@ fn transfer_batches_bound_file_count_and_bytes() {
     assert_eq!(transfer_batch_end(&paths, &small, 128, false), 130);
     assert_eq!(transfer_batch_end(&paths, &small, 0, true), 64);
     assert_eq!(transfer_batch_end(&paths, &small, 64, true), 128);
+}
+
+#[test]
+fn acceleration_artifacts_roundtrip() {
+    let (_root, left, _right, job) = setup();
+    let small = (0..4)
+        .map(|index| format!("small-{index}"))
+        .collect::<Vec<_>>();
+    for (index, path) in small.iter().enumerate() {
+        fs::write(left.join(path), index.to_string()).unwrap();
+    }
+    let content = vec![123; 5 * 1024 * 1024 + 123];
+    fs::write(left.join("large"), &content).unwrap();
+    let scan_cancel = AtomicBool::new(false);
+    let mut discard = |_| {};
+    let mut scan = ScanProgress::new(&scan_cancel, false, &mut discard);
+    let (source, _) = Peer::open(&job.local, None, false, None, &mut scan).unwrap();
+    let (mut target, _) = Peer::open(&job.other, None, false, None, &mut scan).unwrap();
+    let stage = match &mut target {
+        Peer::Local(peer) => peer.stage_dir().unwrap(),
+        _ => unreachable!(),
+    };
+    let source = match &source {
+        Peer::Local(peer) => peer,
+        _ => unreachable!(),
+    };
+    source.pack("0123456789abcdef", &small).unwrap();
+    fs::create_dir_all(stage.join(".bundles")).unwrap();
+    fs::copy(
+        source
+            .root
+            .join(".hoping-sync-bundles/0123456789abcdef.tar"),
+        stage.join(".bundles/0123456789abcdef.tar"),
+    )
+    .unwrap();
+    let target_local = match &target {
+        Peer::Local(peer) => peer,
+        _ => unreachable!(),
+    };
+    target_local.unpack("0123456789abcdef").unwrap();
+    for (index, path) in small.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(stage.join(path)).unwrap(),
+            index.to_string()
+        );
+    }
+
+    let names = source
+        .split_file("large", "fedcba9876543210", 1024 * 1024)
+        .unwrap();
+    for name in &names {
+        let folder = stage.join(".chunks/fedcba9876543210");
+        fs::create_dir_all(&folder).unwrap();
+        fs::copy(
+            source
+                .root
+                .join(".hoping-sync-chunks/fedcba9876543210")
+                .join(name),
+            folder.join(name),
+        )
+        .unwrap();
+    }
+    target_local
+        .assemble_file("large", "fedcba9876543210", &names)
+        .unwrap();
+    assert_eq!(fs::read(stage.join("large")).unwrap(), content);
 }
 
 #[test]

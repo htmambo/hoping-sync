@@ -86,6 +86,10 @@ check_real() {
     [[ ! -L $1 && $(realpath -m -- "$1") == "$root/$1" ]] || fail "路径已重定向：$1"
 }
 
+check_id() {
+    [[ $1 =~ ^[0-9a-f]{16}$ ]] || fail '无效的传输标识'
+}
+
 verify() {
     check_real "$1"
     if [[ $2 == - ]]; then
@@ -113,6 +117,33 @@ backup() {
     fi
 }
 
+reply_state() {
+    check_real "$path"
+    if [[ ! -f $path ]]; then
+        reply missing
+    else
+        size=$(stat -c '%s' -- "$path")
+        read -r inode mtime _ mt _ ctime _ ct _ links < <(stat -c '%i %Y %y %Z %z %h' -- "$path")
+        mn=$((10#${mt#*.}))
+        cn=$((10#${ct#*.}))
+        reply "$size" "$inode:$mtime:$mn:$ctime:$cn"
+    fi
+}
+
+commit_file() {
+    [[ -n $stage ]] || fail '没有暂存目录'
+    verify "$stage/$path" "$incoming"
+    if [[ $path == */* ]]; then mkdir -p -- "${path%/*}"; fi
+    check_real "$path"
+    if [[ $expected == - ]]; then
+        ln -T -- "$stage/$path" "$path"
+    else
+        backup versions
+        verify "$path" "$expected"
+        mv -T -- "$stage/$path" "$path"
+    fi
+}
+
 stage=''
 cleanup() {
     if [[ $stage == .hoping-sync-stage ]]; then
@@ -123,6 +154,12 @@ cleanup() {
         fi
         stage=''
     fi
+    for folder in .hoping-sync-bundles .hoping-sync-chunks; do
+        check_real "$folder"
+        if [[ -d $folder && ! -L $folder ]]; then
+            find "$folder" -xdev -depth -delete
+        fi
+    done
 }
 while field operation; do
     verify_root
@@ -163,8 +200,68 @@ while field operation; do
             mkdir -p -- "$stage"
             reply "$stage"
             ;;
+        artifact_dir)
+            field folder
+            [[ $folder == .bundles || $folder =~ ^\.chunks/[0-9a-f]{16}$ ]] || fail '无效加速目录'
+            [[ -n $stage ]] || fail '没有暂存目录'
+            mkdir -p -- "$stage/$folder"
+            reply ok
+            ;;
         finish)
             cleanup
+            reply ok
+            ;;
+        pack)
+            field id
+            check_id "$id"
+            folder=.hoping-sync-bundles
+            check_real "$folder"
+            mkdir -p -- "$folder"
+            list=$folder/$id.list
+            rm -f -- "$list"
+            while field path && [[ -n $path ]]; do
+                check_path "$path"
+                printf '%s\0' "$path" >> "$list"
+            done
+            archive=$folder/$id.tar
+            if [[ ! -f $archive ]]; then
+                tar -cf "$archive" -C "$root" --null -T "$list" || fail 'NAS 小文件打包失败'
+            fi
+            rm -f -- "$list"
+            reply ok
+            ;;
+        unpack)
+            field id
+            check_id "$id"
+            [[ -n $stage ]] || fail '没有暂存目录'
+            tar -xf "$stage/.bundles/$id.tar" -C "$stage" || fail 'NAS 小文件解包失败'
+            reply ok
+            ;;
+        split)
+            field path
+            field id
+            field chunk_size
+            check_path "$path"
+            check_id "$id"
+            [[ $chunk_size =~ ^[1-9][0-9]*$ ]] || fail '无效分块大小'
+            folder=.hoping-sync-chunks/$id
+            check_real "$folder"
+            mkdir -p -- "$folder"
+            if [[ ! -f $folder/x00000000 ]]; then
+                split -b "$chunk_size" -a 8 -d -- "$path" "$folder/" || fail 'NAS 大文件分块失败'
+            fi
+            reply ok
+            ;;
+        assemble)
+            field path
+            field id
+            check_path "$path"
+            check_id "$id"
+            [[ -n $stage ]] || fail '没有暂存目录'
+            destination=$stage/$path
+            mkdir -p -- "${destination%/*}"
+            cat "$stage/.chunks/$id"/x* > "$destination.tmp" || fail 'NAS 大文件合并失败'
+            mv -T -- "$destination.tmp" "$destination"
             reply ok
             ;;
         rmdir)
@@ -176,6 +273,27 @@ while field operation; do
             fi
             if [[ -d $path ]]; then reply kept; else reply removed; fi
             ;;
+        state)
+            field path
+            check_path "$path"
+            reply_state
+            ;;
+        states)
+            while field path && [[ -n $path ]]; do
+                check_path "$path"
+                reply_state
+            done
+            ;;
+        commit_batch)
+            while field path && [[ -n $path ]]; do
+                field expected
+                field incoming
+                check_path "$path"
+                verify "$path" "$expected"
+                commit_file
+            done
+            reply ok
+            ;;
         verify|trash|commit)
             field path
             field expected
@@ -186,17 +304,7 @@ while field operation; do
                 trash) backup trash; reply "$saved" ;;
                 commit)
                     field incoming
-                    [[ -n $stage ]] || fail '没有暂存目录'
-                    verify "$stage/$path" "$incoming"
-                    if [[ $path == */* ]]; then mkdir -p -- "${path%/*}"; fi
-                    check_real "$path"
-                    if [[ $expected == - ]]; then
-                        ln -T -- "$stage/$path" "$path"
-                    else
-                        backup versions
-                        verify "$path" "$expected"
-                        mv -T -- "$stage/$path" "$path"
-                    fi
+                    commit_file
                     reply ok
                     ;;
             esac

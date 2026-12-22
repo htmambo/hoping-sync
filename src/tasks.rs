@@ -867,6 +867,8 @@ mod tests {
             minutes: 10,
             audit_hours: 24,
             watch: true,
+            pack_small_files: false,
+            chunk_large_files: false,
         }
     }
 

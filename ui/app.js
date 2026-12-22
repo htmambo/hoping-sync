@@ -157,6 +157,10 @@ function changeMode() {
   byId('auditHours').parentElement.hidden = offline;
   byId('auditHours').disabled = viewing || offline || !both();
   byId('auditHours').required = both() && !offline;
+  for (const id of ['packSmall', 'chunkLarge']) {
+    byId(id).parentElement.hidden = offline;
+    byId(id).disabled = viewing || offline || !both();
+  }
   byId('watch').parentElement.hidden = !offline;
   byId('useDevice').hidden = viewing || !byId('device').defaultValue;
   byId('cancelEdit').hidden = !editing;
@@ -219,6 +223,8 @@ function showTask(task, edit = false) {
   byId('auditHours').value = job?.audit_hours ?? byId('auditHours').defaultValue;
   byId('watch').checked = job?.watch ?? false;
   byId('propagate').checked = job?.delete_propagation ?? false;
+  byId('packSmall').checked = job?.pack_small_files ?? false;
+  byId('chunkLarge').checked = job?.chunk_large_files ?? false;
   byId('local').value = job?.local ?? '';
   if (job) {
     byId('peer').value = job.nas ? 'nas' : 'local';
@@ -287,6 +293,7 @@ async function saveTask() {
   const job = { ...readJob(), name: byId('taskName').value.trim(), device: byId('device').value.trim(), nas: byId('peer').value === 'nas',
     sync_mode: automatic ? 'automatic' : inactiveMode, filters,
     watch: byId('peer').value === 'nas' || byId('watch').checked, delete_propagation: byId('propagate').checked,
+    pack_small_files: byId('packSmall').checked, chunk_large_files: byId('chunkLarge').checked,
     minutes: Number(byId('interval').value), audit_hours: byId('peer').value === 'nas' ? Number(byId('auditHours').value) : 24 };
   const moved = endpointsChanged(job);
   const needsPreview = !selectedTask?.initialized || moved;

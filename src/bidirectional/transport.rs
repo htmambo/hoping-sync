@@ -8,7 +8,10 @@ use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Read, Seek, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{atomic::AtomicBool, mpsc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -16,6 +19,20 @@ use tempfile::{NamedTempFile, TempDir};
 
 const HELPER: &str = include_str!("endpoint.sh");
 const AGENTS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/agents.rs"));
+
+#[derive(Clone, Debug)]
+pub(super) struct CommitPlan {
+    pub path: String,
+    pub old: String,
+    pub file: FileState,
+}
+
+enum WorkerEvent {
+    Started(String),
+    Progress(String, FileProgress),
+    Completed(String),
+    Finished(Result<()>),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FileProgress {
@@ -252,6 +269,8 @@ fn incremental_removal_cleans_up_the_nas_tree() {
         port: 22,
         delete_propagation: true,
         watch: true,
+        pack_small_files: false,
+        chunk_large_files: false,
         minutes: 5,
         audit_hours: 24,
     };
@@ -423,8 +442,10 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
     fs::create_dir(&client).unwrap();
     fs::create_dir(&hub).unwrap();
     fs::write(client.join("upload"), "new").unwrap();
+    fs::write(client.join("upload-2"), "new-2").unwrap();
     fs::write(hub.join("upload"), "old").unwrap();
     fs::write(hub.join("文档 1"), "download").unwrap();
+    fs::write(hub.join("文档 2"), "download-2").unwrap();
     let cancel = AtomicBool::new(false);
     let mut messages = Vec::new();
     let mut report = |message| messages.push(message);
@@ -454,20 +475,20 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
         .any(|message| message.contains("NAS · 第 1 项\n")));
     assert!(messages
         .iter()
-        .any(|message| message.contains("NAS · 计算摘要 1/2\n")));
+        .any(|message| message.contains("NAS · 计算摘要 1/3\n")));
     let mut peer = Peer::Nas(remote);
     let mut transfers = Vec::new();
     local
         .stage(
             &mut peer,
-            &["upload".into()],
+            &["upload".into(), "upload-2".into()],
             &cancel,
             &mut |completed, path| transfers.push(format!("上传 {completed} {path}")),
         )
         .unwrap();
     peer.stage(
         &mut local,
-        &["文档 1".into()],
+        &["文档 1".into(), "文档 2".into()],
         &cancel,
         &mut |completed, path| transfers.push(format!("下载 {completed} {path}")),
     )
@@ -475,19 +496,118 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
     assert!(local.commit("文档 1", "-", "wrong").is_err());
     peer.stage(&mut local, &["文档 1".into()], &cancel, &mut |_, _| {})
         .unwrap();
-    assert_eq!(transfers, ["上传 0 upload", "下载 0 文档 1"]);
+    assert_eq!(transfers.len(), 4);
+    for suffix in [" upload", " upload-2", " 文档 1", " 文档 2"] {
+        assert!(transfers.iter().any(|row| row.ends_with(suffix)));
+    }
     assert_eq!(fs::read(hub.join("upload")).unwrap(), b"old");
-    peer.commit(
-        "upload",
-        &snapshot.files["upload"].hash,
-        &before.files["upload"].hash,
-    )
+    peer.commit_batch(&[
+        CommitPlan {
+            path: "upload".into(),
+            old: snapshot.files["upload"].hash.clone(),
+            file: before.files["upload"].clone(),
+        },
+        CommitPlan {
+            path: "upload-2".into(),
+            old: "-".into(),
+            file: before.files["upload-2"].clone(),
+        },
+    ])
+    .unwrap();
+    peer.verify_batch(&[
+        CommitPlan {
+            path: "文档 1".into(),
+            old: "-".into(),
+            file: snapshot.files["文档 1"].clone(),
+        },
+        CommitPlan {
+            path: "文档 2".into(),
+            old: "-".into(),
+            file: snapshot.files["文档 2"].clone(),
+        },
+    ])
     .unwrap();
     local
         .commit("文档 1", "-", &snapshot.files["文档 1"].hash)
         .unwrap();
+    local
+        .commit("文档 2", "-", &snapshot.files["文档 2"].hash)
+        .unwrap();
     assert_eq!(fs::read(hub.join("upload")).unwrap(), b"new");
+    assert_eq!(fs::read(hub.join("upload-2")).unwrap(), b"new-2");
     assert_eq!(fs::read(client.join("文档 1")).unwrap(), b"download");
+    assert_eq!(fs::read(client.join("文档 2")).unwrap(), b"download-2");
+    for direction in ["up", "down"] {
+        for index in 0..4 {
+            fs::write(
+                if direction == "up" { &client } else { &hub }
+                    .join(format!("{direction}-pack-{index}")),
+                format!("{direction}-{index}"),
+            )
+            .unwrap();
+        }
+    }
+    local
+        .stage_packed(
+            &mut peer,
+            "aaaaaaaaaaaaaaaa",
+            &(0..4)
+                .map(|index| format!("up-pack-{index}"))
+                .collect::<Vec<_>>(),
+            &cancel,
+        )
+        .unwrap();
+    peer.stage_packed(
+        &mut local,
+        "bbbbbbbbbbbbbbbb",
+        &(0..4)
+            .map(|index| format!("down-pack-{index}"))
+            .collect::<Vec<_>>(),
+        &cancel,
+    )
+    .unwrap();
+    for index in 0..4 {
+        assert_eq!(
+            fs::read_to_string(hub.join(format!(".hoping-sync-stage/up-pack-{index}"))).unwrap(),
+            format!("up-{index}")
+        );
+        assert_eq!(
+            fs::read_to_string(client.join(format!(".hoping-sync-stage/down-pack-{index}")))
+                .unwrap(),
+            format!("down-{index}")
+        );
+    }
+    let upload_content = vec![42; 5 * 1024 * 1024 + 17];
+    let download_content = vec![84; 5 * 1024 * 1024 + 19];
+    fs::write(client.join("chunk-upload"), &upload_content).unwrap();
+    fs::write(hub.join("chunk-download"), &download_content).unwrap();
+    local
+        .stage_chunks(
+            &mut peer,
+            "chunk-upload",
+            "cccccccccccccccc",
+            1024 * 1024,
+            upload_content.len() as u64,
+            &cancel,
+        )
+        .unwrap();
+    peer.stage_chunks(
+        &mut local,
+        "chunk-download",
+        "dddddddddddddddd",
+        1024 * 1024,
+        download_content.len() as u64,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(hub.join(".hoping-sync-stage/chunk-upload")).unwrap(),
+        upload_content
+    );
+    assert_eq!(
+        fs::read(client.join(".hoping-sync-stage/chunk-download")).unwrap(),
+        download_content
+    );
     peer.finish().unwrap();
     local.finish().unwrap();
     assert!(!hub.join(".hoping-sync-stage").exists());
@@ -516,6 +636,7 @@ pub(super) struct Remote {
     root: String,
     _socket: Option<TempDir>,
     shell: String,
+    parallel_shell: Option<String>,
     identity: String,
     cursor: String,
 }
@@ -589,11 +710,126 @@ impl Remote {
             HELPER.replace('\'', "'\\''"),
             platform::NAS_HELPER_MARKER
         ));
-        Self::start(command, path, root, socket, shell, identity, scan)
+        let mut remote = Self::start(command, path, root, socket, shell, identity, scan)?;
+        remote.parallel_shell = Some(platform::remote_shell(job.port, true));
+        Ok(remote)
     }
 }
 
 impl Peer {
+    fn pack(&mut self, id: &str, paths: &[String]) -> Result<()> {
+        match self {
+            Self::Local(peer) => peer.pack(id, paths),
+            Self::Nas(peer) => peer.pack(id, paths),
+        }
+    }
+
+    fn unpack(&mut self, id: &str) -> Result<()> {
+        match self {
+            Self::Local(peer) => peer.unpack(id),
+            Self::Nas(peer) => peer.unpack(id),
+        }
+    }
+
+    fn split_file(
+        &mut self,
+        path: &str,
+        id: &str,
+        chunk_size: u64,
+        size: u64,
+    ) -> Result<Vec<String>> {
+        match self {
+            Self::Local(peer) => peer.split_file(path, id, chunk_size),
+            Self::Nas(peer) => peer.split_file(path, id, chunk_size, size),
+        }
+    }
+
+    fn assemble_file(&mut self, path: &str, id: &str, names: &[String]) -> Result<()> {
+        match self {
+            Self::Local(peer) => peer.assemble_file(path, id, names),
+            Self::Nas(peer) => peer.assemble_file(path, id),
+        }
+    }
+
+    fn transfer_artifacts(
+        &mut self,
+        target: &mut Peer,
+        source_folder: &str,
+        dest_folder: &str,
+        names: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        match (self, target) {
+            (Self::Local(from), Self::Nas(to)) => {
+                let stage = to.request(&["stage"])?;
+                if stage != ".hoping-sync-stage" {
+                    return Err("无效暂存目录".into());
+                }
+                if to.request(&["artifact_dir", dest_folder])? != "ok" {
+                    return Err("NAS 加速暂存目录创建失败".into());
+                }
+                let source = platform::rsync_path(&from.root.join(source_folder))?;
+                to.transfer(
+                    &format!("{source}/"),
+                    &format!("{}{stage}/{dest_folder}/", to.root),
+                    names,
+                    cancel,
+                    &mut |_| {},
+                )
+            }
+            (Self::Nas(from), Self::Local(to)) => {
+                let dest = to.stage_dir()?.join(dest_folder);
+                std::fs::create_dir_all(&dest).map_err(error)?;
+                from.transfer(
+                    &format!("{}{source_folder}/", from.root),
+                    &format!("{}/", platform::rsync_path(&dest)?),
+                    names,
+                    cancel,
+                    &mut |_| {},
+                )
+            }
+            _ => Err("加速传输仅支持 NAS 任务".into()),
+        }
+    }
+
+    pub(super) fn stage_packed(
+        &mut self,
+        target: &mut Peer,
+        id: &str,
+        paths: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        self.pack(id, paths)?;
+        self.transfer_artifacts(
+            target,
+            ".hoping-sync-bundles",
+            ".bundles",
+            &[format!("{id}.tar")],
+            cancel,
+        )?;
+        target.unpack(id)
+    }
+
+    pub(super) fn stage_chunks(
+        &mut self,
+        target: &mut Peer,
+        path: &str,
+        id: &str,
+        chunk_size: u64,
+        size: u64,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let names = self.split_file(path, id, chunk_size, size)?;
+        self.transfer_artifacts(
+            target,
+            &format!(".hoping-sync-chunks/{id}"),
+            &format!(".chunks/{id}"),
+            &names,
+            cancel,
+        )?;
+        target.assemble_file(path, id, &names)
+    }
+
     pub(super) fn ensure_hashes(
         &mut self,
         snapshot: &mut Snapshot,
@@ -604,6 +840,38 @@ impl Peer {
             Self::Local(peer) => peer.ensure_hashes(snapshot, paths, scan),
             Self::Nas(peer) => peer.ensure_hashes(snapshot, paths, scan),
         }
+    }
+
+    pub(super) fn verify_current(&mut self, path: &str, file: &FileState) -> Result<()> {
+        let unchanged = match self {
+            Self::Local(peer) => peer.matches_state(path, file)?,
+            Self::Nas(peer) => peer.matches_state(path, file)?,
+        };
+        if unchanged {
+            Ok(())
+        } else {
+            self.verify(path, &file.hash)
+        }
+    }
+
+    pub(super) fn verify_batch(&mut self, plans: &[CommitPlan]) -> Result<()> {
+        if let Self::Nas(peer) = self {
+            return peer.verify_batch(plans);
+        }
+        for plan in plans {
+            self.verify_current(&plan.path, &plan.file)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn commit_batch(&mut self, plans: &[CommitPlan]) -> Result<()> {
+        if let Self::Nas(peer) = self {
+            return peer.commit_batch(plans);
+        }
+        for plan in plans {
+            self.commit(&plan.path, &plan.old, &plan.file.hash)?;
+        }
+        Ok(())
     }
 
     pub(super) fn verify(&mut self, path: &str, hash: &str) -> Result<()> {
@@ -827,6 +1095,7 @@ impl Remote {
             root,
             _socket: socket,
             shell,
+            parallel_shell: None,
             identity: String::new(),
             cursor: String::new(),
         };
@@ -1018,6 +1287,98 @@ impl Remote {
         self.field()
     }
 
+    fn pack(&mut self, id: &str, paths: &[String]) -> Result<()> {
+        let mut fields = vec!["pack", id];
+        fields.extend(paths.iter().map(String::as_str));
+        fields.push("");
+        if self.request(&fields)? != "ok" {
+            return Err("NAS 小文件打包响应异常".into());
+        }
+        Ok(())
+    }
+
+    fn unpack(&mut self, id: &str) -> Result<()> {
+        if self.request(&["unpack", id])? != "ok" {
+            return Err("NAS 小文件解包响应异常".into());
+        }
+        Ok(())
+    }
+
+    fn split_file(
+        &mut self,
+        path: &str,
+        id: &str,
+        chunk_size: u64,
+        size: u64,
+    ) -> Result<Vec<String>> {
+        if self.request(&["split", path, id, &chunk_size.to_string()])? != "ok" {
+            return Err("NAS 大文件分块响应异常".into());
+        }
+        let count = size.div_ceil(chunk_size).max(1);
+        Ok((0..count).map(|index| format!("x{index:08}")).collect())
+    }
+
+    fn assemble_file(&mut self, path: &str, id: &str) -> Result<()> {
+        if self.request(&["assemble", path, id])? != "ok" {
+            return Err("NAS 大文件合并响应异常".into());
+        }
+        Ok(())
+    }
+
+    fn verify_batch(&mut self, plans: &[CommitPlan]) -> Result<()> {
+        let mut fields = vec!["states"];
+        fields.extend(plans.iter().map(|plan| plan.path.as_str()));
+        fields.push("");
+        self.send(&fields)?;
+        let mut changed = Vec::new();
+        for plan in plans {
+            let size = self.field()?;
+            let unchanged = if size == "missing" {
+                false
+            } else {
+                let stamp = self.field()?;
+                !plan.file.stamp.is_empty()
+                    && size.parse::<u64>().ok() == Some(plan.file.size)
+                    && stamp == plan.file.stamp
+            };
+            if !unchanged {
+                changed.push(plan);
+            }
+        }
+        for plan in changed {
+            self.verify(&plan.path, &plan.file.hash)?;
+        }
+        Ok(())
+    }
+
+    fn commit_batch(&mut self, plans: &[CommitPlan]) -> Result<()> {
+        let mut fields = vec!["commit_batch"];
+        for plan in plans {
+            fields.extend([
+                plan.path.as_str(),
+                plan.old.as_str(),
+                plan.file.hash.as_str(),
+            ]);
+        }
+        fields.push("");
+        if self.request(&fields)? != "ok" {
+            return Err("批量写入失败".into());
+        }
+        Ok(())
+    }
+
+    fn matches_state(&mut self, path: &str, file: &FileState) -> Result<bool> {
+        if file.stamp.is_empty() {
+            return Ok(false);
+        }
+        let size = self.request(&["state", path])?;
+        if size == "missing" {
+            return Ok(false);
+        }
+        let stamp = self.field()?;
+        Ok(size.parse::<u64>().ok() == Some(file.size) && stamp == file.stamp)
+    }
+
     pub(super) fn verify(&mut self, path: &str, hash: &str) -> Result<()> {
         if self.request(&["verify", path, hash])? != "ok" {
             return Err("校验失败".into());
@@ -1041,138 +1402,207 @@ impl Remote {
         progress: &mut dyn FnMut(StageUpdate),
     ) -> Result<()> {
         check(cancel)?;
-        let mut list = NamedTempFile::new().map_err(error)?;
-        for path in paths {
-            write!(list, "{path}\0").map_err(error)?;
+        if paths.is_empty() {
+            return Ok(());
         }
-        let mut command = platform::rsync();
-        command
-            .env("LC_ALL", "C.UTF-8")
-            .env_remove("RSYNC_RSH")
-            .env_remove("RSYNC_OLD_ARGS")
-            .args(["--secluded-args", "--from0", "--files-from"])
-            .arg(platform::rsync_path(list.path())?)
-            .args([
-                "--ignore-times",
-                "--times",
-                "--no-whole-file",
-                "--partial",
-                "--compress",
-                "--skip-compress=apk/7z/avi/bz2/deb/dmg/flac/gz/heic/iso/jpeg/jpg/m4a/m4v/mkv/mov/mp3/mp4/ogg/ogv/png/rar/tbz/tgz/webm/webp/xz/zip/zst",
-                "--copy-dest=..",
-                "--timeout=180",
-                "--perms",
-                "--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=",
-                "--outbuf=L",
-                "--out-format=%n",
-                "--info=progress1",
-            ]);
-        command.arg("-e").arg(&self.shell);
-        let mut errors = tempfile::tempfile().map_err(error)?;
-        let mut child = command
-            .arg("--")
-            .arg(source)
-            .arg(dest)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(errors.try_clone().map_err(error)?)
-            .spawn()
-            .map_err(error)?;
-        let output = child.stdout.take().unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut reader = BufReader::new(output);
-            let mut buffer = [0; 4096];
-            let mut record = Vec::new();
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => {
-                        if !record.is_empty() {
-                            let _ = sender.send(Ok(String::from_utf8_lossy(&record).into_owned()));
-                        }
-                        break;
+        let worker_count = paths.len().min(4);
+        let mut groups = vec![Vec::new(); worker_count];
+        for (index, path) in paths.iter().enumerate() {
+            groups[index % worker_count].push(path.clone());
+        }
+        let shell = self.parallel_shell.as_ref().unwrap_or(&self.shell);
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            let mut handles = Vec::new();
+            for group in groups {
+                let events = sender.clone();
+                let source = source.to_owned();
+                let dest = dest.to_owned();
+                let shell = shell.clone();
+                let cancel = &*cancel;
+                let stop = &stop;
+                handles.push(scope.spawn(move || {
+                    let result = transfer_worker(
+                        &source,
+                        &dest,
+                        &shell,
+                        &group,
+                        cancel,
+                        stop,
+                        events.clone(),
+                    );
+                    let _ = events.send(WorkerEvent::Finished(result));
+                }));
+            }
+            drop(sender);
+            let mut failure = None;
+            let mut completed_paths = HashSet::new();
+            for event in receiver {
+                match event {
+                    WorkerEvent::Started(path) => progress(StageUpdate::Count {
+                        completed: completed_paths.len(),
+                        path,
+                    }),
+                    WorkerEvent::Progress(path, file) => progress(StageUpdate::File {
+                        completed: completed_paths.len(),
+                        path,
+                        progress: file,
+                    }),
+                    WorkerEvent::Completed(path) => {
+                        completed_paths.insert(path);
                     }
-                    Ok(count) => {
-                        for byte in &buffer[..count] {
-                            if matches!(byte, b'\r' | b'\n') {
-                                if record.is_empty() {
-                                    continue;
-                                }
-                                let text = String::from_utf8_lossy(&record).into_owned();
-                                record.clear();
-                                if sender.send(Ok(text)).is_err() {
-                                    return;
-                                }
-                            } else {
-                                record.push(*byte);
-                            }
+                    WorkerEvent::Finished(Ok(())) => (),
+                    WorkerEvent::Finished(Err(err)) => {
+                        if failure.is_none() {
+                            failure = Some(err);
+                            stop.store(true, Ordering::Relaxed);
                         }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        let _ = sender.send(Err(err));
-                        break;
                     }
                 }
             }
-        });
-        let result = (|| {
-            let mut pending: HashSet<&str> = paths.iter().map(String::as_str).collect();
-            let mut active: Option<String> = None;
-            loop {
-                for name in receiver.try_iter() {
-                    let name = match name.map_err(error) {
-                        Ok(name) => name,
-                        Err(err) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(err);
-                        }
-                    };
-                    if let Some(file) = parse_file_progress(&name) {
-                        let Some(path) = active.clone() else {
-                            continue;
-                        };
-                        let completed = paths.len() - pending.len();
-                        if file.percent >= 100 {
-                            pending.remove(path.as_str());
-                            active = None;
-                        } else {
-                            progress(StageUpdate::File {
-                                completed,
-                                path,
-                                progress: file,
-                            });
-                        }
-                    } else if pending.contains(name.as_str()) {
-                        let completed = paths.len() - pending.len();
-                        active = Some(name.clone());
-                        progress(StageUpdate::Count {
-                            completed,
-                            path: name,
-                        });
-                    }
+            for handle in handles {
+                if handle.join().is_err() && failure.is_none() {
+                    failure = Some("并行传输线程异常".into());
                 }
-                if let Some(status) = child.try_wait().map_err(error)? {
-                    if status.success() {
-                        return Ok(());
-                    }
-                    errors.rewind().map_err(error)?;
-                    let mut message = String::new();
-                    let _ = errors.take(8192).read_to_string(&mut message);
-                    return Err(format!("rsync 暂存失败（{status}）：{message}"));
-                }
-                if let Err(err) = check(cancel) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(err);
-                }
-                thread::sleep(Duration::from_millis(50));
             }
-        })();
-        let _ = reader.join();
-        result
+            failure.map_or(Ok(()), Err)
+        })
     }
+}
+
+fn transfer_worker(
+    source: &str,
+    dest: &str,
+    shell: &str,
+    paths: &[String],
+    cancel: &AtomicBool,
+    stop: &AtomicBool,
+    events: mpsc::Sender<WorkerEvent>,
+) -> Result<()> {
+    let mut list = NamedTempFile::new().map_err(error)?;
+    for path in paths {
+        write!(list, "{path}\0").map_err(error)?;
+    }
+    let mut command = platform::rsync();
+    command
+        .env("LC_ALL", "C.UTF-8")
+        .env_remove("RSYNC_RSH")
+        .env_remove("RSYNC_OLD_ARGS")
+        .args(["--secluded-args", "--from0", "--files-from"])
+        .arg(platform::rsync_path(list.path())?)
+        .args([
+            "--ignore-times",
+            "--times",
+            "--no-whole-file",
+            "--partial",
+            "--compress",
+            "--skip-compress=apk/7z/avi/bz2/deb/dmg/flac/gz/heic/iso/jpeg/jpg/m4a/m4v/mkv/mov/mp3/mp4/ogg/ogv/png/rar/tbz/tgz/webm/webp/xz/zip/zst",
+            "--copy-dest=..",
+            "--timeout=180",
+            "--perms",
+            "--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=",
+            "--outbuf=L",
+            "--out-format=%n",
+            "--info=progress1",
+        ]);
+    command.arg("-e").arg(shell);
+    let mut errors = tempfile::tempfile().map_err(error)?;
+    let mut child = command
+        .arg("--")
+        .arg(source)
+        .arg(dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(errors.try_clone().map_err(error)?)
+        .spawn()
+        .map_err(error)?;
+    let output = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut reader = BufReader::new(output);
+        let mut buffer = [0; 4096];
+        let mut record = Vec::new();
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => {
+                    if !record.is_empty() {
+                        let _ = sender.send(Ok(String::from_utf8_lossy(&record).into_owned()));
+                    }
+                    break;
+                }
+                Ok(count) => {
+                    for byte in &buffer[..count] {
+                        if matches!(byte, b'\r' | b'\n') {
+                            if record.is_empty() {
+                                continue;
+                            }
+                            let text = String::from_utf8_lossy(&record).into_owned();
+                            record.clear();
+                            if sender.send(Ok(text)).is_err() {
+                                return;
+                            }
+                        } else {
+                            record.push(*byte);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = sender.send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+    let result = (|| {
+        let mut pending: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let mut active: Option<String> = None;
+        loop {
+            for name in receiver.try_iter() {
+                let name = match name.map_err(error) {
+                    Ok(name) => name,
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(err);
+                    }
+                };
+                if let Some(file) = parse_file_progress(&name) {
+                    let Some(path) = active.clone() else {
+                        continue;
+                    };
+                    if file.percent >= 100 {
+                        pending.remove(path.as_str());
+                        active = None;
+                        let _ = events.send(WorkerEvent::Completed(path));
+                    } else {
+                        let _ = events.send(WorkerEvent::Progress(path, file));
+                    }
+                } else if pending.contains(name.as_str()) {
+                    active = Some(name.clone());
+                    let _ = events.send(WorkerEvent::Started(name));
+                }
+            }
+            if let Some(status) = child.try_wait().map_err(error)? {
+                if status.success() {
+                    return Ok(());
+                }
+                errors.rewind().map_err(error)?;
+                let mut message = String::new();
+                let _ = errors.take(8192).read_to_string(&mut message);
+                return Err(format!("rsync 暂存失败（{status}）：{message}"));
+            }
+            if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("已停止，已完成的文件保留".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    })();
+    let _ = reader.join();
+    result
 }
 
 #[cfg(test)]

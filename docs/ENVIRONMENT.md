@@ -37,6 +37,7 @@ macOS 可通过 `brew install rsync` 安装，详细步骤见 [常见问题](FAQ
 - `/usr/bin/bash`；
 - GNU coreutils 和 GNU findutils；
 - util-linux 提供的 `flock` 和 `setsid`；
+- 可选：小文件打包需要 `tar`，大文件分块需要 GNU coreutils 的 `split`；两项默认关闭；
 - Linux inotify，以及支持硬链接和原子重命名的文件系统。
 
 这些命令必须能在非交互 SSH 会话中使用。账号需有可写且允许执行程序的家目录，以及同步目录的读、写和进入权限。Agent 安装到 `~/.local/bin/hoping-sync-agent`，状态库和日志位于 `~/.local/state/hoping-sync-agent/`；设置 `XDG_STATE_HOME` 时使用该目录下的 `hoping-sync-agent/`。

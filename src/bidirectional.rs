@@ -1,6 +1,7 @@
 use crate::sync::{directory, endpoint};
 use hoping_sync_agent::{Changes, Filters};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -10,7 +11,7 @@ use std::{
 
 mod local;
 mod transport;
-use transport::{Peer, Remote, StageUpdate};
+use transport::{CommitPlan, Peer, Remote, StageUpdate};
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
@@ -53,6 +54,10 @@ pub struct SyncJob {
     pub port: u16,
     pub delete_propagation: bool,
     pub watch: bool,
+    #[serde(default)]
+    pub pack_small_files: bool,
+    #[serde(default)]
+    pub chunk_large_files: bool,
     pub minutes: u32,
     #[serde(default = "daily")]
     pub audit_hours: u32,
@@ -148,6 +153,9 @@ impl SyncJob {
             }
             endpoint(&self.host, &self.user, self.port, &self.other)?;
         } else {
+            if self.pack_small_files || self.chunk_large_files {
+                return Err("打包和分块加速仅支持 NAS 任务".into());
+            }
             let other = directory(&self.other)?;
             if overlaps(&other) || other.starts_with(&local) || local.starts_with(&other) {
                 return Err("同步目录不能重叠或包含应用数据".into());
@@ -565,6 +573,17 @@ fn transfer_batch_end(paths: &[String], snapshot: &Snapshot, start: usize, nas: 
     end
 }
 
+fn artifact_id(paths: &[String], snapshot: &Snapshot) -> String {
+    let mut digest = Sha256::new();
+    for path in paths {
+        digest.update(path.as_bytes());
+        digest.update([0]);
+        digest.update(snapshot.files[path].hash.as_bytes());
+        digest.update([0]);
+    }
+    hex_digest(&digest.finalize())[..16].into()
+}
+
 fn format_amount(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
@@ -916,7 +935,33 @@ pub fn synchronize(
                 };
                 from.ensure_hashes(&mut current[side], &paths[start..end], &mut digest_scan)?;
                 drop(digest_scan);
-                from.stage_detailed(to, &paths[start..end], cancel, &mut |update| {
+                let batch = &paths[start..end];
+                let mut small = Vec::new();
+                let mut remaining = Vec::new();
+                let mut accelerated = 0;
+                for path in batch {
+                    let size = current[side].files[path].size;
+                    if job.chunk_large_files && size >= 64 * 1024 * 1024 {
+                        let id = artifact_id(std::slice::from_ref(path), &current[side]);
+                        progress(format!("大文件分块传输 · 16 MiB/块\n{path}"));
+                        from.stage_chunks(to, path, &id, 16 * 1024 * 1024, size, cancel)?;
+                        accelerated += 1;
+                    } else if job.pack_small_files && size <= 256 * 1024 {
+                        small.push(path.clone());
+                    } else {
+                        remaining.push(path.clone());
+                    }
+                }
+                if small.len() >= 4 {
+                    let id = artifact_id(&small, &current[side]);
+                    progress(format!("小文件打包传输 · {} 个文件", small.len()));
+                    from.stage_packed(to, &id, &small, cancel)?;
+                    accelerated += small.len();
+                } else {
+                    remaining.extend(small);
+                }
+                if !remaining.is_empty() {
+                    from.stage_detailed(to, &remaining, cancel, &mut |update| {
                     let (completed, path, file) = match update {
                         StageUpdate::Count { completed, path } => (completed, path, None),
                         StageUpdate::File {
@@ -933,7 +978,7 @@ pub fn synchronize(
                         return;
                     }
                     last = Some(Instant::now());
-                    let completed = start + completed;
+                    let completed = start + accelerated + completed;
                     let heading = format!(
                         "{direction} · 已完成 {completed}/{total} 个文件 · 剩余 {}",
                         total - completed
@@ -953,19 +998,27 @@ pub fn synchronize(
                         progress(format!("{heading}\n正在传输：{path}"));
                     }
                 })?;
+                }
                 progress("校验并写入中…".into());
-                for path in &paths[start..end] {
-                    check(cancel)?;
-                    let mut file = current[side].files[path].clone();
-                    let old = current[target]
-                        .files
-                        .get(path)
-                        .map_or("-", |file| &file.hash);
-                    from.verify(path, &file.hash)?;
-                    to.commit(path, old, &file.hash)?;
+                check(cancel)?;
+                let plans = paths[start..end]
+                    .iter()
+                    .map(|path| CommitPlan {
+                        path: path.clone(),
+                        old: current[target]
+                            .files
+                            .get(path)
+                            .map_or_else(|| "-".into(), |file| file.hash.clone()),
+                        file: current[side].files[path].clone(),
+                    })
+                    .collect::<Vec<_>>();
+                from.verify_batch(&plans)?;
+                to.commit_batch(&plans)?;
+                for plan in plans {
+                    let mut file = plan.file;
                     file.stamp.clear();
-                    current[target].add_parents(path);
-                    current[target].files.insert(path.clone(), file);
+                    current[target].add_parents(&plan.path);
+                    current[target].files.insert(plan.path, file);
                 }
                 start = end;
             }

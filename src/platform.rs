@@ -15,6 +15,14 @@ pub fn cleanup_orphan_nas_helpers() {
     }
 }
 
+pub fn tar() -> Command {
+    #[cfg(windows)]
+    let path = r"C:\msys64\usr\bin\tar.exe";
+    #[cfg(unix)]
+    let path = "/usr/bin/tar";
+    Command::new(path)
+}
+
 pub fn rsync() -> Command {
     #[cfg(target_os = "macos")]
     let paths = ["/opt/homebrew/bin/rsync", "/usr/local/bin/rsync"];

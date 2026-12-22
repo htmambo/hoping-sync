@@ -136,6 +136,12 @@ def main():
     else:
         report.check(False, "本机 rsync", "未找到；需要 rsync 3.2.7 或更高版本")
 
+    tar = Path(r"C:\msys64\usr\bin\tar.exe" if system == "Windows" else "/usr/bin/tar")
+    report.note(
+        "本机 tar（可选加速）",
+        str(tar) if tar.is_file() else "未找到；仅小文件打包功能需要",
+    )
+
     ssh = local_ssh(system)
     if ssh:
         result = run([ssh, "-V"])
@@ -198,6 +204,11 @@ fi"""
         result.returncode == 0,
         "NAS Bash、工具命令与 inotify",
         output(result) or "均可用",
+    )
+    result = ssh_run(["bash", "-c", "command -v tar && command -v split"])
+    report.note(
+        "NAS 可选加速命令",
+        output(result) or "缺少 tar 或 split；仅打包、分块功能需要",
     )
     result = ssh_run(["stat", "--version"])
     report.check("GNU coreutils" in result.stdout, "NAS GNU coreutils", output(result, True))

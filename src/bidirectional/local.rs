@@ -2,7 +2,7 @@ use super::{check, DigestProgress, FileState, Result, ScanProgress, Snapshot};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -301,6 +301,17 @@ impl Local {
         Ok(path)
     }
 
+    pub fn matches_state(&self, path: &str, file: &FileState) -> Result<bool> {
+        match self.resolve(path)?.symlink_metadata() {
+            Ok(meta) => Ok(meta.is_file()
+                && meta.len() == file.size
+                && !file.stamp.is_empty()
+                && stamp(&meta) == file.stamp),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(error(err)),
+        }
+    }
+
     pub fn verify(&self, path: &str, expected: &str) -> Result<()> {
         checked(&self.resolve(path)?, expected)
     }
@@ -386,12 +397,119 @@ impl Local {
         Ok(path)
     }
 
+    pub fn pack(&self, id: &str, paths: &[String]) -> Result<()> {
+        let folder = self.root.join(".hoping-sync-bundles");
+        fs::create_dir_all(&folder).map_err(error)?;
+        let archive = folder.join(format!("{id}.tar"));
+        if archive.is_file() {
+            return Ok(());
+        }
+        let mut list = tempfile::NamedTempFile::new().map_err(error)?;
+        for path in paths {
+            write!(list, "{path}\0").map_err(error)?;
+        }
+        let status = crate::platform::tar()
+            .arg("-cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&self.root)
+            .arg("--null")
+            .arg("-T")
+            .arg(list.path())
+            .status()
+            .map_err(error)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("本机小文件打包失败".into())
+        }
+    }
+
+    pub fn unpack(&self, id: &str) -> Result<()> {
+        let stage = self.stage.as_ref().ok_or("没有暂存目录")?;
+        let archive = stage.join(".bundles").join(format!("{id}.tar"));
+        let status = crate::platform::tar()
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(stage)
+            .status()
+            .map_err(error)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("本机小文件解包失败".into())
+        }
+    }
+
+    pub fn split_file(&self, path: &str, id: &str, chunk_size: u64) -> Result<Vec<String>> {
+        let source = self.resolve(path)?;
+        let size = source.metadata().map_err(error)?.len();
+        let count = size.div_ceil(chunk_size).max(1);
+        let names = (0..count)
+            .map(|index| format!("x{index:08}"))
+            .collect::<Vec<_>>();
+        let folder = self.root.join(".hoping-sync-chunks").join(id);
+        fs::create_dir_all(&folder).map_err(error)?;
+        if names.iter().all(|name| folder.join(name).is_file()) {
+            return Ok(names);
+        }
+        for (index, name) in names.iter().enumerate() {
+            let mut input = File::open(&source).map_err(error)?;
+            input
+                .seek(std::io::SeekFrom::Start(index as u64 * chunk_size))
+                .map_err(error)?;
+            let mut bytes = Vec::new();
+            input
+                .take(chunk_size)
+                .read_to_end(&mut bytes)
+                .map_err(error)?;
+            let mut temp = tempfile::NamedTempFile::new_in(&folder).map_err(error)?;
+            temp.write_all(&bytes).map_err(error)?;
+            let chunk = folder.join(name);
+            if chunk.exists() {
+                fs::remove_file(&chunk).map_err(error)?;
+            }
+            temp.persist(chunk).map_err(|err| error(err.error))?;
+        }
+        Ok(names)
+    }
+
+    pub fn assemble_file(&self, path: &str, id: &str, names: &[String]) -> Result<()> {
+        let stage = self.stage.as_ref().ok_or("没有暂存目录")?;
+        let folder = stage.join(".chunks").join(id);
+        let destination = stage.join(path);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(error)?;
+        }
+        let temp = stage.join(format!(".assemble-{id}"));
+        let mut output = File::create(&temp).map_err(error)?;
+        for name in names {
+            let mut input = File::open(folder.join(name)).map_err(error)?;
+            std::io::copy(&mut input, &mut output).map_err(error)?;
+        }
+        output.sync_all().map_err(error)?;
+        drop(output);
+        if destination.exists() {
+            fs::remove_file(&destination).map_err(error)?;
+        }
+        fs::rename(temp, destination).map_err(error)?;
+        Ok(())
+    }
+
     pub fn finish(&mut self) -> Result<()> {
         if let Some(path) = self.stage.take() {
             if dunce::canonicalize(&path).map_err(error)? != path {
                 return Err("暂存目录已改变".into());
             }
             fs::remove_dir_all(path).map_err(error)?;
+        }
+        for name in [".hoping-sync-bundles", ".hoping-sync-chunks"] {
+            match fs::remove_dir_all(self.root.join(name)) {
+                Ok(()) => (),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => return Err(error(err)),
+            }
         }
         Ok(())
     }
