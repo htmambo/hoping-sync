@@ -4,6 +4,7 @@ mod platform;
 mod smoke;
 mod sync;
 mod tasks;
+mod window_state;
 
 use bidirectional::{SyncJob, SyncMode};
 use std::{sync::Mutex, thread, time::Duration};
@@ -172,6 +173,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         app.manage(temporary);
         data
     };
+    let window_state = window_state::WindowState::open(&data);
+    if let Some(window) = app.get_webview_window("main") {
+        window_state.restore(&window);
+    }
+    app.manage(Mutex::new(window_state));
     app.manage(Mutex::new(Tasks::open(data)?));
     let item = |id, label| MenuItem::with_id(app, id, label, true, None::<&str>);
     let open = item("open", "打开多端同步")?;
@@ -204,6 +210,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             if quitting {
                 let session = handle.state::<Session>();
                 let _operation = session.operation.lock().unwrap();
+                window_state::save_main(&handle);
                 handle.exit(0);
                 return;
             }
@@ -247,6 +254,7 @@ fn main() {
         .manage(Session::default())
         .setup(setup)
         .on_window_event(|window, event| {
+            window_state::handle_event(window, event);
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();

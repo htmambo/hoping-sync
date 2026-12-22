@@ -148,6 +148,37 @@ fn local_incremental_scan_replaces_only_reported_subtrees() {
 }
 
 #[test]
+fn local_background_scans_only_watched_paths_on_both_sides() {
+    let (_temp, left, right, mut job) = setup();
+    job.watch = true;
+    for root in [&left, &right] {
+        fs::write(root.join("a-stable"), "same").unwrap();
+    }
+    let (base, _) = run(&job, None);
+    fs::write(left.join("z-local"), "local").unwrap();
+    fs::write(right.join("z-remote"), "remote").unwrap();
+    let mut changes = Changes::default();
+    changes.paths.extend(["z-local".into(), "z-remote".into()]);
+    let mut phases = Vec::new();
+    let (next, report) = synchronize(
+        &job,
+        Some(&base),
+        None,
+        Run::Background(&changes, None),
+        &AtomicBool::new(false),
+        |phase| phases.push(phase),
+    )
+    .unwrap();
+    assert_eq!((report.uploaded, report.downloaded), (1, 1));
+    assert_eq!(fs::read(right.join("z-local")).unwrap(), b"local");
+    assert_eq!(fs::read(left.join("z-remote")).unwrap(), b"remote");
+    assert!(phases.contains(&"扫描中 · 本机 · 第 1 项\nz-local".into()));
+    assert!(phases.contains(&"扫描中 · 对端 · 第 1 项\nz-remote".into()));
+    assert!(phases.iter().all(|phase| !phase.contains("a-stable")));
+    assert_eq!(next[0].files["a-stable"], base[0].files["a-stable"]);
+}
+
+#[test]
 fn estimates_only_with_measured_progress() {
     let mut digest = DigestProgress::new(4, 400);
     let elapsed = Duration::from_secs(25);

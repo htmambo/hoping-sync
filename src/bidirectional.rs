@@ -560,13 +560,19 @@ pub fn synchronize(
     let mut scan = ScanProgress::new(cancel, dry_run, &mut progress);
     scan.filters = job.filters.clone();
     scan.track_times = job.nas && !background;
-    if let (Run::Background(changes, _), Some([_, remote])) = (&run, previous) {
-        if job.nas
-            && remote.filters == job.filters
-            && !remote.cursor.is_empty()
-            && within_audit(scan.now, remote.last_full, job)
-        {
-            scan.cursor = &remote.cursor;
+    if let (Run::Background(changes, _), Some(base)) = (&run, previous) {
+        let filters = base.iter().all(|snapshot| snapshot.filters == job.filters);
+        let incremental = filters
+            && if job.nas {
+                let remote = &base[1];
+                !remote.cursor.is_empty() && within_audit(scan.now, remote.last_full, job)
+            } else {
+                job.watch
+            };
+        if incremental {
+            if job.nas {
+                scan.cursor = &base[1].cursor;
+            }
             if !changes.rescan {
                 scan.local_changes = Some(changes);
             }

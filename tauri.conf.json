@@ -5,7 +5,7 @@
   "version": "0.4.1",
   "build": { "frontendDist": "ui" },
   "app": {
-    "windows": [{ "title": "多端同步", "width": 1000, "height": 744, "minWidth": 780, "minHeight": 610 }],
+    "windows": [{ "title": "多端同步", "width": 1200, "height": 860, "minWidth": 780, "minHeight": 610 }],
     "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'" },
     "withGlobalTauri": true
   },

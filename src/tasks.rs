@@ -55,6 +55,34 @@ enum Action {
     Background,
 }
 
+fn record_change(
+    changes: &mut Changes,
+    local: &Path,
+    other: Option<&Path>,
+    event: notify::Result<notify::Event>,
+) -> bool {
+    let root = event.as_ref().ok().and_then(|event| {
+        let path = event.paths.first()?;
+        if path.starts_with(local) {
+            Some(local)
+        } else {
+            other.filter(|other| path.starts_with(other))
+        }
+    });
+    let Some(root) = root else {
+        changes.rescan = true;
+        return true;
+    };
+    if !event
+        .as_ref()
+        .is_ok_and(|event| event.paths.iter().all(|path| path.starts_with(root)))
+    {
+        changes.rescan = true;
+        return true;
+    }
+    changes.record(root, event)
+}
+
 struct Task {
     status: Status,
     started: Option<Instant>,
@@ -131,14 +159,16 @@ impl Task {
         let pending = self.pending.clone();
         pending.lock().unwrap().rescan = true;
         let local = PathBuf::from(&job.local);
+        let other = PathBuf::from(&job.other);
         let nas = job.nas;
         let mut watcher = RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
-                let dirty = if nas {
-                    pending.lock().unwrap().record(&local, event)
-                } else {
-                    !event.is_ok_and(|event| event.kind.is_access())
-                };
+                let dirty = record_change(
+                    &mut pending.lock().unwrap(),
+                    &local,
+                    (!nas).then_some(other.as_path()),
+                    event,
+                );
                 if dirty {
                     *changed.lock().unwrap() = Some(Instant::now());
                 }
@@ -792,6 +822,46 @@ mod tests {
         assert!(tasks.next().is_none());
         tasks.action(id, "start").unwrap();
         assert!(tasks.next().unwrap().changes.rescan);
+    }
+
+    #[test]
+    fn local_events_are_relative_to_the_watched_root() {
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("local");
+        let other = root.path().join("other");
+        let event = |path: &Path| {
+            Ok(
+                notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                    notify::event::DataChange::Content,
+                )))
+                .add_path(path.to_owned()),
+            )
+        };
+        let mut changes = Changes::default();
+        assert!(record_change(
+            &mut changes,
+            &local,
+            Some(&other),
+            event(&local.join("one"))
+        ));
+        assert!(record_change(
+            &mut changes,
+            &local,
+            Some(&other),
+            event(&other.join("two"))
+        ));
+        assert_eq!(
+            changes.paths,
+            std::collections::BTreeSet::from(["one".into(), "two".into()])
+        );
+        assert!(!changes.rescan);
+        assert!(record_change(
+            &mut changes,
+            &local,
+            Some(&other),
+            event(&root.path().join("outside"))
+        ));
+        assert!(changes.rescan);
     }
 
     #[test]
