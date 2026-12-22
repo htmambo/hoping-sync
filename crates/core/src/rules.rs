@@ -84,15 +84,25 @@ pub fn conflict_name(
     Err("无法分配冲突文件名".into())
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+fn yes() -> bool { true }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FilterRules {
+    #[serde(default = "yes")]
     pub dot_files: bool,
+    #[serde(default = "yes")]
     pub dot_dirs: bool,
     pub system: bool,
     pub temporary: bool,
     pub empty: bool,
     pub exclude: Vec<String>,
+}
+
+impl Default for FilterRules {
+    fn default() -> Self {
+        Self { dot_files: true, dot_dirs: true, system: false, temporary: false, empty: false, exclude: Vec::new() }
+    }
 }
 
 pub struct CompiledFilters {

@@ -10,7 +10,9 @@
 - **客户端**：`hoping-sync-client`。默认构建 Tauri 桌面版（二进制 `target/debug/hoping-sync-client`）；加 `--no-default-features` 构建不含 WebKit/Tauri 的无头客户端（同样名为 `hoping-sync-client`）。支持 `init`、`status`、`protocol-version` 以及新网络引擎的 `sync-once` / `run` 子命令（桌面 GUI 二进制带这些子命令时也会直接走无头执行不弹窗）。协议规范与实现进度见 [服务端同步协议](docs/SERVER_PROTOCOL.md)。
 - **服务端**：`hoping-sync-server`（`crates/server`）。支持 `init`、`space add/list`、`client invite/revoke`、`serve`、`status` 和 `protocol-version`，实现 TLS 1.3 加密同步、令牌授权、原子落盘、上传断点续传、冲突保留与删除回收、服务端目录外部修改监听（SMB/直写自动同步给在线客户端）与长轮询即时推送。
 - **共享库**：`hoping-sync-proto`（协议帧与消息）、`hoping-sync-core`（BLAKE3 哈希、区间续传、路径与合并规则、SQLite 存储）、`hoping-sync-net`（帧流传输）。
-- 现有 rsync + NAS Agent 同步链路保持原样可用；旧 NAS 监听进程仍叫 `hoping-sync-agent`。
+- 桌面端已接入“服务器同步”标签页：导入注册文件、选择本机目录后保存任务，先做**只读预览**（核对上传/下载/保留两份数量，不改动两端文件），再确认手动或自动同步；支持暂停、启动、立即同步一次、修改配置与移除。
+- 旧 NAS 双向任务卡片（非运行/已暂停状态）提供「迁移到服务器」入口：填写新任务并保存后，旧任务在单事务内自动暂停且**原 `baseline` 原样保留**，任务记录保存在 `server_migrations`；新任务卡片可随时「回退迁移」，移除或回退都会恢复旧任务为暂停状态供重新核对，绝不同时让两套引擎写同一目录。
+- 新引擎在桌面端按任务独立存放索引 `<应用数据目录>/server_tasks/<任务ID>/client_index.sqlite3`；`tasks.sqlite3` 与 `server_tasks` 使用同一数据库文件并开启 WAL 与锁等待，旧任务与高速任务并行互不阻塞。高速任务日志同样写入「同步日志」（空闲轮询不刷日志）。旧 rsync + NAS Agent 链路保持原样可用，旧 NAS 监听进程仍叫 `hoping-sync-agent`。
 
 ## 配色与同步日志
 
@@ -185,6 +187,7 @@ cargo build --locked   # 构建 hoping-sync-client 桌面端与 hoping-sync-serv
 
 # 无头客户端（不依赖 GTK/WebKit/Tauri）
 cargo build -p hoping-sync-client --no-default-features --locked
+cargo build -p hoping-sync-server --release --locked   # 构建 release 服务端二进制（VPS/NAS 分发用）
 target/debug/hoping-sync-client init --data-dir /tmp/hs-client
 target/debug/hoping-sync-client status --data-dir /tmp/hs-client --json
 

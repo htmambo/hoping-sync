@@ -37,6 +37,27 @@ pub struct ClientEngineConfig {
     pub long_poll_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MigrationItem {
+    pub path: String,
+    pub action: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MigrationPreview {
+    pub server_addr: String,
+    pub space_name: String,
+    pub upload_files: usize,
+    pub download_files: usize,
+    pub conflict_files: usize,
+    pub unchanged_files: usize,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    pub total_actions: usize,
+    pub items: Vec<MigrationItem>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SyncReport {
     pub uploaded_files: usize,
@@ -53,6 +74,7 @@ struct Session {
     framed: TlsFramed,
     space_key: String,
     filter_version: u32,
+    filter_json: String,
     need_snapshot: bool,
 }
 
@@ -137,14 +159,23 @@ impl ClientEngine {
         result
     }
 
-    pub async fn run_loop(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
+    pub async fn run_loop(&mut self, shutdown: watch::Receiver<bool>) -> Result<(), String> {
+        self.run_loop_with(shutdown, |_| {}).await
+    }
+
+    pub async fn run_loop_with<F>(&mut self, mut shutdown: watch::Receiver<bool>, mut on_round: F) -> Result<(), String>
+    where
+        F: FnMut(&Result<SyncReport, String>),
+    {
         let mut backoff_ms = 500u64;
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
             let wait_ms = self.config.long_poll_ms.min(25_000) as u32;
-            match tokio::task::block_in_place(|| self.sync_with_wait_sync(wait_ms)) {
+            let result = tokio::task::block_in_place(|| self.sync_with_wait_sync(wait_ms));
+            on_round(&result);
+            match result {
                 Ok(_) => backoff_ms = 500,
                 Err(err) => {
                     let wait = backoff_ms.min(30_000);
@@ -172,6 +203,86 @@ impl ClientEngine {
                 }
             }
         }
+    }
+
+    pub async fn preview_migration(&self) -> Result<MigrationPreview, String> {
+        tokio::task::block_in_place(|| self.preview_migration_sync())
+    }
+
+    pub fn preview_migration_sync(&self) -> Result<MigrationPreview, String> {
+        let rt = Handle::current();
+        let mut session = connect_session(&self.store, &self.config, &self.local_identity, &rt)?;
+        let filter_rules: FilterRules = serde_json::from_str(&session.filter_json).unwrap_or_default();
+        let rules = filter_rules.compile()?;
+        let cached = self.store.all_local_entries(&session.space_key)?;
+        let root_dev = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                self.root.metadata().map_err(|err| err.to_string())?.dev()
+            }
+            #[cfg(not(unix))]
+            { 0 }
+        };
+        let (local_map, _) = scan_local(&self.root, &rules, &cached, root_dev)?;
+        let state = self.store.space_state(&session.space_key)?;
+        let known_fv = state.map_or(session.filter_version as i64, |s| s.filter_version) as u32;
+        let (_, _, _, entries) = fetch_snapshot(&mut session.framed, known_fv, &rt)?;
+        let mut server_map = HashMap::new();
+        for entry in entries {
+            server_map.insert(entry.path.clone(), entry);
+        }
+
+        let mut preview = MigrationPreview {
+            server_addr: self.config.server_addr.clone(),
+            space_name: self.config.space_name.clone(),
+            upload_files: 0,
+            download_files: 0,
+            conflict_files: 0,
+            unchanged_files: 0,
+            upload_bytes: 0,
+            download_bytes: 0,
+            total_actions: 0,
+            items: Vec::new(),
+        };
+        let mut all_paths: Vec<String> = local_map.keys().cloned().collect();
+        for key in server_map.keys() {
+            if !all_paths.contains(key) {
+                all_paths.push(key.clone());
+            }
+        }
+        all_paths.sort();
+        for path in all_paths {
+            let local = local_map.get(&path);
+            let server = server_map.get(&path);
+            let (action, size) = match (local, server) {
+                (Some(l), None) => {
+                    preview.upload_files += 1;
+                    preview.upload_bytes += l.record.size.max(0) as u64;
+                    ("upload".to_string(), l.record.size.max(0) as u64)
+                }
+                (None, Some(s)) if s.kind == KIND_FILE => {
+                    preview.download_files += 1;
+                    let size = s.size.max(0) as u64;
+                    preview.download_bytes += size;
+                    ("download".to_string(), size)
+                }
+                (Some(l), Some(s)) if s.kind == KIND_FILE => {
+                    if l.hash == s.content_hash.unwrap_or_default() {
+                        preview.unchanged_files += 1;
+                        continue;
+                    }
+                    preview.conflict_files += 1;
+                    ("conflict".to_string(), l.record.size.max(0) as u64)
+                }
+                _ => continue,
+            };
+            preview.total_actions += 1;
+            if preview.items.len() < 200 {
+                preview.items.push(MigrationItem { path, action, size });
+            }
+        }
+        Ok(preview)
     }
 }
 
@@ -384,6 +495,7 @@ fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity
                 framed,
                 space_key,
                 filter_version: w.filter_version,
+                filter_json: w.filter_json,
                 need_snapshot: false,
             })
         }
@@ -629,7 +741,8 @@ fn run_round(
     let space_key = session.space_key.clone();
     let mut state = store.space_state(&space_key)?.ok_or("本地 Space 状态未初始化")?;
 
-    let rules = FilterRules { dot_files: true, dot_dirs: true, system: true, temporary: true, ..Default::default() }.compile()?;
+    let filter_rules: FilterRules = serde_json::from_str(&session.filter_json).unwrap_or_default();
+    let rules = filter_rules.compile()?;
     let cached_local = store.all_local_entries(&space_key)?;
     let root_dev = {
         #[cfg(unix)]
@@ -645,7 +758,7 @@ fn run_round(
 
     let need_snapshot = !state.base_initialized || session.need_snapshot;
     if need_snapshot {
-        let (snapshot_rev, fv, _fj, entries) = fetch_snapshot(&mut session.framed, state.filter_version as u32, rt)?;
+        let (snapshot_rev, fv, fj, entries) = fetch_snapshot(&mut session.framed, state.filter_version as u32, rt)?;
         let mut server_map = HashMap::new();
         for entry in entries {
             server_map.insert(entry.path.clone(), entry);
@@ -707,6 +820,7 @@ fn run_round(
         state.filter_version = fv as i64;
         state.base_initialized = true;
         session.filter_version = fv;
+        session.filter_json = fj;
         session.need_snapshot = false;
     }
 
@@ -870,6 +984,8 @@ fn run_round(
     };
 
     if result.need_snapshot || result.filter_version != session.filter_version {
+        session.filter_version = result.filter_version;
+        session.filter_json = result.filter_json;
         session.need_snapshot = true;
         report.last_server_rev = state.last_server_rev;
         return Ok(report);

@@ -74,6 +74,28 @@ void (async () => {
     if (!logs.includes('手动同步 · 双向自测') || !logs.includes('双向预览') ||
         !logs.includes('已新增 1 个文件') || !logs.includes('待新增 1 个文件')) return;
     element('history').close();
+    document.querySelector('input[value="server"]').click();
+    if (element('serverOptions').hidden || !element('connection').hidden || element('localPath').hidden) return;
+    element('srvName').value = '服务器自测';
+    element('srvBundle').value = '__SRV_BUNDLE__';
+    element('local').value = '__SRV_LOCAL__';
+    element('srvPoll').value = '300';
+    element('scan').click();
+    await until(() => element('serverTasks').textContent.includes('服务器自测'));
+    element('serverTasks').querySelector('[data-action="srv-preview"]').click();
+    await until(() => element('serverTasks').textContent.includes('预览完成'));
+    if (!element('serverTasks').textContent.includes('待下载 1')) return;
+    element('serverTasks').querySelector('[data-action="srv-confirm"]').click();
+    if (element('taskConfirm').open) element('taskConfirm').querySelector('.primary').click();
+    let serverDone = null;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      const list = await window.__TAURI__.core.invoke('list_server_tasks');
+      const task = list.find(item => item.job.name === '服务器自测');
+      if (task && task.initialized && task.summary.includes('下载 1')) { serverDone = task; break; }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (!serverDone) throw new Error('服务器自测未完成：' + element('serverTasks').textContent);
+    await window.__TAURI__.core.invoke('server_task_action', { id: serverDone.id, action: 'pause' });
     element('status').textContent = '单向和双向同步完成';
     return;
   }

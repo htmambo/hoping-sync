@@ -43,7 +43,7 @@ gui = [
     "dep:tauri-plugin-dialog",
     "tauri/custom-protocol",
 ]
-ui-smoke = ["gui"]
+ui-smoke = ["gui", "dep:hoping-sync-server"]
 
 [[bin]]
 name = "hoping-sync-client"
@@ -57,6 +57,7 @@ hoping-sync-agent = { path = "agent" }
 hoping-sync-core = { path = "crates/core" }
 hoping-sync-proto = { path = "crates/proto" }
 hoping-sync-client-engine = { path = "crates/client-engine" }
+hoping-sync-server = { path = "crates/server", optional = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 clap = { workspace = true }
@@ -72,6 +73,9 @@ unicode-normalization = "0.1"
 serde_json = "1"
 notify = "8"
 tempfile = "3"
+
+[dev-dependencies]
+hoping-sync-server = { path = "crates/server" }
 
 [profile.dev]
 debug = 0

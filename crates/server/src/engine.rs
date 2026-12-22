@@ -249,18 +249,14 @@ pub async fn serve_tcp(runtime: Arc<ServerRuntime>, listener: TcpListener, mut s
                 let runtime = runtime.clone();
                 tasks.spawn(async move {
                     if let Ok(tls) = accept_tls(&acceptor, socket).await {
-                        tokio::task::spawn_blocking(move || {
-                            let rt = tokio::runtime::Handle::current();
-                            let _ = handle_connection_sync(tls, runtime, &rt);
-                        })
-                        .await
-                        .ok();
+                        let _ = handle_connection(tls, runtime).await;
                     }
                 });
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
     }
+    tasks.shutdown().await;
     Ok(addr)
 }
 
@@ -274,12 +270,12 @@ fn err_envelope(code: ErrorCode, message: impl Into<String>) -> ServerEnvelope {
     }
 }
 
-fn send_sync(framed: &mut SyncFramed, env: &ServerEnvelope, rt: &tokio::runtime::Handle) -> Result<(), String> {
-    rt.block_on(framed.send(env)).map_err(|err| err.to_string())
+async fn send_msg(framed: &mut SyncFramed, env: &ServerEnvelope) -> Result<(), String> {
+    framed.send(env).await.map_err(|err| err.to_string())
 }
 
-fn recv_sync(framed: &mut SyncFramed, rt: &tokio::runtime::Handle) -> Result<Option<ClientEnvelope>, String> {
-    rt.block_on(framed.recv()).map_err(|err| err.to_string())
+async fn recv_msg(framed: &mut SyncFramed) -> Result<Option<ClientEnvelope>, String> {
+    framed.recv().await.map_err(|err| err.to_string())
 }
 
 fn entry_to_proto(entry: &EntryRecord) -> EntryMeta {
@@ -297,28 +293,29 @@ fn opt_digest(bytes: &[u8]) -> Result<Option<Digest>, String> {
     if bytes.is_empty() { Ok(None) } else { digest_from_slice(bytes).map(Some) }
 }
 
-fn handle_connection_sync(stream: tokio_rustls::TlsStream<TcpStream>, runtime: Arc<ServerRuntime>, rt: &tokio::runtime::Handle) -> Result<(), String> {
+async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: Arc<ServerRuntime>) -> Result<(), String> {
     let mut framed = FramedStream::with_max_frame(stream, MAX_STREAM_FRAME);
-    let first = recv_sync(&mut framed, rt)?.ok_or("客户端未发送 Hello 即断开")?;
+    let first = recv_msg(&mut framed).await?.ok_or("客户端未发送 Hello 即断开")?;
     let ClientPayload::Hello(hello) = first.payload.ok_or("空握手消息")? else {
         return Err("首条消息必须为 Hello".into());
     };
-    let space = match runtime.store().space_by_name(&hello.space_name)? {
+    let space_result = { runtime.store().space_by_name(&hello.space_name)? };
+    let space = match space_result {
         Some(s) => s,
         None => {
-            send_sync(&mut framed, &err_envelope(ErrorCode::PermissionDenied, "Space 不存在"), rt)?;
+            send_msg(&mut framed, &err_envelope(ErrorCode::PermissionDenied, "Space 不存在")).await?;
             return Ok(());
         }
     };
     let Some(identity) = runtime.store().authenticate_token(&hello.auth_token, space.id)? else {
-        send_sync(&mut framed, &err_envelope(ErrorCode::AuthFailed, "令牌无效、已被吊销或不属于该 Space"), rt)?;
+        send_msg(&mut framed, &err_envelope(ErrorCode::AuthFailed, "令牌无效、已被吊销或不属于该 Space")).await?;
         return Ok(());
     };
     let Ok((major, minor)) = negotiate(
         VersionRange { min_major: hello.min_major, max_major: hello.max_major, max_minor: hello.max_minor },
         VersionRange::current(),
     ) else {
-        send_sync(&mut framed, &err_envelope(ErrorCode::VersionIncompatible, "协议主版本不兼容"), rt)?;
+        send_msg(&mut framed, &err_envelope(ErrorCode::VersionIncompatible, "协议主版本不兼容")).await?;
         return Ok(());
     };
     let canonical_root = runtime.space_root_checked(space.id)?;
@@ -335,57 +332,61 @@ fn handle_connection_sync(stream: tokio_rustls::TlsStream<TcpStream>, runtime: A
         filter_json: space.filter_json.clone(),
         client_id: identity.client_id.clone(),
     };
-    send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::Welcome(welcome)) }, rt)?;
+    send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::Welcome(welcome)) }).await?;
 
-    while let Some(env) = recv_sync(&mut framed, rt)? {
+    while let Some(env) = recv_msg(&mut framed).await? {
         let Some(payload) = env.payload else { continue };
         match payload {
             ClientPayload::PrepareUploads(req) => {
                 match handle_prepare_uploads(&runtime, &canonical_root, space.id, req) {
                     Ok(msg) => {
-                        send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::PreparedUploads(msg)) }, rt)?;
-                        let finished = recv_upload_stream(&mut framed, &runtime, space.id, rt)?;
-                        send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::UploadsFinished(finished)) }, rt)?;
+                        send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::PreparedUploads(msg)) }).await?;
+                        match recv_upload_stream(&mut framed, &runtime, space.id).await {
+                            Ok(finished) => {
+                                send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::UploadsFinished(finished)) }).await?;
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                     Err(err) => {
-                        let _ = send_sync(&mut framed, &err_envelope(ErrorCode::SourceChanged, err), rt);
+                        let _ = send_msg(&mut framed, &err_envelope(ErrorCode::SourceChanged, err)).await;
                         break;
                     }
                 }
             }
             ClientPayload::ClientBatch(batch) => {
-                let result = handle_client_batch(&runtime, &canonical_root, space.id, &identity.client_id, &identity.device_name, batch, rt);
+                let result = handle_client_batch(&runtime, &canonical_root, space.id, &identity.client_id, &identity.device_name, batch).await;
                 match result {
-                    Ok(msg) => send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::ClientBatchResult(msg)) }, rt)?,
-                    Err(err) => send_sync(&mut framed, &err_envelope(ErrorCode::BatchStale, err), rt)?,
+                    Ok(msg) => send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::ClientBatchResult(msg)) }).await?,
+                    Err(err) => send_msg(&mut framed, &err_envelope(ErrorCode::BatchStale, err)).await?,
                 }
             }
             ClientPayload::GetSnapshot(_) => {
                 let (head_rev, entries) = runtime.store().snapshot_entries(space.id)?;
                 let space_now = runtime.store().space_by_id(space.id)?.ok_or("Space 不存在")?;
                 if entries.is_empty() {
-                    send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(SnapshotPage {
+                    send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(SnapshotPage {
                         entries: Vec::new(), done: true, head_rev, filter_version: space_now.filter_version, filter_json: space_now.filter_json,
-                    })) }, rt)?;
+                    })) }).await?;
                 } else {
                     let total = entries.len();
                     for (page_idx, chunk) in entries.chunks(SNAPSHOT_PAGE_SIZE).enumerate() {
                         let done = (page_idx + 1) * SNAPSHOT_PAGE_SIZE >= total;
                         let items: Vec<EntryMeta> = chunk.iter().map(entry_to_proto).collect();
-                        send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(SnapshotPage {
+                        send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(SnapshotPage {
                             entries: items, done, head_rev, filter_version: space_now.filter_version, filter_json: space_now.filter_json.clone(),
-                        })) }, rt)?;
+                        })) }).await?;
                     }
                 }
             }
             ClientPayload::DownloadFiles(req) => {
-                if let Err(err) = handle_download_files(&mut framed, &canonical_root, req, rt) {
-                    let _ = send_sync(&mut framed, &err_envelope(ErrorCode::SourceChanged, err), rt);
+                if let Err(err) = handle_download_files(&mut framed, &canonical_root, req).await {
+                    let _ = send_msg(&mut framed, &err_envelope(ErrorCode::SourceChanged, err)).await;
                     break;
                 }
             }
             _ => {
-                let _ = send_sync(&mut framed, &err_envelope(ErrorCode::InvalidFrame, "当前状态收到不支持的请求"), rt);
+                let _ = send_msg(&mut framed, &err_envelope(ErrorCode::InvalidFrame, "当前状态收到不支持的请求")).await;
                 break;
             }
         }
@@ -438,9 +439,9 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
     Ok(PreparedUploads { items })
 }
 
-fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, space_id: i64, rt: &tokio::runtime::Handle) -> Result<UploadsFinished, String> {
+async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, space_id: i64) -> Result<UploadsFinished, String> {
     loop {
-        let env = recv_sync(framed, rt)?.ok_or("上传流中途断开")?;
+        let env = recv_msg(framed).await?.ok_or("上传流中途断开")?;
         match env.payload {
             Some(ClientPayload::UploadChunk(chunk)) => {
                 let info = runtime.store().ingest_info(&chunk.transfer_id)?.ok_or("上传会话不存在")?;
@@ -498,14 +499,13 @@ fn finish_one_upload(runtime: &ServerRuntime, space_id: i64, tid: &str) -> Resul
     runtime.store().mark_ingest_ready(tid)
 }
 
-fn handle_client_batch(
+async fn handle_client_batch(
     runtime: &ServerRuntime,
     root: &Path,
     session_space_id: i64,
     client_id: &str,
     device_name: &str,
     batch: ClientBatch,
-    rt: &tokio::runtime::Handle,
 ) -> Result<ClientBatchResult, String> {
     if batch.ops.len() > MAX_BATCH_OPS {
         return Err("单批操作数超过上限".into());
@@ -515,9 +515,7 @@ fn handle_client_batch(
         let head_now = runtime.store().space_by_id(session_space_id)?.map_or(0, |s| s.head_rev);
         if head_now <= batch.client_cursor {
             let wait = std::time::Duration::from_millis(u64::from(batch.wait_ms.min(25_000)));
-            rt.block_on(async move {
-                let _ = tokio::time::timeout(wait, rx.changed()).await;
-            });
+            let _ = tokio::time::timeout(wait, rx.changed()).await;
         }
     }
     runtime.recover_space(session_space_id)?;
@@ -670,7 +668,7 @@ fn handle_client_batch(
     })
 }
 
-fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: DownloadFilesRequest, rt: &tokio::runtime::Handle) -> Result<(), String> {
+async fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: DownloadFilesRequest) -> Result<(), String> {
     let mut sources = Vec::with_capacity(req.items.len());
     for item in &req.items {
         let path = checked_join(root, &item.path)?;
@@ -684,9 +682,9 @@ fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: DownloadFile
     for (index, (item, mut file, meta)) in sources.into_iter().enumerate() {
         let index = index as u32;
         let mtime_ns = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);
-        send_sync(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileStart(DownloadFileStart {
+        send_msg(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileStart(DownloadFileStart {
             index, path: item.path.clone(), size: meta.len(), mtime_ns, content_hash: item.expected_hash.clone(),
-        })) }, rt)?;
+        })) }).await?;
         let mut offset = 0u64;
         let mut buf = vec![0u8; LEAF_SIZE as usize];
         loop {
@@ -694,14 +692,14 @@ fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: DownloadFile
             if count == 0 {
                 break;
             }
-            send_sync(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk {
+            send_msg(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk {
                 index, offset, data: buf[..count].to_vec(),
-            })) }, rt)?;
+            })) }).await?;
             offset += count as u64;
         }
-        send_sync(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd {
+        send_msg(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd {
             index, content_hash: item.expected_hash.clone(),
-        })) }, rt)?;
+        })) }).await?;
     }
     Ok(())
 }

@@ -8,12 +8,17 @@ let matches = [];
 let shown = 0;
 let busy = false;
 const both = () => mode() === 'both';
+const isServer = () => mode() === 'server';
 const taskPolicy = '双端修改不同时，对端版本保留原名，本机版本按设备名另存到同一目录并同步。历史版本在 .hoping-sync-versions。';
 let lastTasks = '';
 let refreshVersion = 0;
 let initialLoad = true;
 let selectedTask = null;
 let editing = false;
+let wasServerMode = false;
+let srvEditingId = null;
+let srvMigrateFrom = null;
+let lastSrvSerialized = "";
 const newFilters = { system: true, temporary: true, empty: false, dot_files: true, dot_dirs: true, exclude: [] };
 let filters = newFilters;
 const filterInputs = { system: 'system', temporary: 'temporary', empty: 'emptyFiles', dot_files: 'dotFiles', dot_dirs: 'dotDirs' };
@@ -145,6 +150,17 @@ function invalidate() {
 }
 
 function changeMode() {
+  if (isServer()) {
+    if (!wasServerMode && !srvMigrateFrom && !srvEditingId) resetServerFormFields();
+    wasServerMode = true;
+    changeServerView();
+    return;
+  }
+  if (wasServerMode) resetServerFormFields();
+  wasServerMode = false;
+  byId('serverOptions').hidden = true;
+  byId('serverTaskPanel').hidden = true;
+  byId('otherPath').hidden = false;
   const viewing = selectedTask !== null && !editing;
   const offline = mode() === 'local' || (both() && byId('peer').value === 'local');
   const download = mode() === 'download';
@@ -374,6 +390,7 @@ function taskRow(task) {
     control.disabled = lockAction(row.dataset.id, action);
     if (primary) control.className = 'primary';
     control.onclick = () => {
+      if (action === 'migrate') { switchToMigration(task); return; }
       if (action !== 'view' && action !== 'edit') return taskAction(task, action, label);
       showTask(task, action === 'edit');
       byId('taskOptions').scrollIntoView({ block: 'nearest' });
@@ -391,6 +408,7 @@ function taskRow(task) {
       button(automatic ? '确认同步并开启自动同步' : '确认并立即同步', 'sync', true);
       button('取消预览', 'cancel_preview');
     } else if (initialized) button(paused ? '恢复自动同步' : '启动自动同步', 'start');
+    if (job.nas) button('迁移到服务器', 'migrate');
     button('修改配置', 'edit');
     button('移除任务', 'remove');
   }
@@ -436,6 +454,7 @@ async function refreshTasks(savedId = null) {
 }
 
 setInterval(() => { if (!byId('settings').disabled) refreshTasks(); }, 900);
+setInterval(() => { if (!byId('settings').disabled && isServer()) refreshServerTasks(); }, 900);
 
 async function pick(input) {
   initialLoad = false;
@@ -443,6 +462,10 @@ async function pick(input) {
     const path = await invoke('folder');
     if (path) {
       byId(input).value = path;
+      if (isServer()) {
+        status('已选择本机目录，可保存任务后预览对齐差异');
+        return;
+      }
       if (both()) updateSchedule();
       invalidate();
     }
@@ -488,13 +511,19 @@ async function run(copy) {
 
 byId('job').oninput = event => {
   initialLoad = false;
-  if (event.target.name === 'mode' && selectedTask) showTask(null);
-  else if (event.target.name === 'mode' || event.target.id === 'peer') changeMode();
+  if (event.target.name === 'mode') {
+    if (selectedTask) showTask(null);
+    else changeMode();
+    if (isServer()) refreshServerTasks();
+    else if (both()) refreshTasks();
+    return;
+  }
+  if (isServer()) return;
+  if (event.target.id === 'peer') changeMode();
   else {
     if (both()) updateSchedule();
     invalidate();
   }
-  if (event.target.name === 'mode' && both()) refreshTasks();
 };
 byId('pickLocal').onclick = () => pick('local');
 byId('pickOther').onclick = () => pick('other');
@@ -506,6 +535,7 @@ byId('useDevice').onclick = () => {
 byId('cancelEdit').onclick = () => showTask(selectedTask);
 byId('job').onsubmit = event => {
   event.preventDefault();
+  if (isServer()) { saveServerTask(); return; }
   if (!both()) run(false);
   else if (selectedTask && !editing) showTask(null);
   else saveTask();
@@ -527,6 +557,224 @@ byId('showLog').onclick = () => {
 };
 byId('refreshLog').onclick = refreshLog;
 byId('history').onclose = () => byId('logRows').replaceChildren();
+
+function resetServerFormFields() {
+  srvEditingId = null;
+  srvMigrateFrom = null;
+  byId('srvName').value = '';
+  byId('srvBundle').value = '';
+  byId('srvAuto').checked = true;
+  byId('srvPoll').value = '2000';
+  byId('srvMigrationBanner').hidden = true;
+  byId('srvMigrationBanner').textContent = '';
+  byId('cancelSrvEdit').hidden = true;
+  byId('srvBundleHint').textContent = '由服务端管理员运行 hoping-sync-server client invite --out 生成。令牌只从注册文件读取，不写入本机数据库。';
+}
+
+function changeServerView() {
+  byId('serverOptions').hidden = false;
+  byId('serverTaskPanel').hidden = false;
+  for (const id of ['taskOptions', 'taskPanel', 'oneWay', 'connection', 'otherPath', 'cancelEdit']) byId(id).hidden = true;
+  byId('localPath').hidden = false;
+  byId('copy').hidden = true;
+  for (const input of byId('taskOptions').querySelectorAll('input,select')) input.disabled = true;
+  for (const input of byId('connection').querySelectorAll('input')) input.disabled = true;
+  byId('other').disabled = true;
+  byId('local').disabled = false;
+  byId('local').required = true;
+  byId('pickLocal').disabled = false;
+  byId('localLabel').textContent = '本机目录';
+  byId('scan').disabled = false;
+  byId('scan').textContent = srvEditingId ? '保存修改' : (srvMigrateFrom ? '创建迁移任务' : '保存服务器任务');
+  byId('cancelSrvEdit').hidden = !srvEditingId && !srvMigrateFrom;
+  byId('hint').textContent = '服务器高速模式：TLS 1.3 加密、断点续传、长轮询推送。';
+  byId('srvMigrationBanner').hidden = !srvMigrateFrom;
+  refreshServerTasks();
+}
+
+function switchToMigration(task) {
+  document.querySelector('input[name="mode"][value="server"]').checked = true;
+  resetServerFormFields();
+  srvMigrateFrom = task.id;
+  byId('srvName').value = `${task.job.name}（高速）`.slice(0, 64);
+  byId('local').value = task.job.local;
+  const banner = byId('srvMigrationBanner');
+  banner.textContent = `正在从旧 NAS 任务「${task.job.name}」迁移\n本机目录锁定为：${task.job.local}\n保存后旧任务自动暂停并完整保留原同步基线。请在新卡片先点「预览差异」（只读）再确认同步；迁移后也可随时点击「回退迁移」。`;
+  banner.hidden = false;
+  changeMode();
+  byId('serverOptions').scrollIntoView({ block: 'nearest' });
+}
+
+async function saveServerTask() {
+  const input = {
+    name: byId('srvName').value.trim(),
+    bundle_path: byId('srvBundle').value.trim(),
+    local_root: byId('local').value.trim(),
+    auto: byId('srvAuto').checked,
+    poll_ms: Number(byId('srvPoll').value) || 2000,
+  };
+  byId('settings').disabled = true;
+  byId('serverTasks').inert = true;
+  try {
+    const id = await invoke('save_server_task', { id: srvEditingId, input, migrateFrom: srvMigrateFrom });
+    const wasMigrate = srvMigrateFrom !== null;
+    resetServerFormFields();
+    byId('local').value = '';
+    changeServerView();
+    await refreshServerTasks();
+    status(wasMigrate ? '迁移任务已创建且旧任务已暂停（基线保留）。请点击新卡片的「预览差异」。' : '服务器任务已保存。请点击卡片「预览差异」核对后再同步。');
+    byId('serverTasks').querySelector(`[data-sid="${id}"]`)?.scrollIntoView({ block: 'nearest' });
+  } catch (error) {
+    status(String(error), true);
+  } finally {
+    byId('settings').disabled = false;
+    byId('serverTasks').inert = false;
+  }
+}
+
+async function inspectTypedBundle() {
+  const path = byId('srvBundle').value.trim();
+  if (!path || !isServer()) return;
+  try {
+    const info = await invoke('inspect_server_bundle', { path });
+    byId('srvBundleHint').textContent = `服务器 ${info.server_addr} · Space「${info.space_name}」 · 登记设备 ${info.device_name}。令牌不会写入数据库。`;
+  } catch (error) {
+    byId('srvBundleHint').textContent = `注册文件无效：${error}`;
+  }
+}
+
+function srvPreviewText(preview) {
+  return `待上传 ${preview.upload_files} 个（${describe(preview.upload_bytes)}） · 待下载 ${preview.download_files} 个（${describe(preview.download_bytes)}） · 冲突保留两份 ${preview.conflict_files} · 内容一致 ${preview.unchanged_files} 个`;
+}
+
+function srvRow(task) {
+  const row = document.createElement('article');
+  row.dataset.sid = task.id;
+  const job = task.job;
+  const state = task.auto_running ? '自动同步中' : task.busy ? '处理中' : task.previewed ? '预览待确认' : task.initialized ? '已暂停' : '待首次预览';
+  row.append(
+    node('h2', `${job.name} · ${state}`),
+    node('small', `${task.server_addr} · Space「${task.space_name}」 ⇄ ${job.local_root}`),
+    node('p', `${new Date(task.updated * 1000).toLocaleString()} · ${task.message}`),
+  );
+  if (task.summary) row.append(node('strong', task.summary));
+  if (task.preview) {
+    const box = document.createElement('div');
+    box.className = 'srvPreview';
+    box.append(node('div', `只读预览（未改动两端文件）：${srvPreviewText(task.preview)}`));
+    if (task.preview.items.length) {
+      const details = document.createElement('details');
+      const names = { upload: '上传', download: '下载', conflict: '保留两份' };
+      details.append(node('summary', `查看部分明细（前 ${task.preview.items.length} / ${task.preview.total_actions} 项）`));
+      details.append(node('div', task.preview.items.slice(0, 15).map(i => `${names[i.action] || i.action} · ${i.path}（${describe(i.size)}）`).join('\n')));
+      box.append(details);
+    }
+    row.append(box);
+  }
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  const addBtn = (label, action, primary = false, handler = null) => {
+    const b = node('button', label);
+    b.dataset.action = action;
+    if (primary) b.className = 'primary';
+    b.disabled = task.busy && !task.auto_running;
+    b.onclick = () => handler ? handler() : srvAction(task, action, label);
+    actions.append(b);
+  };
+
+  if (task.auto_running) {
+    addBtn('暂停', 'srv-pause', false, () => srvAction(task, 'pause', '暂停'));
+    if (task.migrated_from !== null) addBtn('回退迁移', 'srv-rollback', false, () => srvAction(task, 'rollback', '回退迁移'));
+  } else if (task.busy) {
+    addBtn('后台处理中…', 'srv-wait');
+  } else {
+    addBtn('预览差异', 'srv-preview', !task.previewed, () => srvAction(task, 'preview', '预览差异'));
+    if (task.previewed) {
+      const label = task.migrated_from !== null ? '确认迁移并同步' : (job.auto ? '确认并开启自动同步' : '确认并同步');
+      addBtn(label, 'srv-confirm', true, () => srvAction(task, 'confirm', label));
+      addBtn('取消预览', 'srv-cancel-preview', false, () => srvAction(task, 'cancel_preview', '取消预览'));
+    } else if (task.initialized) {
+      addBtn('启动自动同步', 'srv-start', true, () => srvAction(task, 'start', '启动自动同步'));
+      addBtn('立即同步一次', 'srv-once', false, () => srvAction(task, 'once', '立即同步一次'));
+    }
+    if (task.migrated_from !== null) {
+      addBtn('回退迁移', 'srv-rollback', false, () => srvAction(task, 'rollback', '回退迁移'));
+    } else {
+      addBtn('修改配置', 'srv-edit', false, () => {
+        resetServerFormFields();
+        srvEditingId = task.id;
+        byId('srvName').value = job.name;
+        byId('srvBundle').value = job.bundle_path;
+        byId('local').value = job.local_root;
+        byId('srvAuto').checked = job.auto;
+        byId('srvPoll').value = String(job.poll_ms);
+        inspectTypedBundle();
+        changeServerView();
+        byId('serverOptions').scrollIntoView({ block: 'nearest' });
+      });
+    }
+    addBtn('移除任务', 'srv-remove', false, () => srvAction(task, 'remove', '移除任务'));
+  }
+  row.append(actions);
+  return row;
+}
+
+async function srvAction(task, action, label) {
+  let note = '';
+  if (action === 'confirm') note = task.migrated_from !== null ? '开始按服务器高速引擎同步。同名不同内容会保留两份，旧任务保持暂停。' : '执行首次/后续同步并启用后台循环。';
+  if (action === 'remove') note = '仅移除本高速任务及其索引，不删除两端文件；关联的旧任务仍保持暂停。';
+  if (action === 'rollback') note = '停止并移除该高速任务，恢复旧任务配置（保持暂停，原同步基线未改动）。请核对后再手动启动旧任务。';
+  if (note && !await ask(label, `${task.job.name}\n${task.job.local_root}\n${note}`)) return;
+  try {
+    await invoke('server_task_action', { id: task.id, action });
+    await refreshServerTasks();
+    status(action === 'preview' ? '正在只读预览对齐差异…' : `已执行「${label}」`);
+  } catch (error) {
+    status(String(error), true);
+  }
+}
+
+async function refreshServerTasks() {
+  if (!isServer()) return;
+  try {
+    const tasks = await invoke('list_server_tasks');
+    if (!isServer()) return;
+    const serialized = JSON.stringify(tasks);
+    if (serialized !== lastSrvSerialized) {
+      byId('serverTasks').replaceChildren(...tasks.map(srvRow));
+      byId('srvCount').textContent = `${tasks.length} 项 · 自动运行 ${tasks.filter(t => t.auto_running).length}`;
+      lastSrvSerialized = serialized;
+    } else {
+      // Keep live status line fresh during long running rounds.
+      for (const task of tasks) {
+        const p = byId('serverTasks').querySelector(`[data-sid="${task.id}"] p`);
+        if (p) {
+          const text = `${new Date(task.updated * 1000).toLocaleString()} · ${task.message}`;
+          if (p.textContent !== text) p.textContent = text;
+        }
+      }
+    }
+  } catch (error) {
+    status(String(error), true);
+  }
+}
+
+byId('pickSrvBundle').onclick = async () => {
+  try {
+    const info = await invoke('pick_server_bundle');
+    if (info) {
+      byId('srvBundle').value = info.path;
+      byId('srvBundleHint').textContent = `服务器 ${info.server_addr} · Space「${info.space_name}」 · 登记设备 ${info.device_name}。令牌不会写入数据库。`;
+    }
+  } catch (error) { status(String(error), true); }
+};
+byId('srvBundle').addEventListener('change', inspectTypedBundle);
+byId('cancelSrvEdit').onclick = () => {
+  resetServerFormFields();
+  byId('local').value = '';
+  changeServerView();
+};
+
 changeMode();
 setupTheme();
 loadDeviceName();

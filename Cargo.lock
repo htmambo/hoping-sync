@@ -1547,6 +1547,7 @@ dependencies = [
  "hoping-sync-client-engine",
  "hoping-sync-core",
  "hoping-sync-proto",
+ "hoping-sync-server",
  "hostname",
  "notify",
  "rusqlite",

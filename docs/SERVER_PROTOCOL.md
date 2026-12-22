@@ -137,4 +137,10 @@
 - 服务端目录外部修改（SMB/本地直写）watcher、自写期望抑制、停机/溢出重扫、无回声版本写入，以及 `commit_signal` 长轮询即时推送。
 - 客户端 `hoping-sync-client-engine` 与无头 CLI `sync-once` / `run`：本地扫描缓存、快照三方对齐、持久 outbox、流式上传下载、冲突双版本保留与收敛、保护删除恢复与传播删除回收。
 
-尚未实现（后续里程碑）：mTLS 证书认证替换令牌、QUIC 与 TCP 端口自适应多路复用、多客户端数据流并行下载（当前单连接内文件顺序流式下发）、本地客户端文件系统事件触发即时上报（当前本地变更最迟在一个长轮询挂起上限内上报）、FastCDC 块级差分与 CAS 秒传、小文件聚合压缩、failpoint 断电级故障注入矩阵。旧 GUI 的 NAS/rsync 任务尚未切换到新引擎。
+桌面 GUI 已接入（独立 `server_tasks` 表与 `src/remote_tasks.rs` 后台任务管理器，每个任务独立 Tokio runtime 线程运行 `ClientEngine`）：
+
+- 注册文件中的 `auth_token` 仅从原 JSON 文件按路径读取，不写入 `tasks.sqlite3`、`server_tasks` 表或返回给前端的 `Status` JSON（有专门单测验证）。
+- 新建或迁移任务首次必须只读预览（`ClientEngine::preview_migration`：仅 `GetSnapshot` + 本地扫描，不调用 `PrepareUploads`、不写暂存、不改本地文件）。预览中同名不同内容记为“冲突保留两份”，与首次同步时 `base_kind=0` 触发服务端冲突副本规则一致。
+- 迁移不删除旧 `tasks` 行也不改写 `baseline` 列：单事务将旧任务 `enabled=0` 且 `job.sync_mode="paused"`，记录 `server_migrations.prev_message` 后刷新旧内存任务。回退发送停止信号后删除高速任务行并恢复旧任务为暂停态（旧任务原配置完整保留）。旧任务和高速任务共享 `tasks.sqlite3`（开启 WAL 和 `busy_timeout`），旧调度 `tick` 与高速任务工作线程互斥隔离。
+
+尚未实现（后续里程碑）：mTLS 证书认证替换令牌、QUIC 与 TCP 端口自适应多路复用、多客户端数据流并行下载（当前单连接内文件顺序流式下发）、本地客户端文件系统事件触发即时上报（当前本地变更最迟在一个长轮询挂起上限内上报）、FastCDC 块级差分与 CAS 秒传、小文件聚合压缩、failpoint 断电级故障注入矩阵。旧 GUI 既有 rsync 任务仍走旧引擎，需经显式迁移切换。

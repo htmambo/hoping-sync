@@ -12,11 +12,15 @@ mod sync;
 #[cfg(feature = "gui")]
 mod tasks;
 #[cfg(feature = "gui")]
+mod remote_tasks;
+#[cfg(feature = "gui")]
 mod window_state;
 
 #[cfg(feature = "gui")]
 mod gui {
     use crate::{bidirectional, platform, tasks, window_state};
+    use crate::remote_tasks::{bundle_info, RemoteJobInput, RemoteTaskStatus, RemoteTasks};
+    use crate::remote_tasks::BundleInfo;
     use crate::bidirectional::{SyncJob, SyncMode};
     use std::{sync::Mutex, thread, time::Duration};
     use crate::sync::{Job, Plan, Summary};
@@ -142,6 +146,50 @@ mod gui {
         Ok(tasks.lock().unwrap().list())
     }
 
+    #[tauri::command]
+    async fn list_server_tasks(manager: State<'_, Mutex<RemoteTasks>>) -> Result<Vec<RemoteTaskStatus>, String> {
+        manager.lock().map_err(|_| "服务器任务锁冲突")?.list()
+    }
+
+    #[tauri::command]
+    async fn save_server_task(
+        id: Option<i64>,
+        input: RemoteJobInput,
+        migrate_from: Option<i64>,
+        manager: State<'_, Mutex<RemoteTasks>>,
+        legacy: State<'_, Mutex<Tasks>>,
+    ) -> Result<i64, String> {
+        let mut legacy = legacy.lock().map_err(|_| "旧任务锁冲突")?;
+        let mut manager = manager.lock().map_err(|_| "服务器任务锁冲突")?;
+        manager.save(id, input, migrate_from, &mut legacy)
+    }
+
+    #[tauri::command]
+    async fn server_task_action(
+        id: i64,
+        action: String,
+        manager: State<'_, Mutex<RemoteTasks>>,
+        legacy: State<'_, Mutex<Tasks>>,
+    ) -> Result<(), String> {
+        let mut legacy = legacy.lock().map_err(|_| "旧任务锁冲突")?;
+        let mut manager = manager.lock().map_err(|_| "服务器任务锁冲突")?;
+        manager.action(id, &action, &mut legacy)
+    }
+
+    #[tauri::command]
+    async fn pick_server_bundle(app: tauri::AppHandle) -> Result<Option<BundleInfo>, String> {
+        let picked = app.dialog().file().add_filter("hoping-sync 注册文件", &["json"]).blocking_pick_file();
+        let Some(file) = picked else { return Ok(None) };
+        let path = file.into_path().map_err(|err| err.to_string())?;
+        let path_str = path.to_str().ok_or("路径不是有效 UTF-8")?;
+        bundle_info(path_str).map(Some)
+    }
+
+    #[tauri::command]
+    async fn inspect_server_bundle(path: String) -> Result<BundleInfo, String> {
+        bundle_info(&path)
+    }
+
     fn show_main(app: &tauri::AppHandle) {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
@@ -190,7 +238,9 @@ mod gui {
             window_state.restore(&window);
         }
         app.manage(Mutex::new(window_state));
+        let remote = RemoteTasks::open(data.clone())?;
         app.manage(Mutex::new(Tasks::open(data)?));
+        app.manage(Mutex::new(remote));
         let item = |id, label| MenuItem::with_id(app, id, label, true, None::<&str>);
         let open = item("open", "打开多端同步")?;
         let run = item("now", "立即同步全部已启用任务")?;
@@ -220,6 +270,7 @@ mod gui {
                     (tasks.counts(), tasks.tray_rows(), tasks.quitting)
                 };
                 if quitting {
+                    handle.state::<Mutex<RemoteTasks>>().lock().unwrap().shutdown();
                     let session = handle.state::<Session>();
                     let _operation = session.operation.lock().unwrap();
                     window_state::save_main(&handle);
@@ -281,7 +332,12 @@ mod gui {
                 device_name,
                 save_task,
                 task_action,
-                list_tasks
+                list_tasks,
+                list_server_tasks,
+                save_server_task,
+                server_task_action,
+                pick_server_bundle,
+                inspect_server_bundle
             ])
             .run(tauri::generate_context!())
             .expect("无法启动桌面窗口");
