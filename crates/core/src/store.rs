@@ -1173,6 +1173,124 @@ impl ServerStore {
     }
 }
 
+
+
+#[derive(Clone, Debug)]
+pub struct ExternalUpsert {
+    pub path: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub hash: Digest,
+}
+
+impl ServerStore {
+    /// Atomically applies externally observed server-root changes. Unchanged
+    /// content and missing rows are skipped, and no duplicate events are written.
+    /// Returns (new_head_rev, changed_event_count).
+    pub fn apply_external_changes(&mut self, space_id: i64, upserts: &[ExternalUpsert], deletes: &[String]) -> Result<(i64, usize), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let (start_head, filter_version): (i64, i64) = tx
+            .query_row("SELECT head_rev, filter_version FROM spaces WHERE id=?1", params![space_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|err| err.to_string())?;
+        let mut head_rev = start_head;
+        let mut count = 0usize;
+
+        for item in upserts {
+            validate_relative_path(&item.path)?;
+            let current = Self::current_entry(&tx, space_id, &item.path)?;
+            if let Some(entry) = &current {
+                if entry.kind == KIND_FILE && entry.size >= 0 && entry.size as u64 == item.size && entry.content_hash == Some(item.hash) {
+                    continue;
+                }
+            }
+            head_rev += 1;
+            tx.execute(
+                "INSERT INTO entries(space_id,path,path_norm,kind,size,mtime_ns,content_hash,entry_rev,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(space_id,path) DO UPDATE SET
+                   path_norm=excluded.path_norm, kind=excluded.kind, size=excluded.size,
+                   mtime_ns=excluded.mtime_ns, content_hash=excluded.content_hash,
+                   entry_rev=excluded.entry_rev, updated_at=excluded.updated_at",
+                params![
+                    space_id,
+                    item.path,
+                    path_norm(&item.path),
+                    KIND_FILE,
+                    to_i64(item.size)?,
+                    item.mtime_ns,
+                    item.hash.as_slice(),
+                    head_rev,
+                    now_secs(),
+                ],
+            )
+            .map_err(|err| err.to_string())?;
+            tx.execute(
+                "INSERT INTO changes(space_id,rev,path,kind,size,mtime_ns,content_hash,origin_client,filter_version,created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'server-external',?8,?9)",
+                params![space_id, head_rev, item.path, EVENT_UPSERT_FILE, to_i64(item.size)?, item.mtime_ns, item.hash.as_slice(), filter_version, now_secs()],
+            )
+            .map_err(|err| err.to_string())?;
+            count += 1;
+        }
+
+        for path in deletes {
+            validate_relative_path(path)?;
+            let current = Self::current_entry(&tx, space_id, path)?;
+            let Some(entry) = current else { continue };
+            if entry.kind == KIND_DELETED {
+                continue;
+            }
+            head_rev += 1;
+            tx.execute(
+                "UPDATE entries SET kind=?3, entry_rev=?4, updated_at=?5 WHERE space_id=?1 AND path=?2",
+                params![space_id, path, KIND_DELETED, head_rev, now_secs()],
+            )
+            .map_err(|err| err.to_string())?;
+            tx.execute(
+                "INSERT INTO changes(space_id,rev,path,kind,size,mtime_ns,content_hash,origin_client,filter_version,created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'server-external',?8,?9)",
+                params![space_id, head_rev, path, EVENT_DELETE, entry.size, entry.mtime_ns, blob_opt(entry.content_hash), filter_version, now_secs()],
+            )
+            .map_err(|err| err.to_string())?;
+            count += 1;
+        }
+
+        if head_rev != start_head {
+            tx.execute("UPDATE spaces SET head_rev=?2 WHERE id=?1", params![space_id, head_rev]).map_err(|err| err.to_string())?;
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok((head_rev, count))
+    }
+
+    pub fn live_entries_under(&self, space_id: i64, root: &str) -> Result<Vec<EntryRecord>, String> {
+        let prefix = if root.is_empty() { String::new() } else { format!("{root}/") };
+        let sql = if root.is_empty() {
+            "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 ORDER BY path"
+        } else {
+            "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 AND (path=?2 OR substr(path,1,?3)=?4) ORDER BY path"
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(|err| err.to_string())?;
+        let mapper = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i32>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        };
+        let rows: Vec<_> = if root.is_empty() {
+            stmt.query_map(params![space_id], mapper).map_err(|err| err.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?
+        } else {
+            stmt.query_map(params![space_id, root, prefix.len() as i64, prefix], mapper).map_err(|err| err.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?
+        };
+        rows.into_iter().map(|(path, kind, size, mtime_ns, hash, entry_rev)| {
+            Ok(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev })
+        }).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

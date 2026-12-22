@@ -12,6 +12,7 @@ blake3 = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 glob = "0.3"
+notify = "8"
 prost = "0.13"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

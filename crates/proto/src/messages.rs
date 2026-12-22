@@ -132,6 +132,9 @@ pub struct ClientBatch {
     pub filter_version: u32,
     #[prost(message, repeated, tag = "3")]
     pub ops: Vec<ClientOp>,
+    /// Server may hold an empty pull up to this many ms until new commits exist.
+    #[prost(uint32, tag = "4")]
+    pub wait_ms: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]

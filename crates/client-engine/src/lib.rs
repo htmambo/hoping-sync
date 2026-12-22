@@ -34,6 +34,7 @@ pub struct ClientEngineConfig {
     pub space_name: String,
     pub device_name: String,
     pub poll_interval_ms: u64,
+    pub long_poll_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -108,10 +109,14 @@ impl ClientEngine {
     }
 
     pub async fn sync_once(&mut self) -> Result<SyncReport, String> {
-        tokio::task::block_in_place(|| self.sync_once_sync())
+        tokio::task::block_in_place(|| self.sync_with_wait_sync(0))
     }
 
     pub fn sync_once_sync(&mut self) -> Result<SyncReport, String> {
+        self.sync_with_wait_sync(0)
+    }
+
+    fn sync_with_wait_sync(&mut self, wait_ms: u32) -> Result<SyncReport, String> {
         let rt = Handle::current();
         if self.session.is_none() {
             match connect_session(&self.store, &self.config, &self.local_identity, &rt) {
@@ -124,7 +129,7 @@ impl ClientEngine {
         }
         let result = {
             let session = self.session.as_mut().unwrap();
-            run_round(&mut self.store, &self.root, session, &mut self.failed_cooldown, &rt)
+            run_round(&mut self.store, &self.root, session, &mut self.failed_cooldown, wait_ms, &rt)
         };
         if result.is_err() {
             self.session = None;
@@ -138,7 +143,8 @@ impl ClientEngine {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            match self.sync_once().await {
+            let wait_ms = self.config.long_poll_ms.min(25_000) as u32;
+            match tokio::task::block_in_place(|| self.sync_with_wait_sync(wait_ms)) {
                 Ok(_) => backoff_ms = 500,
                 Err(err) => {
                     let wait = backoff_ms.min(30_000);
@@ -153,10 +159,17 @@ impl ClientEngine {
                     continue;
                 }
             }
-            let interval = Duration::from_millis(self.config.poll_interval_ms.max(50));
-            tokio::select! {
-                _ = tokio::time::sleep(interval) => {},
-                _ = shutdown.changed() => return Ok(()),
+            if wait_ms == 0 {
+                let interval = Duration::from_millis(self.config.poll_interval_ms.max(50));
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {},
+                    _ = shutdown.changed() => return Ok(()),
+                }
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {},
+                    _ = shutdown.changed() => return Ok(()),
+                }
             }
         }
     }
@@ -609,6 +622,7 @@ fn run_round(
     root: &Path,
     session: &mut Session,
     failed_cooldown: &mut HashMap<String, (String, Instant)>,
+    wait_ms: u32,
     rt: &Handle,
 ) -> Result<SyncReport, String> {
     let mut report = SyncReport::default();
@@ -848,6 +862,7 @@ fn run_round(
         client_cursor: state.last_server_rev,
         filter_version: session.filter_version,
         ops: client_ops,
+        wait_ms,
     }), rt)?;
     let result = match recv_res(&mut session.framed, rt)? {
         ServerPayload::ClientBatchResult(r) => r,

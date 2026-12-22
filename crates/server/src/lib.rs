@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod watcher;
 
 use hoping_sync_core::store::ServerStore;
 use hoping_sync_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR};

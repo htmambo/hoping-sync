@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::{tempdir, TempDir};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -75,6 +75,7 @@ fn make_client(temp: &TempDir, name: &str, server: &TestServer, token: &str) -> 
         space_name: "docs".into(),
         device_name: name.into(),
         poll_interval_ms: 100,
+        long_poll_ms: 0,
     })
     .unwrap()
 }
@@ -289,6 +290,7 @@ async fn daemon_run_loop_auto_syncs_and_survives_server_restart() {
             space_name: "docs".into(),
             device_name: name.into(),
             poll_interval_ms: 50,
+            long_poll_ms: 2_000,
         }).unwrap()
     };
     let mut da = mk("daemon-a", &token_a);
@@ -331,4 +333,107 @@ async fn daemon_run_loop_auto_syncs_and_survives_server_restart() {
 
     let _ = srv_stop2.send(true);
     srv_task2.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protocol_commits_do_not_echo_via_watcher() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token_a = server.issue_token("pc-a");
+    let mut a = make_client(&temp, "pc-a", &server, &token_a);
+    let root = temp.path().join("pc-a-root");
+    fs::create_dir_all(root.join("nested/deep")).unwrap();
+    fs::write(root.join("nested/deep/a.txt"), b"payload one").unwrap();
+
+    a.sync_once().await.unwrap();
+    let head_after_upload = server.runtime.store().space_by_id(1).unwrap().unwrap().head_rev;
+    assert_eq!(head_after_upload, 1, "one file upload produces one revision");
+
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let head_settled = server.runtime.store().space_by_id(1).unwrap().unwrap().head_rev;
+    assert_eq!(head_settled, head_after_upload, "watcher must not re-emit protocol upload");
+
+    fs::remove_file(root.join("nested/deep/a.txt")).unwrap();
+    a.sync_once().await.unwrap();
+    let head_after_del = server.runtime.store().space_by_id(1).unwrap().unwrap().head_rev;
+    assert_eq!(head_after_del, head_after_upload + 1, "delete produces one revision and trash moves stay silent");
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let head_del_settled = server.runtime.store().space_by_id(1).unwrap().unwrap().head_rev;
+    assert_eq!(head_del_settled, head_after_del, "trash move inside server root must not trigger extra revisions");
+
+    let idle = a.sync_once().await.unwrap();
+    assert_eq!(idle.uploaded_files, 0);
+    assert_eq!(idle.downloaded_files, 0);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_smb_changes_push_via_long_poll_to_online_client() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token_a = server.issue_token("pc-a");
+    let local_root = temp.path().join("pc-a-root");
+    let data_dir = temp.path().join("pc-a-data");
+    fs::create_dir_all(&local_root).unwrap();
+    let mut client = ClientEngine::new(ClientEngineConfig {
+        data_dir: data_dir.clone(),
+        local_root: local_root.clone(),
+        server_addr: server.addr.to_string(),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: token_a.clone(),
+        space_name: "docs".into(),
+        device_name: "pc-a".into(),
+        poll_interval_ms: 50,
+        long_poll_ms: 2_000,
+    }).unwrap();
+
+    // Establish baseline session once, then run continuous long-poll loop.
+    client.sync_once().await.unwrap();
+    let (stop, rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        client.run_loop(rx).await.unwrap();
+        client
+    });
+
+    // 1. External create directly in server directory (like SMB write).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fs::create_dir_all(server.sync_root.join("nas")).unwrap();
+    fs::write(server.sync_root.join("nas/from-nas.txt"), b"written via smb").unwrap();
+    let start = Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fs::read(local_root.join("nas/from-nas.txt")).ok().as_deref() != Some(b"written via smb") {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("external server create must push to online client promptly");
+    assert!(start.elapsed() < Duration::from_secs(3), "push latency was {:?}", start.elapsed());
+
+    // 2. External modify.
+    fs::write(server.sync_root.join("nas/from-nas.txt"), b"second version via smb").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fs::read(local_root.join("nas/from-nas.txt")).ok().as_deref() != Some(b"second version via smb") {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("external server modify must push to online client");
+
+    // 3. Client local change while loop is blocked on long-poll still uploads within window.
+    fs::write(local_root.join("local-made.txt"), b"client local change").unwrap();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while fs::read(server.sync_root.join("local-made.txt")).ok().as_deref() != Some(b"client local change") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("local client change must upload within long-poll cap");
+
+    // 4. External delete on server removes clean local copy.
+    fs::remove_file(server.sync_root.join("nas/from-nas.txt")).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while local_root.join("nas/from-nas.txt").exists() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }).await.expect("external server delete must propagate to clean client file");
+
+    let _ = stop.send(true);
+    let mut client = handle.await.unwrap();
+    // Settle pending local outbox/cursors once more after loop stop.
+    let _ = client.sync_once().await;
+    server.stop().await;
 }

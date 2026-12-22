@@ -1,4 +1,5 @@
 use crate::{open_store, verify_root_identity};
+use crate::watcher::{self, SelfExpectMap};
 use hoping_sync_core::hash::{digest_from_slice, hex_digest, Digest, LEAF_SIZE};
 use hoping_sync_core::merge::{ClientIntent, FileMeta};
 use hoping_sync_core::rules::{
@@ -17,6 +18,7 @@ use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -33,22 +35,55 @@ pub struct ServerRuntime {
     pub data_dir: PathBuf,
     pub store: Arc<Mutex<ServerStore>>,
     space_locks: std::sync::Mutex<HashMap<i64, Arc<Mutex<()>>>>,
+    pub self_expected: Arc<Mutex<SelfExpectMap>>,
+    commit_signal: tokio::sync::watch::Sender<u64>,
+    watcher_stops: std::sync::Mutex<HashMap<i64, Arc<AtomicBool>>>,
 }
 
 impl ServerRuntime {
     pub fn open(data_dir: &Path) -> Result<Arc<Self>, String> {
         let (_, store) = open_store(data_dir)?;
+        let (commit_signal, _) = tokio::sync::watch::channel(0u64);
         let runtime = Arc::new(Self {
             data_dir: data_dir.to_path_buf(),
             store: Arc::new(Mutex::new(store)),
             space_locks: std::sync::Mutex::new(HashMap::new()),
+            self_expected: Arc::new(Mutex::new(SelfExpectMap::default())),
+            commit_signal,
+            watcher_stops: std::sync::Mutex::new(HashMap::new()),
         });
         runtime.recover_pending_batches(None)?;
+        let space_ids: Vec<i64> = runtime.store().list_spaces()?.into_iter().map(|s| s.id).collect();
+        for id in space_ids {
+            runtime.ensure_space_watcher(id);
+        }
         Ok(runtime)
     }
 
     pub fn store(&self) -> std::sync::MutexGuard<'_, ServerStore> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_space_for_watcher(&self, space_id: i64) -> Arc<Mutex<()>> {
+        self.space_lock(space_id)
+    }
+
+    pub fn ensure_space_watcher(self: &Arc<Self>, space_id: i64) {
+        let mut stops = self.watcher_stops.lock().unwrap_or_else(|e| e.into_inner());
+        if stops.contains_key(&space_id) {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        stops.insert(space_id, stop.clone());
+        watcher::spawn_space_watcher(Arc::downgrade(self), space_id, stop);
+    }
+
+    pub(crate) fn signal_commit(&self) {
+        self.commit_signal.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_commits(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.commit_signal.subscribe()
     }
 
     fn space_lock(&self, space_id: i64) -> Arc<Mutex<()>> {
@@ -83,20 +118,31 @@ impl ServerRuntime {
             let lock = self.space_lock(batch.space_id);
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let root = self.space_root_checked(batch.space_id)?;
-            apply_batch_fs(&root, &batch)?;
+            apply_batch_fs(&root, &batch, batch.space_id, &self.self_expected)?;
             let mut store = self.store();
             store.commit_planned(batch.space_id, &batch.client_id, batch.filter_version, &batch.planned)?;
             for tid in &batch.consumed_transfers {
                 store.cleanup_ingest(tid)?;
             }
             store.delete_pending_op(&journal_id)?;
+            drop(store);
+            self.signal_commit();
         }
         Ok(())
     }
 
-    fn space_root_checked(&self, space_id: i64) -> Result<PathBuf, String> {
+    pub(crate) fn space_root_checked(&self, space_id: i64) -> Result<PathBuf, String> {
         let space = self.store().space_by_id(space_id)?.ok_or("Space 不存在")?;
         verify_root_identity(Path::new(&space.root_path), space.root_dev, space.root_ino)
+    }
+}
+
+impl Drop for ServerRuntime {
+    fn drop(&mut self) {
+        let stops = self.watcher_stops.get_mut().unwrap_or_else(|e| e.into_inner());
+        for flag in stops.values() {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -137,7 +183,7 @@ fn set_file_mtime(path: &Path, mtime_ns: i64) -> Result<(), String> {
     file.set_times(FileTimes::new().set_modified(system_time_from_nanos(mtime_ns))).map_err(|err| err.to_string())
 }
 
-fn apply_batch_fs(root: &Path, batch: &RecoveryBatch) -> Result<(), String> {
+fn apply_batch_fs(root: &Path, batch: &RecoveryBatch, space_id: i64, self_map: &Arc<Mutex<SelfExpectMap>>) -> Result<(), String> {
     for p in &batch.planned {
         if let PlannedKind::PutEntry { value, .. } = &p.kind {
             if value.kind == KIND_DIR {
@@ -155,6 +201,7 @@ fn apply_batch_fs(root: &Path, batch: &RecoveryBatch) -> Result<(), String> {
             let target = ensure_parent_dirs(root, &item.write_path)?;
             if src_path.is_file() {
                 set_file_mtime(src_path, item.mtime_ns)?;
+                watcher::expect_present(self_map, space_id, &item.write_path, src_path, item.mtime_ns);
                 fs::rename(src_path, &target).map_err(|err| format!("原子写入 {} 失败：{err}", item.write_path))?;
             } else if !target.is_file() {
                 return Err(format!("暂存源与目标都不存在：{}", item.write_path));
@@ -165,6 +212,7 @@ fn apply_batch_fs(root: &Path, batch: &RecoveryBatch) -> Result<(), String> {
         if item.is_delete {
             let live = checked_join(root, &item.write_path)?;
             if live.exists() {
+                watcher::expect_absent(self_map, space_id, &item.write_path);
                 let trash_root = root.join(TRASH_DIR_NAME);
                 match fs::symlink_metadata(&trash_root) {
                     Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => return Err("回收目录不是普通目录".into()),
@@ -274,6 +322,7 @@ fn handle_connection_sync(stream: tokio_rustls::TlsStream<TcpStream>, runtime: A
         return Ok(());
     };
     let canonical_root = runtime.space_root_checked(space.id)?;
+    runtime.ensure_space_watcher(space.id);
     let welcome = Welcome {
         major,
         minor,
@@ -305,7 +354,7 @@ fn handle_connection_sync(stream: tokio_rustls::TlsStream<TcpStream>, runtime: A
                 }
             }
             ClientPayload::ClientBatch(batch) => {
-                let result = handle_client_batch(&runtime, &canonical_root, space.id, &identity.client_id, &identity.device_name, batch);
+                let result = handle_client_batch(&runtime, &canonical_root, space.id, &identity.client_id, &identity.device_name, batch, rt);
                 match result {
                     Ok(msg) => send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::ClientBatchResult(msg)) }, rt)?,
                     Err(err) => send_sync(&mut framed, &err_envelope(ErrorCode::BatchStale, err), rt)?,
@@ -456,9 +505,20 @@ fn handle_client_batch(
     client_id: &str,
     device_name: &str,
     batch: ClientBatch,
+    rt: &tokio::runtime::Handle,
 ) -> Result<ClientBatchResult, String> {
     if batch.ops.len() > MAX_BATCH_OPS {
         return Err("单批操作数超过上限".into());
+    }
+    if batch.wait_ms > 0 && batch.ops.is_empty() {
+        let mut rx = runtime.subscribe_commits();
+        let head_now = runtime.store().space_by_id(session_space_id)?.map_or(0, |s| s.head_rev);
+        if head_now <= batch.client_cursor {
+            let wait = std::time::Duration::from_millis(u64::from(batch.wait_ms.min(25_000)));
+            rt.block_on(async move {
+                let _ = tokio::time::timeout(wait, rx.changed()).await;
+            });
+        }
     }
     runtime.recover_space(session_space_id)?;
     let space_lock = runtime.space_lock(session_space_id);
@@ -548,13 +608,15 @@ fn handle_client_batch(
     };
 
     let outcome: CommitOutcome = if let Some(rb) = &recovery_batch {
-        apply_batch_fs(root, rb)?;
+        apply_batch_fs(root, rb, space_id, &runtime.self_expected)?;
         let mut store = runtime.store();
         let committed = store.commit_planned(space_id, client_id, batch.filter_version, &planned)?;
         for tid in &consumed_transfers {
             store.cleanup_ingest(tid)?;
         }
         store.delete_pending_op(&batch_id)?;
+        drop(store);
+        runtime.signal_commit();
         committed
     } else {
         let head_rev = runtime.store().space_by_id(space_id)?.map_or(0, |s| s.head_rev);

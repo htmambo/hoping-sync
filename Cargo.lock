@@ -1630,12 +1630,14 @@ dependencies = [
  "hoping-sync-core",
  "hoping-sync-net",
  "hoping-sync-proto",
+ "notify",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "toml 0.8.23",
+ "walkdir",
 ]
 
 [[package]]
