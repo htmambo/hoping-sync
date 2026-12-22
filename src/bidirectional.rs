@@ -10,7 +10,7 @@ use std::{
 
 mod local;
 mod transport;
-use transport::{Peer, Remote};
+use transport::{Peer, Remote, StageUpdate};
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
@@ -565,6 +565,39 @@ fn transfer_batch_end(paths: &[String], snapshot: &Snapshot, start: usize, nas: 
     end
 }
 
+fn format_amount(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= TIB {
+        format!("{:.1} TiB", bytes / TIB)
+    } else if bytes >= GIB {
+        format!("{:.1} GiB", bytes / GIB)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes / KIB)
+    } else {
+        format!("{} B", bytes as u64)
+    }
+}
+
+fn format_clock(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
 pub fn synchronize(
     job: &SyncJob,
     previous: Option<&Baseline>,
@@ -883,16 +916,42 @@ pub fn synchronize(
                 };
                 from.ensure_hashes(&mut current[side], &paths[start..end], &mut digest_scan)?;
                 drop(digest_scan);
-                from.stage(to, &paths[start..end], cancel, &mut |completed, path| {
-                    if last.is_some_and(|time| time.elapsed() < Duration::from_millis(300)) {
+                from.stage_detailed(to, &paths[start..end], cancel, &mut |update| {
+                    let (completed, path, file) = match update {
+                        StageUpdate::Count { completed, path } => (completed, path, None),
+                        StageUpdate::File {
+                            completed,
+                            path,
+                            progress,
+                        } => (completed, path, Some(progress)),
+                    };
+                    if file
+                        .as_ref()
+                        .is_some_and(|file| file.elapsed < Duration::from_secs(10))
+                        || last.is_some_and(|time| time.elapsed() < Duration::from_millis(300))
+                    {
                         return;
                     }
                     last = Some(Instant::now());
                     let completed = start + completed;
-                    progress(format!(
-                        "{direction} · 已完成 {completed}/{total} 个文件 · 剩余 {}\n正在传输：{path}",
+                    let heading = format!(
+                        "{direction} · 已完成 {completed}/{total} 个文件 · 剩余 {}",
                         total - completed
-                    ));
+                    );
+                    if let Some(file) = file {
+                        let size = current[side].files[&path].size;
+                        progress(format!(
+                            "{heading}\n正在传输：{path}\n{} / {}（{}%） · 速度 {} · 已用 {} · 预计剩余 {}",
+                            format_amount(file.transferred.min(size)),
+                            format_amount(size),
+                            file.percent,
+                            file.rate,
+                            format_clock(file.elapsed),
+                            format_clock(file.remaining),
+                        ));
+                    } else {
+                        progress(format!("{heading}\n正在传输：{path}"));
+                    }
                 })?;
                 progress("校验并写入中…".into());
                 for path in &paths[start..end] {

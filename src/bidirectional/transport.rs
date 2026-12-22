@@ -17,6 +17,73 @@ use tempfile::{NamedTempFile, TempDir};
 const HELPER: &str = include_str!("endpoint.sh");
 const AGENTS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/agents.rs"));
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FileProgress {
+    pub transferred: u64,
+    pub percent: u64,
+    pub rate: String,
+    pub elapsed: Duration,
+    pub remaining: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum StageUpdate {
+    Count {
+        completed: usize,
+        path: String,
+    },
+    File {
+        completed: usize,
+        path: String,
+        progress: FileProgress,
+    },
+}
+
+fn parse_duration(text: &str) -> Option<Duration> {
+    let parts = text.split(':').collect::<Vec<_>>();
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [minutes, seconds] => (
+            0,
+            minutes.parse::<u64>().ok()?,
+            seconds.parse::<u64>().ok()?,
+        ),
+        [hours, minutes, seconds] => (
+            hours.parse::<u64>().ok()?,
+            minutes.parse::<u64>().ok()?,
+            seconds.parse::<u64>().ok()?,
+        ),
+        _ => return None,
+    };
+    if minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    Some(Duration::from_secs(hours * 3600 + minutes * 60 + seconds))
+}
+
+fn parse_file_progress(line: &str) -> Option<FileProgress> {
+    let mut fields = line.split_whitespace();
+    let transferred = fields.next()?.replace(',', "");
+    let transferred = transferred.strip_suffix('B')?.parse().ok()?;
+    let percent = fields.next()?.strip_suffix('%')?.parse().ok()?;
+    let rate = fields.next()?.to_owned();
+    let elapsed = parse_duration(fields.next()?)?;
+    let remaining = if percent >= 100 {
+        Duration::ZERO
+    } else {
+        match fields.next() {
+            Some(text) => parse_duration(text)?,
+            None => Duration::ZERO,
+        }
+    };
+    Some(FileProgress {
+        transferred,
+        percent,
+        rate,
+        elapsed,
+        remaining,
+    })
+}
+
 fn agent_cursor(text: &str) -> Result<(&str, u64)> {
     text.split_once(':')
         .filter(|(epoch, _)| epoch.len() == 32 && epoch.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -588,6 +655,7 @@ impl Peer {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn stage(
         &mut self,
         target: &mut Peer,
@@ -595,9 +663,30 @@ impl Peer {
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, &str),
     ) -> Result<()> {
+        self.stage_detailed(target, paths, cancel, &mut |update| {
+            if let StageUpdate::Count { completed, path } = update {
+                progress(completed, &path);
+            }
+        })
+    }
+
+    pub(super) fn stage_detailed(
+        &mut self,
+        target: &mut Peer,
+        paths: &[String],
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(StageUpdate),
+    ) -> Result<()> {
         check(cancel)?;
         match (self, target) {
-            (Self::Local(from), Self::Local(to)) => from.stage(to, paths, cancel, progress),
+            (Self::Local(from), Self::Local(to)) => {
+                from.stage(to, paths, cancel, &mut |completed, path| {
+                    progress(StageUpdate::Count {
+                        completed,
+                        path: path.into(),
+                    });
+                })
+            }
             (Self::Local(from), Self::Nas(to)) => {
                 let stage = to.request(&["stage"])?;
                 if stage != ".hoping-sync-stage" {
@@ -949,7 +1038,7 @@ impl Remote {
         dest: &str,
         paths: &[String],
         cancel: &AtomicBool,
-        progress: &mut dyn FnMut(usize, &str),
+        progress: &mut dyn FnMut(StageUpdate),
     ) -> Result<()> {
         check(cancel)?;
         let mut list = NamedTempFile::new().map_err(error)?;
@@ -976,6 +1065,7 @@ impl Remote {
                 "--chmod=Du=rwx,Dgo=,Fu=rw,Fgo=",
                 "--outbuf=L",
                 "--out-format=%n",
+                "--info=progress1",
             ]);
         command.arg("-e").arg(&self.shell);
         let mut errors = tempfile::tempfile().map_err(error)?;
@@ -991,14 +1081,44 @@ impl Remote {
         let output = child.stdout.take().unwrap();
         let (sender, receiver) = mpsc::channel();
         let reader = thread::spawn(move || {
-            for line in BufReader::new(output).lines() {
-                if sender.send(line).is_err() {
-                    break;
+            let mut reader = BufReader::new(output);
+            let mut buffer = [0; 4096];
+            let mut record = Vec::new();
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => {
+                        if !record.is_empty() {
+                            let _ = sender.send(Ok(String::from_utf8_lossy(&record).into_owned()));
+                        }
+                        break;
+                    }
+                    Ok(count) => {
+                        for byte in &buffer[..count] {
+                            if matches!(byte, b'\r' | b'\n') {
+                                if record.is_empty() {
+                                    continue;
+                                }
+                                let text = String::from_utf8_lossy(&record).into_owned();
+                                record.clear();
+                                if sender.send(Ok(text)).is_err() {
+                                    return;
+                                }
+                            } else {
+                                record.push(*byte);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let _ = sender.send(Err(err));
+                        break;
+                    }
                 }
             }
         });
         let result = (|| {
             let mut pending: HashSet<&str> = paths.iter().map(String::as_str).collect();
+            let mut active: Option<String> = None;
             loop {
                 for name in receiver.try_iter() {
                     let name = match name.map_err(error) {
@@ -1009,9 +1129,28 @@ impl Remote {
                             return Err(err);
                         }
                     };
-                    if pending.remove(name.as_str()) {
-                        let completed = paths.len() - pending.len() - 1;
-                        progress(completed, &name);
+                    if let Some(file) = parse_file_progress(&name) {
+                        let Some(path) = active.clone() else {
+                            continue;
+                        };
+                        let completed = paths.len() - pending.len();
+                        if file.percent >= 100 {
+                            pending.remove(path.as_str());
+                            active = None;
+                        } else {
+                            progress(StageUpdate::File {
+                                completed,
+                                path,
+                                progress: file,
+                            });
+                        }
+                    } else if pending.contains(name.as_str()) {
+                        let completed = paths.len() - pending.len();
+                        active = Some(name.clone());
+                        progress(StageUpdate::Count {
+                            completed,
+                            path: name,
+                        });
                     }
                 }
                 if let Some(status) = child.try_wait().map_err(error)? {
@@ -1033,5 +1172,37 @@ impl Remote {
         })();
         let _ = reader.join();
         result
+    }
+}
+
+#[cfg(test)]
+mod file_progress_tests {
+    use super::*;
+
+    #[test]
+    fn parses_live_rsync_records() {
+        assert_eq!(
+            parse_file_progress("      1,048,576B 100%    106KB/s    0:00:09 (xfr#1, to-chk=0/1)"),
+            Some(FileProgress {
+                transferred: 1_048_576,
+                percent: 100,
+                rate: "106KB/s".into(),
+                elapsed: Duration::from_secs(9),
+                remaining: Duration::ZERO,
+            })
+        );
+        assert_eq!(
+            parse_file_progress("         32,768B   3%       0B/s    0:00:00  "),
+            Some(FileProgress {
+                transferred: 32_768,
+                percent: 3,
+                rate: "0B/s".into(),
+                elapsed: Duration::ZERO,
+                remaining: Duration::ZERO,
+            })
+        );
+        assert!(parse_file_progress("folder/file.txt").is_none());
+        assert_eq!(parse_duration("1:02:03"), Some(Duration::from_secs(3723)));
+        assert!(parse_duration("0:60:00").is_none());
     }
 }
