@@ -1,0 +1,72 @@
+pub mod error;
+pub mod frame;
+pub mod messages;
+
+pub use error::{ErrorCode, ProtocolError};
+pub use frame::{read_frame, read_proto, write_frame, write_proto};
+pub use messages::*;
+
+pub const PROTOCOL_MAJOR: u32 = 1;
+pub const PROTOCOL_MINOR: u32 = 0;
+pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
+pub const MAX_DATA_HEADER: usize = 64 * 1024;
+
+pub const CAP_QUIC: u64 = 1 << 0;
+pub const CAP_ZSTD_SMALL: u64 = 1 << 1;
+pub const CAP_FASTCDC: u64 = 1 << 2;
+pub const CAP_CAS: u64 = 1 << 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionRange {
+    pub min_major: u32,
+    pub max_major: u32,
+    pub max_minor: u32,
+}
+
+impl VersionRange {
+    pub const fn current() -> Self {
+        Self {
+            min_major: PROTOCOL_MAJOR,
+            max_major: PROTOCOL_MAJOR,
+            max_minor: PROTOCOL_MINOR,
+        }
+    }
+}
+
+pub fn negotiate(client: VersionRange, server: VersionRange) -> Result<(u32, u32), ProtocolError> {
+    let valid = |range: VersionRange| range.min_major <= range.max_major;
+    if !valid(client) || !valid(server) {
+        return Err(ProtocolError::new(
+            ErrorCode::VersionIncompatible,
+            "无效的协议版本区间",
+        ));
+    }
+    let major = client.max_major.min(server.max_major);
+    if major < client.min_major || major < server.min_major {
+        return Err(ProtocolError::new(
+            ErrorCode::VersionIncompatible,
+            format!(
+                "客户端与服务端协议主版本不兼容（客户端 {}/{}，服务端 {}/{}）",
+                client.min_major, client.max_major, server.min_major, server.max_major
+            ),
+        ));
+    }
+    Ok((major, client.max_minor.min(server.max_minor)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiates_highest_common_major_and_minor() {
+        let server = VersionRange { min_major: 1, max_major: 2, max_minor: 5 };
+        let client = VersionRange { min_major: 1, max_major: 3, max_minor: 8 };
+        assert_eq!(negotiate(client, server).unwrap(), (2, 5));
+        assert!(negotiate(
+            VersionRange { min_major: 3, max_major: 3, max_minor: 0 },
+            VersionRange { min_major: 1, max_major: 2, max_minor: 5 },
+        )
+        .is_err());
+    }
+}

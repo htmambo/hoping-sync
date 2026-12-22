@@ -1,0 +1,10 @@
+[package]
+name = "hoping-sync-proto"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }

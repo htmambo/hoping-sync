@@ -1,29 +1,59 @@
 [workspace]
-members = ["agent"]
-default-members = ["."]
+members = [".", "agent", "crates/proto", "crates/core", "crates/net", "crates/server"]
+default-members = [".", "crates/server"]
 resolver = "2"
 
 [workspace.package]
 version = "0.4.1"
+edition = "2021"
+
+[workspace.dependencies]
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+glob = "0.3"
+prost = "0.13"
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+toml = "0.8"
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4"] }
 
 [package]
-name = "hoping-sync"
+name = "hoping-sync-client"
 version.workspace = true
+default-run = "hoping-sync-client"
 edition = "2021"
 build = "build.rs"
 
 [features]
-default = ["tauri/custom-protocol"]
-ui-smoke = []
+default = ["gui"]
+gui = [
+    "dep:tauri",
+    "dep:tauri-plugin-single-instance",
+    "dep:tauri-plugin-dialog",
+    "tauri/custom-protocol",
+]
+ui-smoke = ["gui"]
+
+[[bin]]
+name = "hoping-sync-client"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 hoping-sync-agent = { path = "agent" }
-serde = { version = "1", features = ["derive"] }
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-single-instance = "2"
+hoping-sync-core = { path = "crates/core" }
+hoping-sync-proto = { path = "crates/proto" }
+serde = { workspace = true }
+clap = { workspace = true }
+tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri-plugin-single-instance = { version = "2", optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
 rusqlite = { version = "0.38", features = ["bundled"] }
 sha2 = "0.11"
 walkdir = "2"
@@ -32,7 +62,6 @@ dunce = "1"
 unicode-normalization = "0.1"
 serde_json = "1"
 notify = "8"
-tauri-plugin-dialog = "2"
 tempfile = "3"
 
 [profile.dev]

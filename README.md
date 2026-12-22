@@ -2,6 +2,16 @@
 
 独立的 Tauri 2 + Rust 应用，不是飞牛官方客户端。前三个模式只补传新增文件；「双向同步」使用独立的任务和内容比较逻辑，支持本机目录之间或本机与可信 NAS 之间同步。不支持 FN Connect、按需占位或官方私有协议。
 
+## 分支上的组件命名与新引擎进度
+
+本分支（`feat/client-server-architecture`）正在引入自研客户端/服务端高速同步架构，包与可执行文件命名如下：
+
+- **项目 / 仓库**：`hoping-sync`。桌面应用 Tauri `identifier` 仍为 `local.hoping.sync`，已有任务数据库和窗口状态目录不变。
+- **客户端**：`hoping-sync-client`。默认构建 Tauri 桌面版（二进制 `target/debug/hoping-sync-client`）；加 `--no-default-features` 构建不含 WebKit/Tauri 的无头客户端（同样名为 `hoping-sync-client`，支持 `init`、`status`、`protocol-version` 子命令）。协议规范与实现进度见 [服务端同步协议](docs/SERVER_PROTOCOL.md)。
+- **服务端**：`hoping-sync-server`（`crates/server`）。提供 `init`、`space add/list`、`status` 和 `protocol-version` 子命令，初始化数据目录、配置文件和 Space 元数据库；网络同步会话在后续里程碑接入。
+- **共享库**：`hoping-sync-proto`（协议帧与消息）、`hoping-sync-core`（BLAKE3 哈希、区间续传、路径与合并规则、SQLite 存储）、`hoping-sync-net`（帧流传输）。
+- 现有 rsync + NAS Agent 同步链路保持原样可用；旧 NAS 监听进程仍叫 `hoping-sync-agent`。
+
 ## 配色与同步日志
 
 窗口右上角的「配色」默认跟随系统，也可选择亮色或暗色。应用会在本机记住选择。
@@ -171,10 +181,22 @@ Linux 上需 Rust、GTK3、WebKitGTK 4.1、AppIndicator 及对应构建依赖，
 cargo test --workspace --locked
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 cargo run --locked --features ui-smoke
-cargo build --locked
+cargo build --locked   # 构建 hoping-sync-client 桌面端与 hoping-sync-server
+
+# 无头客户端（不依赖 GTK/WebKit/Tauri）
+cargo build -p hoping-sync-client --no-default-features --locked
+target/debug/hoping-sync-client init --data-dir /tmp/hs-client
+target/debug/hoping-sync-client status --data-dir /tmp/hs-client --json
+
+# 服务端初始化与 Space 管理
+cargo run -p hoping-sync-server --locked -- --data-dir /tmp/hs-server init
+target/debug/hoping-sync-server --data-dir /tmp/hs-server space add --name docs --root /绝对/同步目录
+target/debug/hoping-sync-server --data-dir /tmp/hs-server status --json
 ```
 
-`ui-smoke` 是会自动操作临时目录并退出的自测版本。日常使用请运行普通版本 `target/debug/hoping-sync`。当前用户的菜单入口为 `~/.local/share/applications/hoping-sync.desktop`，普通版本安装在 `~/.local/bin/hoping-sync`。
+在 macOS 上运行测试时，若 `TMPDIR` 是 `/var/folders/...`（`/var` 为符号链接），既有目录真实路径检查会拒绝测试目录，可用 `TMPDIR="$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')"` 后运行测试。
+
+`ui-smoke` 是会自动操作临时目录并退出的自测版本。日常使用请运行普通版本 `target/debug/hoping-sync-client`。当前用户菜单入口仍使用 `local.hoping.sync` 应用标识；安装版 Linux 桌面包名与可执行文件名为 `hoping-sync-client`。
 
 ## 选型记录
 

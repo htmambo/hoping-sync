@@ -1,0 +1,201 @@
+use glob::Pattern;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use unicode_normalization::UnicodeNormalization;
+
+pub const RESERVED_PREFIX: &str = ".hoping-sync-";
+pub const MAX_RELATIVE_PATH_BYTES: usize = 4096;
+
+pub fn is_reserved(name: &str) -> bool {
+    matches!(name, "" | "." | "..")
+        || name
+            .get(..RESERVED_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(RESERVED_PREFIX))
+}
+
+pub fn is_windows_reserved(part: &str) -> bool {
+    if part.contains(['<', '>', '"', '|', '?', '*']) || part.ends_with(['.', ' ']) {
+        return true;
+    }
+    let stem = part.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    matches!(stem.as_str(), "AUX" | "PRN" | "NUL" | "CON")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+pub fn validate_relative_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.len() > MAX_RELATIVE_PATH_BYTES {
+        return Err(format!("路径为空或超过 {MAX_RELATIVE_PATH_BYTES} 字节上限"));
+    }
+    if path.starts_with('/') || path.ends_with('/') || path.contains(['\\', ':']) {
+        return Err(format!("路径包含非法分隔符或字符：{path}"));
+    }
+    for part in path.split('/') {
+        if part.is_empty()
+            || matches!(part, "." | "..")
+            || is_reserved(part)
+            || part.len() > 255
+            || part.chars().any(char::is_control)
+            || is_windows_reserved(part)
+        {
+            return Err(format!("非法或系统保留路径组件「{part}」：{path}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn path_norm(path: &str) -> String {
+    path.nfc().collect::<String>().to_lowercase()
+}
+
+pub fn conflict_name(
+    path: &str,
+    device: &str,
+    hash_hex: &str,
+    reserved: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    validate_relative_path(path)?;
+    let clean_device: String = device
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let device = if clean_device.is_empty() { "Client" } else { &clean_device };
+    let (parent, filename) = match path.rfind('/') {
+        Some(index) => (&path[..=index], &path[index + 1..]),
+        None => ("", path),
+    };
+    let (stem, extension) = match filename.rfind('.').filter(|&i| i > 0) {
+        Some(dot) if filename.len() - dot <= 32 => (&filename[..dot], &filename[dot..]),
+        _ => (filename, ""),
+    };
+    let short_hash = hash_hex.get(..hash_hex.len().min(10)).unwrap_or(hash_hex);
+    for number in 1u32.. {
+        let suffix = if number == 1 { String::new() } else { format!("-{number}") };
+        let label = format!("（冲突-{device}-{short_hash}{suffix}）{extension}");
+        let budget = 255usize.saturating_sub(label.len());
+        let trimmed = &stem[..stem.floor_char_boundary(budget)];
+        let candidate = format!("{parent}{trimmed}{label}");
+        if reserved.insert(candidate.clone()) {
+            return Ok(candidate);
+        }
+    }
+    Err("无法分配冲突文件名".into())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterRules {
+    pub dot_files: bool,
+    pub dot_dirs: bool,
+    pub system: bool,
+    pub temporary: bool,
+    pub empty: bool,
+    pub exclude: Vec<String>,
+}
+
+pub struct CompiledFilters {
+    rules: FilterRules,
+    patterns: Vec<Pattern>,
+}
+
+impl FilterRules {
+    pub fn compile(&self) -> Result<CompiledFilters, String> {
+        if self.exclude.len() > 100 {
+            return Err("自定义排除规则最多 100 条".into());
+        }
+        let mut patterns = Vec::new();
+        for text in &self.exclude {
+            if text.is_empty() || text.len() > 255 || text.contains(['/', '\\']) || text.chars().any(char::is_control) {
+                return Err(format!("排除规则格式无效：{text}"));
+            }
+            patterns.push(Pattern::new(text).map_err(|err| format!("无效排除规则 {text}：{err}"))?);
+        }
+        Ok(CompiledFilters { rules: self.clone(), patterns })
+    }
+}
+
+impl CompiledFilters {
+    pub fn excludes_path(&self, path: &str) -> bool {
+        let mut parts = path.rsplit('/');
+        let name = parts.next().unwrap_or_default();
+        (self.excludes(name, true) && self.excludes(name, false))
+            || parts.any(|part| self.excludes(part, true))
+    }
+
+    pub fn excludes(&self, name: &str, directory: bool) -> bool {
+        let rules = &self.rules;
+        let skip_dot = if directory { rules.dot_dirs } else { rules.dot_files };
+        if is_reserved(name) || (skip_dot && name.starts_with('.')) {
+            return true;
+        }
+        if rules.system {
+            let lower = name.to_ascii_lowercase();
+            if name.starts_with("._")
+                || matches!(
+                    lower.as_str(),
+                    ".ds_store"
+                        | ".appledouble"
+                        | ".spotlight-v100"
+                        | ".trashes"
+                        | ".fseventsd"
+                        | "thumbs.db"
+                        | "desktop.ini"
+                        | "icon\r"
+                        | "$recycle.bin"
+                        | "system volume information"
+                )
+            {
+                return true;
+            }
+        }
+        if rules.temporary && !directory {
+            let lower = name.to_ascii_lowercase();
+            if name.starts_with("~$")
+                || name.starts_with(".~lock.")
+                || name.ends_with('~')
+                || [".swp", ".swo", ".swn", ".swm", ".tmp"].iter().any(|ext| lower.ends_with(ext))
+            {
+                return true;
+            }
+        }
+        self.patterns.iter().any(|rule| rule.matches(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_traversal_hidden_internal_and_windows_names() {
+        for bad in ["", "/a", "a/", "../a", "a/./b", "a\\b", "a:b", ".hoping-sync-stage/x", "con", "COM1.txt", "aux.txt", "a. ", "a\0b"] {
+            assert!(validate_relative_path(bad).is_err(), "should reject {bad:?}");
+        }
+        for good in ["目录/文 件.txt", ".config/env", "a（冲突-pc-0123456789）.txt", "normal-file.zip"] {
+            assert!(validate_relative_path(good).is_ok(), "should allow {good}");
+        }
+    }
+
+    #[test]
+    fn conflict_names_avoid_collisions_and_normalize_paths() {
+        let mut reserved = BTreeSet::new();
+        let first = conflict_name("dir/a.txt", "pc-1", "0123456789abcdef", &mut reserved).unwrap();
+        let second = conflict_name("dir/a.txt", "pc-1", "0123456789abcdef", &mut reserved).unwrap();
+        assert_ne!(first, second);
+        assert!(first.starts_with("dir/") && first.ends_with(".txt"));
+        assert_eq!(path_norm("A/é"), path_norm("a/\u{e9}"));
+    }
+
+    #[test]
+    fn filters_cover_dot_system_temp_and_globs() {
+        let rules = FilterRules { dot_files: true, dot_dirs: true, system: true, temporary: true, empty: false, exclude: vec!["*.bak".into()] }.compile().unwrap();
+        assert!(rules.excludes(".hidden", false));
+        assert!(rules.excludes(".DS_Store", false));
+        assert!(rules.excludes("a.swp", false));
+        assert!(rules.excludes("x.bak", false));
+        assert!(!rules.excludes("normal.txt", false));
+        assert!(rules.excludes_path(".hoping-sync-trash/a"));
+    }
+}

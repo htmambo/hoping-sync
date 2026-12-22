@@ -1,0 +1,964 @@
+use crate::hash::{digest_from_slice, Digest};
+use crate::merge::{decide_server_op, ClientIntent, EntryState, FileMeta, ServerDecision};
+use crate::range::RangeSet;
+use crate::rules::{path_norm, validate_relative_path};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SERVER_SCHEMA_VERSION: i32 = 1;
+
+pub const KIND_FILE: i32 = 1;
+pub const KIND_DIR: i32 = 2;
+pub const KIND_DELETED: i32 = 3;
+
+pub const EVENT_UPSERT_FILE: u32 = 1;
+pub const EVENT_UPSERT_DIR: u32 = 2;
+pub const EVENT_DELETE: u32 = 3;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS spaces (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    root_path TEXT NOT NULL,
+    root_dev INTEGER NOT NULL,
+    root_ino INTEGER NOT NULL,
+    filter_json TEXT NOT NULL,
+    filter_version INTEGER NOT NULL DEFAULT 1,
+    delete_propagation INTEGER NOT NULL DEFAULT 0,
+    head_rev INTEGER NOT NULL DEFAULT 0,
+    tombstone_ttl_secs INTEGER NOT NULL DEFAULT 2592000
+);
+CREATE TABLE IF NOT EXISTS clients (
+    id TEXT PRIMARY KEY,
+    cert_fingerprint TEXT NOT NULL UNIQUE,
+    device_name TEXT NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS client_acl (
+    space_id INTEGER NOT NULL REFERENCES spaces(id),
+    client_id TEXT NOT NULL REFERENCES clients(id),
+    can_read INTEGER NOT NULL DEFAULT 1,
+    can_write INTEGER NOT NULL DEFAULT 1,
+    can_delete INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (space_id, client_id)
+);
+CREATE TABLE IF NOT EXISTS entries (
+    space_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    path_norm TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    content_hash BLOB,
+    entry_rev INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (space_id, path)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS entries_live_norm
+    ON entries(space_id, path_norm) WHERE kind != 3;
+CREATE TABLE IF NOT EXISTS changes (
+    space_id INTEGER NOT NULL,
+    rev INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    content_hash BLOB,
+    origin_client TEXT,
+    filter_version INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (space_id, rev)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS client_cursors (
+    space_id INTEGER NOT NULL,
+    client_id TEXT NOT NULL,
+    ack_rev INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY (space_id, client_id)
+);
+CREATE TABLE IF NOT EXISTS ingest_sessions (
+    transfer_id TEXT PRIMARY KEY,
+    space_id INTEGER NOT NULL,
+    target_path TEXT NOT NULL,
+    expected_size INTEGER NOT NULL,
+    expected_hash BLOB NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    temp_path TEXT NOT NULL,
+    received_bytes INTEGER NOT NULL DEFAULT 0,
+    state INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ingest_ranges (
+    transfer_id TEXT NOT NULL REFERENCES ingest_sessions(transfer_id),
+    start INTEGER NOT NULL,
+    end INTEGER NOT NULL,
+    PRIMARY KEY (transfer_id, start)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ingest_chunks (
+    transfer_id TEXT NOT NULL REFERENCES ingest_sessions(transfer_id),
+    idx INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    leaf_hash BLOB NOT NULL,
+    PRIMARY KEY (transfer_id, idx)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS pending_ops (
+    op_id TEXT PRIMARY KEY,
+    space_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    temp_path TEXT,
+    expected_hash BLOB,
+    new_hash BLOB,
+    new_size INTEGER,
+    new_mtime_ns INTEGER,
+    state INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS processed_ops (
+    client_id TEXT NOT NULL,
+    op_id TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (client_id, op_id)
+) WITHOUT ROWID;
+"#;
+
+fn now_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+fn to_i64(value: u64) -> Result<i64, String> {
+    i64::try_from(value).map_err(|_| "整数超出 SQLite INTEGER 范围".into())
+}
+
+fn from_i64(value: i64) -> Result<u64, String> {
+    u64::try_from(value).map_err(|_| "数据库包含负数尺寸或偏移".into())
+}
+
+fn blob_opt(hash: Option<Digest>) -> Option<Vec<u8>> {
+    hash.map(|h| h.to_vec())
+}
+
+fn digest_opt(value: Option<Vec<u8>>) -> Result<Option<Digest>, String> {
+    value.map(|v| digest_from_slice(&v)).transpose()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpaceRecord {
+    pub id: i64,
+    pub name: String,
+    pub root_path: String,
+    pub root_dev: i64,
+    pub root_ino: i64,
+    pub filter_json: String,
+    pub filter_version: u32,
+    pub delete_propagation: bool,
+    pub head_rev: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntryRecord {
+    pub path: String,
+    pub kind: i32,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub content_hash: Option<Digest>,
+    pub entry_rev: i64,
+}
+
+impl EntryRecord {
+    pub fn state(&self) -> Result<EntryState, String> {
+        match self.kind {
+            KIND_FILE => Ok(EntryState::File(FileMeta {
+                size: from_i64(self.size)?,
+                mtime_ns: self.mtime_ns,
+                hash: self.content_hash.ok_or_else(|| format!("文件缺少摘要：{}", self.path))?,
+            })),
+            KIND_DIR => Ok(EntryState::Dir),
+            KIND_DELETED => Ok(EntryState::Tombstone),
+            other => Err(format!("未知条目类型 {other}")),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ClientChangeInput {
+    pub op_id: String,
+    pub path: String,
+    pub base_kind: u32,
+    pub base_size: u64,
+    pub base_hash: Option<Digest>,
+    pub intent: ClientIntent,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntryValue {
+    pub kind: i32,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub hash: Option<Digest>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PlannedKind {
+    PutEntry { value: EntryValue, event_kind: u32 },
+    Noop { outcome: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct PlannedOp {
+    pub op_id: String,
+    pub path: String,
+    pub expected_entry_rev: Option<i64>,
+    pub kind: PlannedKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpResult {
+    pub op_id: String,
+    pub outcome: String,
+    pub entry_rev: i64,
+    pub detail_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommitOutcome {
+    pub head_rev: i64,
+    pub results: Vec<OpResult>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeRecord {
+    pub rev: i64,
+    pub path: String,
+    pub event_kind: u32,
+    pub entry: EntryRecord,
+}
+
+#[derive(Clone, Debug)]
+pub struct IngestSpec {
+    pub transfer_id: String,
+    pub space_id: i64,
+    pub target_path: String,
+    pub expected_size: u64,
+    pub expected_hash: Digest,
+    pub mtime_ns: i64,
+    pub temp_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingOpRecord {
+    pub op_id: String,
+    pub space_id: i64,
+    pub kind: String,
+    pub path: String,
+    pub temp_path: Option<String>,
+    pub state: i32,
+}
+
+pub struct ServerStore {
+    conn: Connection,
+}
+
+impl ServerStore {
+    pub fn open(path: &Path, strict_sync: bool) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(|err| err.to_string())?;
+        Self::init(conn, strict_sync)
+    }
+
+    pub fn open_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|err| err.to_string())?;
+        Self::init(conn, true)
+    }
+
+    fn init(conn: Connection, strict_sync: bool) -> Result<Self, String> {
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL;\nPRAGMA synchronous={};\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;\n",
+            if strict_sync { "FULL" } else { "NORMAL" }
+        ))
+        .map_err(|err| err.to_string())?;
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(|err| err.to_string())?;
+        if version > SERVER_SCHEMA_VERSION {
+            return Err(format!("服务端数据库版本 {version} 高于程序支持版本 {SERVER_SCHEMA_VERSION}"));
+        }
+        conn.execute_batch(SCHEMA_SQL).map_err(|err| err.to_string())?;
+        conn.execute_batch(&format!("PRAGMA user_version={SERVER_SCHEMA_VERSION};"))
+            .map_err(|err| err.to_string())?;
+        Ok(Self { conn })
+    }
+
+    pub fn create_space(
+        &mut self,
+        name: &str,
+        root_path: &str,
+        root_dev: i64,
+        root_ino: i64,
+        filter_json: &str,
+        delete_propagation: bool,
+    ) -> Result<i64, String> {
+        if name.trim().is_empty() || name.contains(['/', '\0']) {
+            return Err("Space 名称不能为空且不能包含 '/'".into());
+        }
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        tx.execute(
+            "INSERT INTO spaces(name, root_path, root_dev, root_ino, filter_json, delete_propagation) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![name, root_path, root_dev, root_ino, filter_json, delete_propagation],
+        )
+        .map_err(|err| format!("创建 Space 失败：{err}"))?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(id)
+    }
+
+    fn map_space(row: &rusqlite::Row<'_>) -> rusqlite::Result<SpaceRecord> {
+        let filter_version: i64 = row.get(6)?;
+        Ok(SpaceRecord {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            root_path: row.get(2)?,
+            root_dev: row.get(3)?,
+            root_ino: row.get(4)?,
+            filter_json: row.get(5)?,
+            filter_version: filter_version as u32,
+            delete_propagation: row.get::<_, i64>(7)? != 0,
+            head_rev: row.get(8)?,
+        })
+    }
+
+    pub fn space_by_id(&self, id: i64) -> Result<Option<SpaceRecord>, String> {
+        self.conn
+            .query_row(
+                "SELECT id,name,root_path,root_dev,root_ino,filter_json,filter_version,delete_propagation,head_rev FROM spaces WHERE id=?1",
+                params![id],
+                Self::map_space,
+            )
+            .optional()
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn space_by_name(&self, name: &str) -> Result<Option<SpaceRecord>, String> {
+        self.conn
+            .query_row(
+                "SELECT id,name,root_path,root_dev,root_ino,filter_json,filter_version,delete_propagation,head_rev FROM spaces WHERE name=?1",
+                params![name],
+                Self::map_space,
+            )
+            .optional()
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn list_spaces(&self) -> Result<Vec<SpaceRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,name,root_path,root_dev,root_ino,filter_json,filter_version,delete_propagation,head_rev FROM spaces ORDER BY id")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt.query_map([], Self::map_space).map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
+    }
+
+    pub fn register_client(&mut self, id: &str, fingerprint: &str, device_name: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO clients(id, cert_fingerprint, device_name, created_at) VALUES(?1,?2,?3,?4)",
+                params![id, fingerprint, device_name, now_secs()],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub fn client_count(&self) -> Result<i64, String> {
+        self.conn
+            .query_row("SELECT count(*) FROM clients WHERE disabled=0", [], |row| row.get(0))
+            .map_err(|err| err.to_string())
+    }
+
+    fn current_entry(db: &Connection, space_id: i64, path: &str) -> Result<Option<EntryRecord>, String> {
+        db.query_row(
+            "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND path=?2",
+            params![space_id, path],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|err| err.to_string())?
+        .map(|(path, kind, size, mtime_ns, hash, entry_rev)| {
+            Ok(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev })
+        })
+        .transpose()
+    }
+
+    fn entry_rev_at(db: &Connection, space_id: i64, path: &str) -> Result<Option<i64>, String> {
+        db.query_row(
+            "SELECT entry_rev FROM entries WHERE space_id=?1 AND path=?2",
+            params![space_id, path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| err.to_string())
+    }
+
+    pub fn entry_at(&self, space_id: i64, path: &str) -> Result<Option<EntryRecord>, String> {
+        Self::current_entry(&self.conn, space_id, path)
+    }
+
+    pub fn entries_for_space(&self, space_id: i64, include_deleted: bool) -> Result<Vec<EntryRecord>, String> {
+        let sql = if include_deleted {
+            "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 ORDER BY path"
+        } else {
+            "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 ORDER BY path"
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![space_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        rows.map(|row| {
+            let (path, kind, size, mtime_ns, hash, entry_rev) = row.map_err(|err| err.to_string())?;
+            Ok(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev })
+        })
+        .collect()
+    }
+
+    fn base_state(input: &ClientChangeInput) -> Result<EntryState, String> {
+        match input.base_kind {
+            0 => Ok(EntryState::Absent),
+            1 => Ok(EntryState::File(FileMeta {
+                size: input.base_size,
+                mtime_ns: 0,
+                hash: input.base_hash.ok_or_else(|| "base_kind 为文件时缺少 base_hash".to_string())?,
+            })),
+            2 => Ok(EntryState::Dir),
+            3 => Ok(EntryState::Tombstone),
+            other => Err(format!("未知 base_kind {other}")),
+        }
+    }
+
+    pub fn plan_client_batch(
+        &self,
+        space_id: i64,
+        filter_version: u32,
+        device: &str,
+        ops: &[ClientChangeInput],
+    ) -> Result<Vec<PlannedOp>, String> {
+        let space = self.space_by_id(space_id)?.ok_or("Space 不存在")?;
+        if space.filter_version != filter_version {
+            return Err(format!("过滤规则版本不一致（客户端 {filter_version}，服务端 {}）", space.filter_version));
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM entries WHERE space_id=?1 AND kind != 3")
+            .map_err(|err| err.to_string())?;
+        let mut reserved: BTreeSet<String> = stmt
+            .query_map(params![space_id], |row| row.get::<_, String>(0))
+            .map_err(|err| err.to_string())?
+            .collect::<Result<BTreeSet<_>, _>>()
+            .map_err(|err| err.to_string())?;
+        drop(stmt);
+
+        let mut planned = Vec::with_capacity(ops.len());
+        for input in ops {
+            validate_relative_path(&input.path)?;
+            if input.op_id.trim().is_empty() {
+                return Err("op_id 不能为空".into());
+            }
+            let current = Self::current_entry(&self.conn, space_id, &input.path)?;
+            let expected_entry_rev = current.as_ref().map(|entry| entry.entry_rev);
+            let base = Self::base_state(input)?;
+            let server_state = match &current {
+                Some(entry) => entry.state()?,
+                None => EntryState::Absent,
+            };
+            let decision = decide_server_op(
+                &input.path,
+                &base,
+                &server_state,
+                &input.intent,
+                device,
+                space.delete_propagation,
+                &mut reserved,
+            )?;
+            if matches!(input.intent, ClientIntent::Put(_) | ClientIntent::Mkdir) {
+                reserved.insert(input.path.clone());
+            }
+            let kind = match (decision, &input.intent) {
+                (ServerDecision::Apply, ClientIntent::Put(meta)) => PlannedKind::PutEntry {
+                    value: EntryValue { kind: KIND_FILE, size: meta.size, mtime_ns: meta.mtime_ns, hash: Some(meta.hash) },
+                    event_kind: EVENT_UPSERT_FILE,
+                },
+                (ServerDecision::Apply, ClientIntent::Mkdir) => PlannedKind::PutEntry {
+                    value: EntryValue { kind: KIND_DIR, size: 0, mtime_ns: 0, hash: None },
+                    event_kind: EVENT_UPSERT_DIR,
+                },
+                (ServerDecision::Apply, ClientIntent::Remove) => {
+                    let old = current.as_ref();
+                    PlannedKind::PutEntry {
+                        value: EntryValue {
+                            kind: KIND_DELETED,
+                            size: old.map_or(0, |e| e.size).max(0) as u64,
+                            mtime_ns: old.map_or(0, |e| e.mtime_ns),
+                            hash: old.and_then(|e| e.content_hash),
+                        },
+                        event_kind: EVENT_DELETE,
+                    }
+                }
+                (ServerDecision::SaveAsConflict { conflict_path }, ClientIntent::Put(meta)) => {
+                    let conflict_rev = Self::entry_rev_at(&self.conn, space_id, &conflict_path)?;
+                    planned.push(PlannedOp {
+                        op_id: input.op_id.clone(),
+                        path: conflict_path.clone(),
+                        expected_entry_rev: conflict_rev,
+                        kind: PlannedKind::PutEntry {
+                            value: EntryValue { kind: KIND_FILE, size: meta.size, mtime_ns: meta.mtime_ns, hash: Some(meta.hash) },
+                            event_kind: EVENT_UPSERT_FILE,
+                        },
+                    });
+                    continue;
+                }
+                (ServerDecision::AlreadyConverged, _) => PlannedKind::Noop { outcome: "already_converged".into() },
+                (ServerDecision::RejectAndPullServer, _) => PlannedKind::Noop { outcome: "pull_server".into() },
+                (ServerDecision::RejectPathTypeConflict, _) => PlannedKind::Noop { outcome: "path_type_conflict".into() },
+                (ServerDecision::SaveAsConflict { .. }, _) => return Err("非文件内容产生了冲突路径决策".into()),
+            };
+            planned.push(PlannedOp { op_id: input.op_id.clone(), path: input.path.clone(), expected_entry_rev, kind });
+        }
+        Ok(planned)
+    }
+
+    pub fn commit_planned(
+        &mut self,
+        space_id: i64,
+        client_id: &str,
+        filter_version: u32,
+        planned: &[PlannedOp],
+    ) -> Result<CommitOutcome, String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let outcome = Self::commit_planned_in_tx(&tx, space_id, client_id, filter_version, planned)?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(outcome)
+    }
+
+    fn commit_planned_in_tx(
+        tx: &Transaction<'_>,
+        space_id: i64,
+        client_id: &str,
+        filter_version: u32,
+        planned: &[PlannedOp],
+    ) -> Result<CommitOutcome, String> {
+        let (mut head_rev, db_filter_version): (i64, i64) = tx
+            .query_row(
+                "SELECT head_rev, filter_version FROM spaces WHERE id=?1",
+                params![space_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|err| err.to_string())?;
+        if db_filter_version as u32 != filter_version {
+            return Err("提交时过滤版本已变化，请重新规划".into());
+        }
+        let mut results = Vec::with_capacity(planned.len());
+        let mut mutated = false;
+        for item in planned {
+            let cached: Option<String> = tx
+                .query_row(
+                    "SELECT result_json FROM processed_ops WHERE client_id=?1 AND op_id=?2",
+                    params![client_id, item.op_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| err.to_string())?;
+            if let Some(json) = cached {
+                let result: OpResult = serde_json::from_str(&json).map_err(|err| err.to_string())?;
+                results.push(result);
+                continue;
+            }
+
+            let (result, insert_entry): (OpResult, Option<(&EntryValue, u32)>) = match &item.kind {
+                PlannedKind::Noop { outcome } => (
+                    OpResult { op_id: item.op_id.clone(), outcome: outcome.clone(), entry_rev: 0, detail_path: item.path.clone() },
+                    None,
+                ),
+                PlannedKind::PutEntry { value, event_kind } => {
+                    let current_rev = Self::entry_rev_at(tx, space_id, &item.path)?;
+                    if current_rev != item.expected_entry_rev {
+                        return Err(format!("路径在规划后已变化，批次回滚重试：{}", item.path));
+                    }
+                    head_rev += 1;
+                    (entry_result(&item.op_id, value.kind, head_rev, &item.path), Some((value, *event_kind)))
+                }
+            };
+
+            if let Some((value, event_kind)) = insert_entry {
+                let size_i64 = to_i64(value.size)?;
+                tx.execute(
+                    "INSERT INTO entries(space_id,path,path_norm,kind,size,mtime_ns,content_hash,entry_rev,updated_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                     ON CONFLICT(space_id,path) DO UPDATE SET
+                       path_norm=excluded.path_norm, kind=excluded.kind, size=excluded.size,
+                       mtime_ns=excluded.mtime_ns, content_hash=excluded.content_hash,
+                       entry_rev=excluded.entry_rev, updated_at=excluded.updated_at",
+                    params![
+                        space_id,
+                        item.path,
+                        path_norm(&item.path),
+                        value.kind,
+                        size_i64,
+                        value.mtime_ns,
+                        blob_opt(value.hash),
+                        result.entry_rev,
+                        now_secs(),
+                    ],
+                )
+                .map_err(|err| format!("写入 entries 失败：{err}"))?;
+                tx.execute(
+                    "INSERT INTO changes(space_id,rev,path,kind,size,mtime_ns,content_hash,origin_client,filter_version,created_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![
+                        space_id,
+                        result.entry_rev,
+                        item.path,
+                        event_kind,
+                        size_i64,
+                        value.mtime_ns,
+                        blob_opt(value.hash),
+                        client_id,
+                        filter_version,
+                        now_secs(),
+                    ],
+                )
+                .map_err(|err| format!("写入 changes 失败：{err}"))?;
+                mutated = true;
+            }
+
+            tx.execute(
+                "INSERT INTO processed_ops(client_id,op_id,result_json,created_at) VALUES(?1,?2,?3,?4)",
+                params![client_id, item.op_id, serde_json::to_string(&result).map_err(|err| err.to_string())?, now_secs()],
+            )
+            .map_err(|err| err.to_string())?;
+            results.push(result);
+        }
+        if mutated {
+            tx.execute("UPDATE spaces SET head_rev=?2 WHERE id=?1", params![space_id, head_rev]).map_err(|err| err.to_string())?;
+        }
+        Ok(CommitOutcome { head_rev, results })
+    }
+
+    pub fn changes_since(&self, space_id: i64, after_rev: i64, limit: usize) -> Result<Vec<ChangeRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT rev,path,kind,size,mtime_ns,content_hash FROM changes WHERE space_id=?1 AND rev>?2 ORDER BY rev LIMIT ?3")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![space_id, after_rev, limit as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        rows.map(|row| {
+            let (rev, path, event_kind, size, mtime_ns, hash) = row.map_err(|err| err.to_string())?;
+            let kind = match event_kind {
+                EVENT_DELETE => KIND_DELETED,
+                EVENT_UPSERT_DIR => KIND_DIR,
+                _ => KIND_FILE,
+            };
+            Ok(ChangeRecord {
+                rev,
+                path: path.clone(),
+                event_kind,
+                entry: EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev: rev },
+            })
+        })
+        .collect()
+    }
+
+    pub fn open_ingest(&mut self, spec: &IngestSpec) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO ingest_sessions(transfer_id,space_id,target_path,expected_size,expected_hash,mtime_ns,temp_path,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(transfer_id) DO NOTHING",
+                params![
+                    spec.transfer_id,
+                    spec.space_id,
+                    spec.target_path,
+                    to_i64(spec.expected_size)?,
+                    spec.expected_hash.as_slice(),
+                    spec.mtime_ns,
+                    spec.temp_path,
+                    now_secs(),
+                ],
+            )
+            .map_err(|err| err.to_string())?;
+        let (size, hash): (i64, Vec<u8>) = self
+            .conn
+            .query_row(
+                "SELECT expected_size, expected_hash FROM ingest_sessions WHERE transfer_id=?1",
+                params![spec.transfer_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|err| err.to_string())?;
+        if from_i64(size)? != spec.expected_size || digest_from_slice(&hash)? != spec.expected_hash {
+            return Err("同一 transfer_id 对应了不同的文件大小或摘要".into());
+        }
+        Ok(())
+    }
+
+    pub fn record_ingest_range(&mut self, transfer_id: &str, start: u64, end: u64) -> Result<(), String> {
+        if start >= end {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let exists: bool = tx
+            .query_row("SELECT 1 FROM ingest_sessions WHERE transfer_id=?1", params![transfer_id], |_| Ok(()))
+            .optional()
+            .map_err(|err| err.to_string())?
+            .is_some();
+        if !exists {
+            return Err("上传会话不存在".into());
+        }
+        let mut min_s = start;
+        let mut max_e = end;
+        {
+            let mut stmt = tx
+                .prepare("SELECT start,end FROM ingest_ranges WHERE transfer_id=?1 AND end>=?2 AND start<=?3")
+                .map_err(|err| err.to_string())?;
+            let rows = stmt
+                .query_map(params![transfer_id, to_i64(start)?, to_i64(end)?], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(|err| err.to_string())?;
+            for row in rows {
+                let (s, e) = row.map_err(|err| err.to_string())?;
+                min_s = min_s.min(from_i64(s)?);
+                max_e = max_e.max(from_i64(e)?);
+            }
+        }
+        tx.execute(
+            "DELETE FROM ingest_ranges WHERE transfer_id=?1 AND end>=?2 AND start<=?3",
+            params![transfer_id, to_i64(min_s)?, to_i64(max_e)?],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.execute(
+            "INSERT INTO ingest_ranges(transfer_id,start,end) VALUES(?1,?2,?3)",
+            params![transfer_id, to_i64(min_s)?, to_i64(max_e)?],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.execute(
+            "UPDATE ingest_sessions SET received_bytes=(SELECT coalesce(sum(end-start),0) FROM ingest_ranges WHERE transfer_id=?1), updated_at=?2 WHERE transfer_id=?1",
+            params![transfer_id, now_secs()],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn missing_ingest_ranges(&self, transfer_id: &str) -> Result<Vec<(u64, u64)>, String> {
+        let size: i64 = self
+            .conn
+            .query_row(
+                "SELECT expected_size FROM ingest_sessions WHERE transfer_id=?1",
+                params![transfer_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| err.to_string())?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT start,end FROM ingest_ranges WHERE transfer_id=?1 ORDER BY start")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![transfer_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|err| err.to_string())?;
+        let mut ranges = Vec::new();
+        for row in rows {
+            let (s, e) = row.map_err(|err| err.to_string())?;
+            ranges.push((from_i64(s)?, from_i64(e)?));
+        }
+        Ok(RangeSet::from_ranges(ranges).missing_ranges(from_i64(size)?))
+    }
+
+    pub fn cleanup_ingest(&mut self, transfer_id: &str) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        tx.execute("DELETE FROM ingest_ranges WHERE transfer_id=?1", params![transfer_id]).map_err(|err| err.to_string())?;
+        tx.execute("DELETE FROM ingest_chunks WHERE transfer_id=?1", params![transfer_id]).map_err(|err| err.to_string())?;
+        tx.execute("DELETE FROM ingest_sessions WHERE transfer_id=?1", params![transfer_id]).map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn insert_pending_op(&self, op: &PendingOpRecord) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO pending_ops(op_id,space_id,kind,path,temp_path,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![op.op_id, op.space_id, op.kind, op.path, op.temp_path, op.state, now_secs()],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_pending_op_state(&self, op_id: &str, state: i32) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE pending_ops SET state=?2 WHERE op_id=?1", params![op_id, state])
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub fn pending_ops(&self) -> Result<Vec<PendingOpRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT op_id,space_id,kind,path,temp_path,state FROM pending_ops ORDER BY created_at,op_id")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(PendingOpRecord {
+                    op_id: row.get(0)?,
+                    space_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    path: row.get(3)?,
+                    temp_path: row.get(4)?,
+                    state: row.get(5)?,
+                })
+            })
+            .map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
+    }
+
+    pub fn delete_pending_op(&self, op_id: &str) -> Result<(), String> {
+        self.conn.execute("DELETE FROM pending_ops WHERE op_id=?1", params![op_id]).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+}
+
+fn entry_result(op_id: &str, kind: i32, rev: i64, path: &str) -> OpResult {
+    let outcome = if kind == KIND_DELETED { "deleted" } else { "committed" };
+    OpResult { op_id: op_id.to_string(), outcome: outcome.into(), entry_rev: rev, detail_path: path.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_op(id: &str, path: &str, hash_id: u8, base: Option<(u64, u8)>) -> ClientChangeInput {
+        let (base_size, base_hash) = match base {
+            Some((size, h)) => (size, Some([h; 32])),
+            None => (0, None),
+        };
+        ClientChangeInput {
+            op_id: id.into(),
+            path: path.into(),
+            base_kind: if base.is_some() { 1 } else { 0 },
+            base_size,
+            base_hash,
+            intent: ClientIntent::Put(FileMeta { size: 100, mtime_ns: 1234, hash: [hash_id; 32] }),
+        }
+    }
+
+    #[test]
+    fn commits_deltas_assigns_contiguous_revs_and_replays_idempotently() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        let ops = vec![put_op("op1", "a.txt", 1, None), put_op("op2", "b.txt", 2, None)];
+        let planned = store.plan_client_batch(space_id, 1, "pc-a", &ops).unwrap();
+        let first = store.commit_planned(space_id, "client-a", 1, &planned).unwrap();
+        assert_eq!(first.head_rev, 2);
+        assert_eq!(first.results[0].entry_rev, 1);
+        assert_eq!(first.results[1].entry_rev, 2);
+
+        // Exact retry returns cached results without allocating new revisions.
+        let replay = store.commit_planned(space_id, "client-a", 1, &planned).unwrap();
+        assert_eq!(replay, first);
+        assert_eq!(store.space_by_id(space_id).unwrap().unwrap().head_rev, 2);
+        assert_eq!(store.changes_since(space_id, 0, 100).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn stale_cas_batch_rolls_back_entirely() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        let seed = store.plan_client_batch(space_id, 1, "pc-a", &[put_op("seed", "a.txt", 1, None)]).unwrap();
+        store.commit_planned(space_id, "client-a", 1, &seed).unwrap();
+
+        let base = Some((100u64, 1u8));
+        let client_a = store.plan_client_batch(space_id, 1, "pc-a", &[put_op("a1", "a.txt", 2, base)]).unwrap();
+        let client_b = store.plan_client_batch(space_id, 1, "pc-b", &[put_op("b1", "a.txt", 3, base), put_op("b2", "new.txt", 4, None)]).unwrap();
+        store.commit_planned(space_id, "client-a", 1, &client_a).unwrap();
+        assert!(store.commit_planned(space_id, "client-b", 1, &client_b).is_err());
+
+        // client-b's independent new.txt in the rolled-back batch must not be partially committed.
+        assert!(store.entry_at(space_id, "new.txt").unwrap().is_none());
+        assert_eq!(store.space_by_id(space_id).unwrap().unwrap().head_rev, 2);
+        // Re-planning sees fresh state and produces a conflict copy for b's divergent write.
+        let replanned = store.plan_client_batch(space_id, 1, "pc-b", &[put_op("b1", "a.txt", 3, base)]).unwrap();
+        assert!(matches!(replanned[0].kind, PlannedKind::PutEntry { ref value, .. } if value.hash == Some([3; 32]) && replanned[0].path != "a.txt"));
+    }
+
+    #[test]
+    fn norm_collision_rolls_back_instead_of_merging_case_variants() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        let ops = vec![put_op("1", "Readme.md", 1, None), put_op("2", "README.md", 2, None)];
+        let planned = store.plan_client_batch(space_id, 1, "pc-a", &ops).unwrap();
+        assert!(store.commit_planned(space_id, "client-a", 1, &planned).is_err());
+        assert_eq!(store.entries_for_space(space_id, false).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn ingest_ranges_merge_incrementally_and_report_missing_bytes() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let spec = IngestSpec {
+            transfer_id: "t1".into(),
+            space_id: 1,
+            target_path: "big.bin".into(),
+            expected_size: 1000,
+            expected_hash: [9; 32],
+            mtime_ns: 1,
+            temp_path: "/tmp/big.part".into(),
+        };
+        store.open_ingest(&spec).unwrap();
+        store.record_ingest_range("t1", 0, 100).unwrap();
+        store.record_ingest_range("t1", 200, 300).unwrap();
+        store.record_ingest_range("t1", 100, 200).unwrap();
+        store.record_ingest_range("t1", 500, 600).unwrap();
+        store.record_ingest_range("t1", 600, 700).unwrap();
+        assert_eq!(store.missing_ingest_ranges("t1").unwrap(), vec![(300, 500), (700, 1000)]);
+        store.cleanup_ingest("t1").unwrap();
+        assert!(store.missing_ingest_ranges("t1").is_err());
+    }
+
+    #[test]
+    fn pending_ops_lifecycle_roundtrip() {
+        let store = ServerStore::open_memory().unwrap();
+        store.insert_pending_op(&PendingOpRecord {
+            op_id: "p1".into(), space_id: 1, kind: "commit_ingest".into(), path: "a".into(), temp_path: Some("/tmp/a".into()), state: 0,
+        }).unwrap();
+        assert_eq!(store.pending_ops().unwrap().len(), 1);
+        store.set_pending_op_state("p1", 1).unwrap();
+        assert_eq!(store.pending_ops().unwrap()[0].state, 1);
+        store.delete_pending_op("p1").unwrap();
+        assert!(store.pending_ops().unwrap().is_empty());
+    }
+}

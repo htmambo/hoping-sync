@@ -1,0 +1,10 @@
+[package]
+name = "hoping-sync-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+hoping-sync-proto = { path = "../proto" }
+prost = { workspace = true }
+tokio = { workspace = true }

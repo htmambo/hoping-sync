@@ -4,6 +4,6 @@ Name=多端同步
 Comment={{long_description}}
 Exec={{exec}}{{exec_arg}}
 Icon={{icon}}
-StartupWMClass=hoping-sync
+StartupWMClass=hoping-sync-client
 Terminal=false
 Categories=Utility;
