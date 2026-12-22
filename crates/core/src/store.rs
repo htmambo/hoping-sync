@@ -117,6 +117,14 @@ CREATE TABLE IF NOT EXISTS pending_ops (
     new_size INTEGER,
     new_mtime_ns INTEGER,
     state INTEGER NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS client_tokens (
+    token_hash BLOB PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    space_id INTEGER NOT NULL,
+    device_name TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS processed_ops (
@@ -196,7 +204,7 @@ pub struct ClientChangeInput {
     pub intent: ClientIntent,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EntryValue {
     pub kind: i32,
     pub size: u64,
@@ -204,15 +212,18 @@ pub struct EntryValue {
     pub hash: Option<Digest>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum PlannedKind {
     PutEntry { value: EntryValue, event_kind: u32 },
     Noop { outcome: String },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlannedOp {
     pub op_id: String,
+    /// Original client request path (before conflict renaming).
+    pub request_path: String,
+    /// Target path written in this space.
     pub path: String,
     pub expected_entry_rev: Option<i64>,
     pub kind: PlannedKind,
@@ -238,6 +249,8 @@ pub struct ChangeRecord {
     pub path: String,
     pub event_kind: u32,
     pub entry: EntryRecord,
+    pub origin_client: String,
+    pub filter_version: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -289,6 +302,15 @@ impl ServerStore {
             return Err(format!("服务端数据库版本 {version} 高于程序支持版本 {SERVER_SCHEMA_VERSION}"));
         }
         conn.execute_batch(SCHEMA_SQL).map_err(|err| err.to_string())?;
+        let has_payload: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(pending_ops)").map_err(|err| err.to_string())?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(|err| err.to_string())?
+                .collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?;
+            names.iter().any(|n| n == "payload_json")
+        };
+        if !has_payload {
+            conn.execute("ALTER TABLE pending_ops ADD COLUMN payload_json TEXT NOT NULL DEFAULT ''", []).map_err(|err| err.to_string())?;
+        }
         conn.execute_batch(&format!("PRAGMA user_version={SERVER_SCHEMA_VERSION};"))
             .map_err(|err| err.to_string())?;
         Ok(Self { conn })
@@ -528,6 +550,7 @@ impl ServerStore {
                     let conflict_rev = Self::entry_rev_at(&self.conn, space_id, &conflict_path)?;
                     planned.push(PlannedOp {
                         op_id: input.op_id.clone(),
+                        request_path: input.path.clone(),
                         path: conflict_path.clone(),
                         expected_entry_rev: conflict_rev,
                         kind: PlannedKind::PutEntry {
@@ -542,7 +565,7 @@ impl ServerStore {
                 (ServerDecision::RejectPathTypeConflict, _) => PlannedKind::Noop { outcome: "path_type_conflict".into() },
                 (ServerDecision::SaveAsConflict { .. }, _) => return Err("非文件内容产生了冲突路径决策".into()),
             };
-            planned.push(PlannedOp { op_id: input.op_id.clone(), path: input.path.clone(), expected_entry_rev, kind });
+            planned.push(PlannedOp { op_id: input.op_id.clone(), request_path: input.path.clone(), path: input.path.clone(), expected_entry_rev, kind });
         }
         Ok(planned)
     }
@@ -667,7 +690,7 @@ impl ServerStore {
     pub fn changes_since(&self, space_id: i64, after_rev: i64, limit: usize) -> Result<Vec<ChangeRecord>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT rev,path,kind,size,mtime_ns,content_hash FROM changes WHERE space_id=?1 AND rev>?2 ORDER BY rev LIMIT ?3")
+            .prepare("SELECT rev,path,kind,size,mtime_ns,content_hash,origin_client,filter_version FROM changes WHERE space_id=?1 AND rev>?2 ORDER BY rev LIMIT ?3")
             .map_err(|err| err.to_string())?;
         let rows = stmt
             .query_map(params![space_id, after_rev, limit as i64], |row| {
@@ -678,11 +701,13 @@ impl ServerStore {
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, Option<Vec<u8>>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
                 ))
             })
             .map_err(|err| err.to_string())?;
         rows.map(|row| {
-            let (rev, path, event_kind, size, mtime_ns, hash) = row.map_err(|err| err.to_string())?;
+            let (rev, path, event_kind, size, mtime_ns, hash, origin_client, filter_version) = row.map_err(|err| err.to_string())?;
             let kind = match event_kind {
                 EVENT_DELETE => KIND_DELETED,
                 EVENT_UPSERT_DIR => KIND_DIR,
@@ -693,6 +718,8 @@ impl ServerStore {
                 path: path.clone(),
                 event_kind,
                 entry: EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev: rev },
+                origin_client,
+                filter_version: filter_version as u32,
             })
         })
         .collect()
@@ -856,6 +883,294 @@ impl ServerStore {
 fn entry_result(op_id: &str, kind: i32, rev: i64, path: &str) -> OpResult {
     let outcome = if kind == KIND_DELETED { "deleted" } else { "committed" };
     OpResult { op_id: op_id.to_string(), outcome: outcome.into(), entry_rev: rev, detail_path: path.to_string() }
+}
+
+
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenIdentity {
+    pub client_id: String,
+    pub device_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct IngestInfo {
+    pub transfer_id: String,
+    pub space_id: i64,
+    pub target_path: String,
+    pub expected_size: u64,
+    pub expected_hash: Digest,
+    pub mtime_ns: i64,
+    pub temp_path: String,
+    pub state: i32,
+}
+
+fn token_hash(token: &str) -> Digest {
+    *blake3::hash(token.as_bytes()).as_bytes()
+}
+
+impl ServerStore {
+    pub fn issue_space_token(&mut self, space_id: i64, device_name: &str) -> Result<String, String> {
+        if self.space_by_id(space_id)?.is_none() {
+            return Err("Space 不存在".into());
+        }
+        let clean_device: String = device_name.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').take(32).collect();
+        let clean_device = if clean_device.is_empty() { "Client".into() } else { clean_device };
+        for _ in 0..16 {
+            let raw = uuid::Uuid::new_v4().simple().to_string();
+            let client_id = format!("c-{}", &raw[..16]);
+            let token = format!("hs1_{}", uuid::Uuid::new_v4().simple().to_string() + &uuid::Uuid::new_v4().simple().to_string());
+            let hash = token_hash(&token);
+            let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+            let client_row = tx.execute(
+                "INSERT INTO clients(id, cert_fingerprint, device_name, created_at) VALUES(?1,?2,?3,?4)",
+                params![client_id, format!("token:{}", hex_ref(&hash)), clean_device, now_secs()],
+            );
+            if client_row.is_err() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO client_tokens(token_hash,client_id,space_id,device_name,created_at) VALUES(?1,?2,?3,?4,?5)",
+                params![hash.as_slice(), client_id, space_id, clean_device, now_secs()],
+            )
+            .map_err(|err| err.to_string())?;
+            tx.commit().map_err(|err| err.to_string())?;
+            return Ok(token);
+        }
+        Err("生成客户端令牌冲突，请重试".into())
+    }
+
+    pub fn authenticate_token(&self, token: &str, space_id: i64) -> Result<Option<TokenIdentity>, String> {
+        if token.is_empty() || token.len() > 256 {
+            return Ok(None);
+        }
+        let hash = token_hash(token);
+        self.conn
+            .query_row(
+                "SELECT t.client_id, t.device_name FROM client_tokens t
+                 JOIN clients c ON c.id = t.client_id
+                 WHERE t.token_hash=?1 AND t.space_id=?2 AND c.disabled=0",
+                params![hash.as_slice(), space_id],
+                |row| Ok(TokenIdentity { client_id: row.get(0)?, device_name: row.get(1)? }),
+            )
+            .optional()
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn revoke_client(&self, client_id: &str) -> Result<(), String> {
+        self.conn.execute("UPDATE clients SET disabled=1 WHERE id=?1", params![client_id]).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_batch_journal(&self, op_id: &str, space_id: i64, payload_json: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO pending_ops(op_id,space_id,kind,path,state,payload_json,created_at) VALUES(?1,?2,'client_batch','',0,?3,?4)
+                 ON CONFLICT(op_id) DO UPDATE SET payload_json=excluded.payload_json, state=0",
+                params![op_id, space_id, payload_json, now_secs()],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub fn batch_journals(&self) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT op_id, payload_json FROM pending_ops WHERE kind='client_batch' ORDER BY created_at, op_id")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
+    }
+
+    pub fn ingest_info(&self, transfer_id: &str) -> Result<Option<IngestInfo>, String> {
+        self.conn
+            .query_row(
+                "SELECT transfer_id,space_id,target_path,expected_size,expected_hash,mtime_ns,temp_path,state FROM ingest_sessions WHERE transfer_id=?1",
+                params![transfer_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Vec<u8>>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i32>(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| err.to_string())?
+            .map(|(transfer_id, space_id, target_path, size, hash, mtime_ns, temp_path, state)| {
+                Ok(IngestInfo {
+                    transfer_id,
+                    space_id,
+                    target_path,
+                    expected_size: from_i64(size)?,
+                    expected_hash: digest_from_slice(&hash)?,
+                    mtime_ns,
+                    temp_path,
+                    state,
+                })
+            })
+            .transpose()
+    }
+
+    pub fn record_ingest_leaf(&mut self, transfer_id: &str, offset: u64, data: &[u8]) -> Result<(), String> {
+        use crate::hash::{leaf_hash, expected_leaves, LEAF_SIZE};
+        if !offset.is_multiple_of(LEAF_SIZE) || data.is_empty() || data.len() as u64 > LEAF_SIZE {
+            return Err(format!("上传块未按 {LEAF_SIZE} 字节叶块对齐或尺寸非法"));
+        }
+        let info = self.ingest_info(transfer_id)?.ok_or("上传会话不存在")?;
+        let end = offset.checked_add(data.len() as u64).ok_or("偏移溢出")?;
+        if end > info.expected_size {
+            return Err("上传块超出文件声明大小".into());
+        }
+        let idx = offset / LEAF_SIZE;
+        if idx >= expected_leaves(info.expected_size) {
+            return Err("上传块叶序号超出范围".into());
+        }
+        let is_last = idx + 1 == expected_leaves(info.expected_size);
+        if !is_last && data.len() as u64 != LEAF_SIZE {
+            return Err("非末尾叶块必须为完整 1 MiB".into());
+        }
+        let hash = leaf_hash(data);
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        tx.execute(
+            "INSERT INTO ingest_chunks(transfer_id,idx,offset,size,leaf_hash) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(transfer_id,idx) DO UPDATE SET offset=excluded.offset,size=excluded.size,leaf_hash=excluded.leaf_hash",
+            params![transfer_id, to_i64(idx)?, to_i64(offset)?, to_i64(data.len() as u64)?, hash.as_slice()],
+        )
+        .map_err(|err| err.to_string())?;
+        record_range_tx(&tx, transfer_id, offset, end)?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn complete_ingest_hash(&self, transfer_id: &str) -> Result<Digest, String> {
+        use crate::hash::{content_hash_from_leaves, expected_leaves, leaf_hash};
+        let info = self.ingest_info(transfer_id)?.ok_or("上传会话不存在")?;
+        if info.expected_size == 0 {
+            return content_hash_from_leaves(0, &[leaf_hash(&[])]);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT idx, leaf_hash FROM ingest_chunks WHERE transfer_id=?1 ORDER BY idx")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt.query_map(params![transfer_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))).map_err(|err| err.to_string())?;
+        let mut hashes = Vec::new();
+        for (pos, row) in rows.enumerate() {
+            let (idx, blob) = row.map_err(|err| err.to_string())?;
+            if idx as u64 != pos as u64 {
+                return Err("已写入叶块序号不连续".into());
+            }
+            hashes.push(digest_from_slice(&blob)?);
+        }
+        if hashes.len() as u64 != expected_leaves(info.expected_size) {
+            return Err(format!("已记录叶块数 {} 不足预期 {}", hashes.len(), expected_leaves(info.expected_size)));
+        }
+        content_hash_from_leaves(info.expected_size, &hashes)
+    }
+
+    pub fn mark_ingest_ready(&self, transfer_id: &str) -> Result<(), String> {
+        self.conn.execute("UPDATE ingest_sessions SET state=1, updated_at=?2 WHERE transfer_id=?1", params![transfer_id, now_secs()]).map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub fn live_entries_page(&self, space_id: i64, after_path: &str, limit: usize) -> Result<Vec<EntryRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 AND path>?2 ORDER BY path LIMIT ?3")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![space_id, after_path, limit as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        rows.map(|row| {
+            let (path, kind, size, mtime_ns, hash, entry_rev) = row.map_err(|err| err.to_string())?;
+            Ok(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev })
+        })
+        .collect()
+    }
+}
+
+fn hex_ref(bytes: &[u8]) -> String {
+    crate::hash::hex_digest(bytes)
+}
+
+fn record_range_tx(tx: &Transaction<'_>, transfer_id: &str, start: u64, end: u64) -> Result<(), String> {
+    let mut min_s = start;
+    let mut max_e = end;
+    {
+        let mut stmt = tx
+            .prepare("SELECT start,end FROM ingest_ranges WHERE transfer_id=?1 AND end>=?2 AND start<=?3")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![transfer_id, to_i64(start)?, to_i64(end)?], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|err| err.to_string())?;
+        for row in rows {
+            let (s, e) = row.map_err(|err| err.to_string())?;
+            min_s = min_s.min(from_i64(s)?);
+            max_e = max_e.max(from_i64(e)?);
+        }
+    }
+    tx.execute(
+        "DELETE FROM ingest_ranges WHERE transfer_id=?1 AND end>=?2 AND start<=?3",
+        params![transfer_id, to_i64(min_s)?, to_i64(max_e)?],
+    )
+    .map_err(|err| err.to_string())?;
+    tx.execute(
+        "INSERT INTO ingest_ranges(transfer_id,start,end) VALUES(?1,?2,?3)",
+        params![transfer_id, to_i64(min_s)?, to_i64(max_e)?],
+    )
+    .map_err(|err| err.to_string())?;
+    tx.execute(
+        "UPDATE ingest_sessions SET received_bytes=(SELECT coalesce(sum(end-start),0) FROM ingest_ranges WHERE transfer_id=?1), updated_at=?2 WHERE transfer_id=?1",
+        params![transfer_id, now_secs()],
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+impl ServerStore {
+    /// Returns a consistent live snapshot under one SQLite read transaction.
+    pub fn snapshot_entries(&self, space_id: i64) -> Result<(i64, Vec<EntryRecord>), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|err| err.to_string())?;
+        let head_rev: i64 = tx.query_row("SELECT head_rev FROM spaces WHERE id=?1", params![space_id], |row| row.get(0)).map_err(|err| err.to_string())?;
+        let mut stmt = tx
+            .prepare("SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 ORDER BY path")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![space_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (path, kind, size, mtime_ns, hash, entry_rev) = row.map_err(|err| err.to_string())?;
+            out.push(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev });
+        }
+        drop(stmt);
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok((head_rev, out))
+    }
 }
 
 #[cfg(test)]

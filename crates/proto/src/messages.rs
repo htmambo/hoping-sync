@@ -39,6 +39,8 @@ pub struct Hello {
     pub filter_version: u32,
     #[prost(uint64, tag = "9")]
     pub capabilities: u64,
+    #[prost(string, tag = "10")]
+    pub auth_token: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -59,6 +61,10 @@ pub struct Welcome {
     pub capabilities: u64,
     #[prost(string, tag = "8")]
     pub root_identity: String,
+    #[prost(string, tag = "9")]
+    pub filter_json: String,
+    #[prost(string, tag = "10")]
+    pub client_id: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -114,6 +120,8 @@ pub struct ClientOp {
     pub mtime_ns: i64,
     #[prost(bytes = "vec", tag = "9")]
     pub content_hash: Vec<u8>,
+    #[prost(string, tag = "10")]
+    pub transfer_id: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -136,6 +144,12 @@ pub struct AckItem {
     pub server_entry_rev: i64,
     #[prost(string, tag = "4")]
     pub detail_path: String,
+    #[prost(message, optional, tag = "5")]
+    pub entry: Option<EntryMeta>,
+    #[prost(string, tag = "6")]
+    pub request_path: String,
+    #[prost(message, optional, tag = "7")]
+    pub server_entry: Option<EntryMeta>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -213,6 +227,224 @@ pub struct ServerPush {
     pub error_message: String,
     #[prost(uint64, tag = "8")]
     pub retry_after_ms: u64,
+}
+
+
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ErrorReply {
+    #[prost(uint32, tag = "1")]
+    pub code: u32,
+    #[prost(string, tag = "2")]
+    pub message: String,
+    #[prost(uint64, tag = "3")]
+    pub retry_after_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PrepareItem {
+    #[prost(string, tag = "1")]
+    pub transfer_id: String,
+    #[prost(string, tag = "2")]
+    pub path: String,
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    #[prost(int64, tag = "4")]
+    pub mtime_ns: i64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub content_hash: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PrepareUploadsRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<PrepareItem>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PreparedItem {
+    #[prost(string, tag = "1")]
+    pub transfer_id: String,
+    /// Flattened [start, end) pairs.
+    #[prost(uint64, repeated, tag = "2")]
+    pub missing_ranges: Vec<u64>,
+    /// Server already stores this content at the target path; skip byte upload.
+    #[prost(bool, tag = "3")]
+    pub skip_upload: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PreparedUploads {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<PreparedItem>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct UploadChunk {
+    #[prost(string, tag = "1")]
+    pub transfer_id: String,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct FinishUploadsRequest {
+    #[prost(string, repeated, tag = "1")]
+    pub transfer_ids: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct UploadResult {
+    #[prost(string, tag = "1")]
+    pub transfer_id: String,
+    #[prost(bool, tag = "2")]
+    pub ok: bool,
+    #[prost(string, tag = "3")]
+    pub error: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct UploadsFinished {
+    #[prost(message, repeated, tag = "1")]
+    pub results: Vec<UploadResult>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DownloadItem {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub expected_hash: Vec<u8>,
+    #[prost(int64, tag = "3")]
+    pub mtime_ns: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DownloadFilesRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub items: Vec<DownloadItem>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DownloadFileStart {
+    #[prost(uint32, tag = "1")]
+    pub index: u32,
+    #[prost(string, tag = "2")]
+    pub path: String,
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    #[prost(int64, tag = "4")]
+    pub mtime_ns: i64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub content_hash: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DownloadChunk {
+    #[prost(uint32, tag = "1")]
+    pub index: u32,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DownloadFileEnd {
+    #[prost(uint32, tag = "1")]
+    pub index: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub content_hash: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GetSnapshotRequest {
+    #[prost(uint32, tag = "1")]
+    pub known_filter_version: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SnapshotPage {
+    #[prost(message, repeated, tag = "1")]
+    pub entries: Vec<EntryMeta>,
+    #[prost(bool, tag = "2")]
+    pub done: bool,
+    #[prost(int64, tag = "3")]
+    pub head_rev: i64,
+    #[prost(uint32, tag = "4")]
+    pub filter_version: u32,
+    #[prost(string, tag = "5")]
+    pub filter_json: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ClientBatchResult {
+    #[prost(message, optional, tag = "1")]
+    pub ack: Option<AckBatch>,
+    #[prost(message, repeated, tag = "2")]
+    pub events: Vec<EventOp>,
+    #[prost(int64, tag = "3")]
+    pub head_rev: i64,
+    #[prost(bool, tag = "4")]
+    pub need_snapshot: bool,
+    #[prost(uint32, tag = "5")]
+    pub filter_version: u32,
+    #[prost(string, tag = "6")]
+    pub filter_json: String,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum ClientPayload {
+    #[prost(message, tag = "1")]
+    Hello(Hello),
+    #[prost(message, tag = "2")]
+    ClientBatch(ClientBatch),
+    #[prost(message, tag = "3")]
+    PrepareUploads(PrepareUploadsRequest),
+    #[prost(message, tag = "4")]
+    UploadChunk(UploadChunk),
+    #[prost(message, tag = "5")]
+    FinishUploads(FinishUploadsRequest),
+    #[prost(message, tag = "6")]
+    DownloadFiles(DownloadFilesRequest),
+    #[prost(message, tag = "7")]
+    GetSnapshot(GetSnapshotRequest),
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ClientEnvelope {
+    #[prost(oneof = "ClientPayload", tags = "1, 2, 3, 4, 5, 6, 7")]
+    pub payload: Option<ClientPayload>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum ServerPayload {
+    #[prost(message, tag = "1")]
+    Welcome(Welcome),
+    #[prost(message, tag = "2")]
+    PreparedUploads(PreparedUploads),
+    #[prost(message, tag = "3")]
+    UploadsFinished(UploadsFinished),
+    #[prost(message, tag = "4")]
+    ClientBatchResult(ClientBatchResult),
+    #[prost(message, tag = "5")]
+    SnapshotPage(SnapshotPage),
+    #[prost(message, tag = "6")]
+    DownloadFileStart(DownloadFileStart),
+    #[prost(message, tag = "7")]
+    DownloadChunk(DownloadChunk),
+    #[prost(message, tag = "8")]
+    DownloadFileEnd(DownloadFileEnd),
+    #[prost(message, tag = "9")]
+    Error(ErrorReply),
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ServerEnvelope {
+    #[prost(oneof = "ServerPayload", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
+    pub payload: Option<ServerPayload>,
 }
 
 #[cfg(test)]

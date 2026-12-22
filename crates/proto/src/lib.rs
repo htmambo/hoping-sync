@@ -10,6 +10,8 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 pub const PROTOCOL_MINOR: u32 = 0;
 pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
 pub const MAX_DATA_HEADER: usize = 64 * 1024;
+pub const WIRE_CHUNK_SIZE: u64 = 1024 * 1024;
+pub const MAX_STREAM_FRAME: usize = 4 * 1024 * 1024;
 
 pub const CAP_QUIC: u64 = 1 << 0;
 pub const CAP_ZSTD_SMALL: u64 = 1 << 1;

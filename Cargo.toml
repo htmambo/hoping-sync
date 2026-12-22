@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "agent", "crates/proto", "crates/core", "crates/net", "crates/server"]
+members = [".", "agent", "crates/proto", "crates/core", "crates/net", "crates/server", "crates/client-engine"]
 default-members = [".", "crates/server"]
 resolver = "2"
 
@@ -13,10 +13,16 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 glob = "0.3"
 prost = "0.13"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
+sha2 = "0.11"
+walkdir = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
 toml = "0.8"
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
@@ -49,6 +55,8 @@ tauri-build = { version = "2", features = [] }
 hoping-sync-agent = { path = "agent" }
 hoping-sync-core = { path = "crates/core" }
 hoping-sync-proto = { path = "crates/proto" }
+hoping-sync-client-engine = { path = "crates/client-engine" }
+tokio = { workspace = true }
 serde = { workspace = true }
 clap = { workspace = true }
 tauri = { version = "2", features = ["tray-icon"], optional = true }

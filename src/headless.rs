@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
+use hoping_sync_client_engine::{ClientEngine, ClientEngineConfig};
 use hoping_sync_core::client_store::ClientStore;
 use hoping_sync_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
+use serde::Deserialize;
 use serde_json::json;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -28,8 +30,52 @@ pub enum HeadlessCommand {
         #[arg(long)]
         json: bool,
     },
+    /// 使用服务端签发的注册文件执行一次同步
+    SyncOnce {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        local_root: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
+    /// 使用服务端签发的注册文件持续运行同步，直到收到 Ctrl+C
+    Run {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        local_root: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "1000")]
+        poll_ms: u64,
+    },
     /// 打印程序与协议版本
     ProtocolVersion,
+}
+
+#[derive(Deserialize)]
+struct EnrollmentFile {
+    server_addr: String,
+    space_name: String,
+    device_name: String,
+    auth_token: String,
+    ca_pem: String,
+}
+
+fn load_engine_config(bundle: &Path, local_root: PathBuf, data_dir: PathBuf, poll_ms: u64) -> Result<ClientEngineConfig, String> {
+    let text = std::fs::read_to_string(bundle).map_err(|err| format!("读取注册文件 {} 失败：{err}", bundle.display()))?;
+    let file: EnrollmentFile = serde_json::from_str(&text).map_err(|err| format!("注册文件格式无效：{err}"))?;
+    Ok(ClientEngineConfig {
+        data_dir,
+        local_root,
+        server_addr: file.server_addr,
+        server_ca_pem: file.ca_pem.into_bytes(),
+        auth_token: file.auth_token,
+        space_name: file.space_name,
+        device_name: file.device_name,
+        poll_interval_ms: poll_ms,
+    })
 }
 
 pub fn banner() -> String {
@@ -69,6 +115,27 @@ pub fn execute(command: HeadlessCommand) -> Result<String, String> {
                 Ok(format!("{}\nclient_id：{client_id}\nSpace 数量：{spaces}\n待上报变更：{pending}", banner()))
             }
         }
+        HeadlessCommand::SyncOnce { bundle, local_root, data_dir } => {
+            let cfg = load_engine_config(&bundle, local_root, data_dir, 1000)?;
+            let mut engine = ClientEngine::new(cfg)?;
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|err| err.to_string())?;
+            let report = rt.block_on(engine.sync_once())?;
+            serde_json::to_string_pretty(&report).map_err(|err| err.to_string())
+        }
+        HeadlessCommand::Run { bundle, local_root, data_dir, poll_ms } => {
+            let cfg = load_engine_config(&bundle, local_root, data_dir, poll_ms)?;
+            let mut engine = ClientEngine::new(cfg)?;
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|err| err.to_string())?;
+            rt.block_on(async move {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(async move {
+                    let _ = tokio::signal::ctrl_c().await;
+                    let _ = tx.send(true);
+                });
+                engine.run_loop(rx).await
+            })?;
+            Ok("hoping-sync-client 已安全退出".into())
+        }
         HeadlessCommand::ProtocolVersion => Ok(banner()),
     }
 }
@@ -87,7 +154,7 @@ pub fn try_early(raw: &[OsString]) -> Option<Result<String, String>> {
     let headless_subcommand = raw
         .get(1)
         .and_then(|arg| arg.to_str())
-        .is_some_and(|arg| matches!(arg, "init" | "status" | "protocol-version"));
+        .is_some_and(|arg| matches!(arg, "init" | "status" | "protocol-version" | "sync-once" | "run"));
     if !headless_subcommand {
         return None;
     }
@@ -125,7 +192,7 @@ pub fn run_without_gui() -> ! {
         Ok(cli) => match cli.command {
             Some(command) => finish(execute(command)),
             None => {
-                eprintln!("无头构建（--no-default-features）需要子命令：init / status / protocol-version，或使用 --help 查看参数");
+                eprintln!("无头构建（--no-default-features）需要子命令：init / status / sync-once / run / protocol-version，或用 --help 查看参数");
                 std::process::exit(2);
             }
         },

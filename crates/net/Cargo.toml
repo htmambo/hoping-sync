@@ -7,4 +7,12 @@ edition.workspace = true
 bytes = { workspace = true }
 hoping-sync-proto = { path = "../proto" }
 prost = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

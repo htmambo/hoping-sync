@@ -1,13 +1,16 @@
 use clap::{Parser, Subcommand};
 use hoping_sync_core::rules::FilterRules;
+use hoping_sync_net::tls::{ca_cert_path, ca_fingerprint_hex};
+use hoping_sync_server::engine::{serve_tcp, ServerRuntime};
 use hoping_sync_server::{database_path, default_data_dir, init_data_dir, inspect_root, open_store, protocol_banner};
+use serde::Serialize;
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tokio::sync::watch;
 
 #[derive(Parser)]
 #[command(name = "hoping-sync-server", version, about = "hoping-sync 中心同步服务端")]
 struct Cli {
-    /// 服务端数据目录（保存 server.toml 与 server.sqlite3）
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -16,22 +19,27 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 初始化数据目录、配置文件和元数据库（重复执行幂等）
     Init {
         #[arg(long)]
         listen: Option<String>,
     },
-    /// 管理同步空间（Space）
     Space {
         #[command(subcommand)]
         command: SpaceCommand,
     },
-    /// 打印服务端与 Space 元数据状态
+    Client {
+        #[command(subcommand)]
+        command: ClientCommand,
+    },
+    /// 启动 TLS 同步服务端常驻监听
+    Serve {
+        #[arg(long)]
+        bind: Option<String>,
+    },
     Status {
         #[arg(long)]
         json: bool,
     },
-    /// 打印程序与协议版本
     ProtocolVersion,
 }
 
@@ -50,18 +58,74 @@ enum SpaceCommand {
     List,
 }
 
+#[derive(Subcommand)]
+enum ClientCommand {
+    /// 为指定 Space 签发一次性展示的访问令牌（可输出加密注册文件）
+    Invite {
+        #[arg(long)]
+        space: String,
+        #[arg(long, default_value = "Client")]
+        device: String,
+        /// 客户端连接地址（写入注册文件），默认取服务端监听配置
+        #[arg(long)]
+        server_addr: Option<String>,
+        /// 注册文件输出路径（权限 0600）
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    Revoke {
+        #[arg(long)]
+        client_id: String,
+    },
+}
+
+#[derive(Serialize)]
+pub struct EnrollmentBundle {
+    pub server_addr: String,
+    pub space_name: String,
+    pub device_name: String,
+    pub auth_token: String,
+    pub ca_pem: String,
+    pub ca_sha256: String,
+}
+
+fn run_serve(data_dir: &Path, bind: Option<String>) -> Result<(), String> {
+    let (config, _) = open_store(data_dir)?;
+    let listen = bind.unwrap_or(config.listen);
+    let runtime = ServerRuntime::open(data_dir)?;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|err| err.to_string())?;
+    rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(&listen).await.map_err(|err| format!("绑定 {listen} 失败：{err}"))?;
+        let addr = listener.local_addr().map_err(|err| err.to_string())?;
+        eprintln!("hoping-sync-server 正在监听 TLS 地址 {addr}（数据目录 {}）", data_dir.display());
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = tx.send(true);
+        });
+        serve_tcp(runtime, listener, rx).await.map(|_| ())
+    })
+}
+
 fn run() -> Result<String, String> {
     let cli = Cli::parse();
     let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
     match cli.command {
         Command::Init { listen } => {
             let config = init_data_dir(&data_dir, listen.as_deref())?;
+            let fp = ca_fingerprint_hex(&data_dir)?;
             Ok(format!(
-                "已初始化 hoping-sync-server\n配置：{}\n数据库：{}\n监听：{}",
+                "已初始化 hoping-sync-server\n配置：{}\n数据库：{}\nCA 证书：{}\nCA SHA-256：{}\n监听：{}",
                 hoping_sync_server::config_path(&data_dir).display(),
                 database_path(&data_dir).display(),
+                ca_cert_path(&data_dir).display(),
+                fp,
                 config.listen
             ))
+        }
+        Command::Serve { bind } => {
+            run_serve(&data_dir, bind)?;
+            Ok("服务端已退出".into())
         }
         Command::Space { command } => match command {
             SpaceCommand::Add { name, root, delete_propagation, filter_json } => {
@@ -90,6 +154,40 @@ fn run() -> Result<String, String> {
                     .map(|s| format!("#{}\t{}\trev={}\tfilter_v={}\tdelete={}\t{}", s.id, s.name, s.head_rev, s.filter_version, if s.delete_propagation { "propagate" } else { "protect" }, s.root_path))
                     .collect::<Vec<_>>()
                     .join("\n"))
+            }
+        },
+        Command::Client { command } => match command {
+            ClientCommand::Invite { space, device, server_addr, out } => {
+                let (config, _) = open_store(&data_dir)?;
+                let runtime = ServerRuntime::open(&data_dir)?;
+                let token = runtime.issue_token(&space, &device)?;
+                let addr = server_addr.unwrap_or(config.listen);
+                let bundle = EnrollmentBundle {
+                    server_addr: addr,
+                    space_name: space.clone(),
+                    device_name: device.clone(),
+                    auth_token: token,
+                    ca_pem: std::fs::read_to_string(ca_cert_path(&data_dir)).map_err(|err| err.to_string())?,
+                    ca_sha256: ca_fingerprint_hex(&data_dir)?,
+                };
+                let token_display = bundle.auth_token.clone();
+                if let Some(out_path) = out {
+                    let text = serde_json::to_string_pretty(&bundle).map_err(|err| err.to_string())?;
+                    std::fs::write(&out_path, text).map_err(|err| format!("写入注册文件失败：{err}"))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600)).map_err(|err| err.to_string())?;
+                    }
+                    Ok(format!("已签发 Space「{space}」的客户端令牌并写入 {}（0600）\nCA SHA-256：{}", out_path.display(), bundle.ca_sha256))
+                } else {
+                    Ok(format!("Space「{space}」客户端令牌（仅显示一次，请妥善保存）：\n{token_display}\nCA 证书：{}\nCA SHA-256：{}", ca_cert_path(&data_dir).display(), bundle.ca_sha256))
+                }
+            }
+            ClientCommand::Revoke { client_id } => {
+                let (_, store) = open_store(&data_dir)?;
+                store.revoke_client(&client_id)?;
+                Ok(format!("已吊销客户端 {client_id}（已有连接将在下次鉴权或断开后失效）"))
             }
         },
         Command::Status { json } => {

@@ -1,3 +1,5 @@
+pub mod tls;
+
 use bytes::Bytes;
 use hoping_sync_proto::{read_frame, write_frame, MAX_CONTROL_FRAME};
 use prost::Message;
@@ -72,6 +74,8 @@ mod tests {
                 max_frame: MAX_CONTROL_FRAME as u32,
                 capabilities: 0,
                 root_identity: "dev:ino".into(),
+                filter_json: "{}".into(),
+                client_id: "c1".into(),
             };
             framed.send(&reply).await.unwrap();
             assert!(framed.recv_raw().await.unwrap().is_none());

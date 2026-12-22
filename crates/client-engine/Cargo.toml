@@ -1,0 +1,24 @@
+[package]
+name = "hoping-sync-client-engine"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "hoping_sync_client_engine"
+path = "src/lib.rs"
+
+[dependencies]
+blake3 = { workspace = true }
+hoping-sync-core = { path = "../core" }
+hoping-sync-net = { path = "../net" }
+hoping-sync-proto = { path = "../proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+walkdir = { workspace = true }
+
+[dev-dependencies]
+hoping-sync-server = { path = "../server" }
+tempfile = "3"

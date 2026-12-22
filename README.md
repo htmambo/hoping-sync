@@ -7,8 +7,8 @@
 本分支（`feat/client-server-architecture`）正在引入自研客户端/服务端高速同步架构，包与可执行文件命名如下：
 
 - **项目 / 仓库**：`hoping-sync`。桌面应用 Tauri `identifier` 仍为 `local.hoping.sync`，已有任务数据库和窗口状态目录不变。
-- **客户端**：`hoping-sync-client`。默认构建 Tauri 桌面版（二进制 `target/debug/hoping-sync-client`）；加 `--no-default-features` 构建不含 WebKit/Tauri 的无头客户端（同样名为 `hoping-sync-client`，支持 `init`、`status`、`protocol-version` 子命令）。协议规范与实现进度见 [服务端同步协议](docs/SERVER_PROTOCOL.md)。
-- **服务端**：`hoping-sync-server`（`crates/server`）。提供 `init`、`space add/list`、`status` 和 `protocol-version` 子命令，初始化数据目录、配置文件和 Space 元数据库；网络同步会话在后续里程碑接入。
+- **客户端**：`hoping-sync-client`。默认构建 Tauri 桌面版（二进制 `target/debug/hoping-sync-client`）；加 `--no-default-features` 构建不含 WebKit/Tauri 的无头客户端（同样名为 `hoping-sync-client`）。支持 `init`、`status`、`protocol-version` 以及新网络引擎的 `sync-once` / `run` 子命令（桌面 GUI 二进制带这些子命令时也会直接走无头执行不弹窗）。协议规范与实现进度见 [服务端同步协议](docs/SERVER_PROTOCOL.md)。
+- **服务端**：`hoping-sync-server`（`crates/server`）。支持 `init`、`space add/list`、`client invite/revoke`、`serve`、`status` 和 `protocol-version`，实现 TLS 1.3 加密同步、令牌授权、原子落盘、上传断点续传、冲突保留与删除回收。
 - **共享库**：`hoping-sync-proto`（协议帧与消息）、`hoping-sync-core`（BLAKE3 哈希、区间续传、路径与合并规则、SQLite 存储）、`hoping-sync-net`（帧流传输）。
 - 现有 rsync + NAS Agent 同步链路保持原样可用；旧 NAS 监听进程仍叫 `hoping-sync-agent`。
 
@@ -188,10 +188,16 @@ cargo build -p hoping-sync-client --no-default-features --locked
 target/debug/hoping-sync-client init --data-dir /tmp/hs-client
 target/debug/hoping-sync-client status --data-dir /tmp/hs-client --json
 
-# 服务端初始化与 Space 管理
-cargo run -p hoping-sync-server --locked -- --data-dir /tmp/hs-server init
-target/debug/hoping-sync-server --data-dir /tmp/hs-server space add --name docs --root /绝对/同步目录
-target/debug/hoping-sync-server --data-dir /tmp/hs-server status --json
+# 服务端初始化、Space 与令牌签发（运行 TLS 同步服务）
+target/debug/hoping-sync-server --data-dir /tmp/hs-server init --listen 127.0.0.1:18443
+target/debug/hoping-sync-server --data-dir /tmp/hs-server space add --name docs --root /绝对/服务端同步目录
+target/debug/hoping-sync-server --data-dir /tmp/hs-server client invite --space docs --device pc-a --out /tmp/hs-pc-a.json
+target/debug/hoping-sync-server --data-dir /tmp/hs-server serve --bind 127.0.0.1:18443
+
+# 客户端用注册文件执行一次同步（桌面 GUI 二进制同样可用，或换无头二进制）
+target/debug/hoping-sync-client sync-once --bundle /tmp/hs-pc-a.json --local-root /绝对/本机目录 --data-dir /tmp/hs-client-a
+# 持续同步直到 Ctrl+C：
+target/debug/hoping-sync-client run --bundle /tmp/hs-pc-a.json --local-root /绝对/本机目录 --data-dir /tmp/hs-client-a
 ```
 
 在 macOS 上运行测试时，若 `TMPDIR` 是 `/var/folders/...`（`/var` 为符号链接），既有目录真实路径检查会拒绝测试目录，可用 `TMPDIR="$(python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir()))')"` 后运行测试。

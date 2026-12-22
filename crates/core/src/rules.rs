@@ -164,6 +164,65 @@ impl CompiledFilters {
     }
 }
 
+
+
+pub fn checked_join(root: &std::path::Path, relative: &str) -> Result<std::path::PathBuf, String> {
+    validate_relative_path(relative)?;
+    let mut current = root.to_path_buf();
+    let parts: Vec<&str> = relative.split('/').collect();
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("拒绝路径中的符号链接：{relative}"));
+                }
+                let is_last = index + 1 == parts.len();
+                if !is_last && !meta.is_dir() {
+                    return Err(format!("路径父组件不是目录：{relative}"));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(format!("检查路径失败 {relative}：{err}")),
+        }
+    }
+    Ok(current)
+}
+
+pub fn ensure_parent_dirs(root: &std::path::Path, relative: &str) -> Result<std::path::PathBuf, String> {
+    let target = checked_join(root, relative)?;
+    let mut current = root.to_path_buf();
+    let parts: Vec<&str> = relative.split('/').collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => (),
+            Ok(_) => return Err(format!("父目录路径被非目录或链接占用：{current:?}")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current).map_err(|e| format!("创建目录失败 {}：{e}", current.display()))?;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    checked_join(root, relative)?;
+    Ok(target)
+}
+
+pub fn system_time_to_nanos(t: std::time::SystemTime) -> i64 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos().min(i64::MAX as u128) as i64,
+        Err(err) => -(err.duration().as_nanos().min(i64::MAX as u128) as i64),
+    }
+}
+
+pub fn system_time_from_nanos(ns: i64) -> std::time::SystemTime {
+    if ns >= 0 {
+        std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns as u64)
+    } else {
+        std::time::UNIX_EPOCH - std::time::Duration::from_nanos(ns.unsigned_abs())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

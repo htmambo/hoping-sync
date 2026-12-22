@@ -1,0 +1,334 @@
+use hoping_sync_client_engine::{ClientEngine, ClientEngineConfig, SyncReport};
+use hoping_sync_core::hash::{hex_digest, ContentHasher, LEAF_SIZE};
+use hoping_sync_core::store::IngestSpec;
+use hoping_sync_server::engine::{serve_tcp, ServerRuntime, STAGE_DIR_NAME};
+use hoping_sync_server::{init_data_dir, inspect_root, open_store};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tempfile::{tempdir, TempDir};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+struct TestServer {
+    addr: std::net::SocketAddr,
+    ca_pem: Vec<u8>,
+    sync_root: PathBuf,
+    runtime: Arc<ServerRuntime>,
+    shutdown: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
+use std::sync::Arc;
+
+impl TestServer {
+    async fn start(delete_propagation: bool) -> Self {
+        let base = tempdir().unwrap().keep();
+        Self::start_in(&base, delete_propagation).await
+    }
+
+    async fn start_in(base: &Path, delete_propagation: bool) -> Self {
+        let data_dir = base.join("server-data");
+        let sync_root = base.join("server-root");
+        fs::create_dir_all(&sync_root).unwrap();
+        init_data_dir(&data_dir, Some("127.0.0.1:0")).unwrap();
+        let (_, mut store) = open_store(&data_dir).unwrap();
+        let (canonical, dev, ino) = inspect_root(&sync_root).unwrap();
+        store.create_space("docs", &canonical.to_string_lossy(), dev, ino, "{}", delete_propagation).unwrap();
+        drop(store);
+
+        let runtime = ServerRuntime::open(&data_dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown, rx) = watch::channel(false);
+        let server_runtime = runtime.clone();
+        let handle = tokio::spawn(async move {
+            serve_tcp(server_runtime, listener, rx).await.unwrap();
+        });
+        let ca_pem = fs::read(data_dir.join("ca.pem")).unwrap();
+        Self { addr, ca_pem, sync_root, runtime, shutdown, handle }
+    }
+
+    fn issue_token(&self, device: &str) -> String {
+        self.runtime.issue_token("docs", device).unwrap()
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.handle).await;
+    }
+}
+
+fn make_client(temp: &TempDir, name: &str, server: &TestServer, token: &str) -> ClientEngine {
+    let local_root = temp.path().join(format!("{name}-root"));
+    let data_dir = temp.path().join(format!("{name}-data"));
+    fs::create_dir_all(&local_root).unwrap();
+    ClientEngine::new(ClientEngineConfig {
+        data_dir,
+        local_root,
+        server_addr: server.addr.to_string(),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: token.to_string(),
+        space_name: "docs".into(),
+        device_name: name.into(),
+        poll_interval_ms: 100,
+    })
+    .unwrap()
+}
+
+fn tree_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
+        e.path() == root || !e.file_name().to_string_lossy().starts_with(".hoping-sync-")
+    }) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() {
+            let rel = entry.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            out.insert(rel, fs::read(entry.path()).unwrap());
+        }
+    }
+    out
+}
+
+async fn converge(client_a: &mut ClientEngine, client_b: &mut ClientEngine) {
+    for _ in 0..4 {
+        let ra = client_a.sync_once().await.unwrap();
+        let rb = client_b.sync_once().await.unwrap();
+        if ra.uploaded_files == 0 && ra.downloaded_files == 0 && ra.conflicts == 0
+            && rb.uploaded_files == 0 && rb.downloaded_files == 0 && rb.conflicts == 0
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_clients_exchange_large_and_nested_files_and_converge_conflicts() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token_a = server.issue_token("pc-a");
+    let token_b = server.issue_token("pc-b");
+    let mut a = make_client(&temp, "pc-a", &server, &token_a);
+    let mut b = make_client(&temp, "pc-b", &server, &token_b);
+
+    let a_root = temp.path().join("pc-a-root");
+    fs::create_dir_all(a_root.join("docs/sub")).unwrap();
+    fs::write(a_root.join("docs/你好.txt"), "你好，世界！".as_bytes()).unwrap();
+    let big: Vec<u8> = (0..(2 * 1024 * 1024 + 321_123)).map(|i| (i % 251) as u8).collect();
+    fs::write(a_root.join("big.bin"), &big).unwrap();
+    fs::write(a_root.join("docs/sub/empty.txt"), b"").unwrap();
+
+    let ra = a.sync_once().await.unwrap();
+    assert!(ra.uploaded_files >= 3, "{ra:?}");
+    assert_eq!(fs::read(server.sync_root.join("big.bin")).unwrap(), big);
+    assert_eq!(fs::read(server.sync_root.join("docs/你好.txt")).unwrap(), "你好，世界！".as_bytes());
+
+    let rb = b.sync_once().await.unwrap();
+    assert_eq!(rb.downloaded_files, ra.uploaded_files);
+    assert_eq!(tree_files(&temp.path().join("pc-b-root")), tree_files(&a_root));
+
+    // Concurrent divergent edit on both clients -> conflict copy keeps both versions.
+    fs::write(a_root.join("docs/你好.txt"), "A 的版本").unwrap();
+    fs::write(temp.path().join("pc-b-root/docs/你好.txt"), "B 的版本").unwrap();
+    a.sync_once().await.unwrap();
+    let rb2 = b.sync_once().await.unwrap();
+    assert_eq!(rb2.conflicts, 1, "{rb2:?}");
+
+    converge(&mut a, &mut b).await;
+    let files_a = tree_files(&a_root);
+    let files_b = tree_files(&temp.path().join("pc-b-root"));
+    let files_srv = tree_files(&server.sync_root);
+    assert_eq!(files_a, files_b, "clients must converge after conflict");
+    assert_eq!(files_a, files_srv, "clients must match server tree");
+    let values: Vec<&[u8]> = files_a.values().map(Vec::as_slice).collect();
+    assert!(values.contains(&&b"A \xe7\x9a\x84\xe7\x89\x88\xe6\x9c\xac"[..]) || values.iter().any(|v| *v == "A 的版本".as_bytes()));
+    assert!(values.iter().any(|v| *v == "B 的版本".as_bytes()));
+    assert!(files_a.keys().any(|k| k.contains("冲突")));
+    assert!(tree_files(&server.sync_root).keys().all(|k| !k.starts_with(STAGE_DIR_NAME)));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_resumes_only_missing_ranges_and_enforces_tokens() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token_a = server.issue_token("pc-a");
+
+    let mut bad = make_client(&temp, "bad", &server, "hs1_wrongtoken");
+    let err = bad.sync_once().await.unwrap_err();
+    assert!(err.contains("令牌") || err.contains("code=3"), "{err}");
+
+    let mut client = make_client(&temp, "pc-a", &server, &token_a);
+    let local_root = temp.path().join("pc-a-root");
+    let total_size = 8 * 1024 * 1024 + 512u64;
+    let data: Vec<u8> = (0..total_size).map(|i| (i % 253) as u8).collect();
+    fs::write(local_root.join("video-like.bin"), &data).unwrap();
+
+    let mut hasher = ContentHasher::new(total_size);
+    hasher.update(&data).unwrap();
+    let expected_hash = hasher.finalize().unwrap();
+    let hash_hex = hex_digest(&expected_hash);
+    let transfer_id = format!("tr-{}", hex_digest(blake3::hash(hash_hex.as_bytes()).as_bytes()));
+
+    // Seed the first 3 leaves on the server as if a previous attempt wrote them.
+    let seed_leaves = 3usize;
+    let seed_bytes = seed_leaves * LEAF_SIZE as usize;
+    let staging = hoping_sync_server::engine::stage_dir(&server.sync_root).unwrap();
+    let part_path = staging.join(format!("{transfer_id}.part"));
+    {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&part_path).unwrap();
+        f.write_all(&data[..seed_bytes]).unwrap();
+        f.set_len(total_size).unwrap();
+    }
+    {
+        let mut store = server.runtime.store();
+        store.open_ingest(&IngestSpec {
+            transfer_id: transfer_id.clone(),
+            space_id: 1,
+            target_path: "video-like.bin".into(),
+            expected_size: total_size,
+            expected_hash,
+            mtime_ns: 1,
+            temp_path: part_path.to_string_lossy().into_owned(),
+        }).unwrap();
+        for idx in 0..seed_leaves {
+            let s = idx * LEAF_SIZE as usize;
+            store.record_ingest_leaf(&transfer_id, s as u64, &data[s..s + LEAF_SIZE as usize]).unwrap();
+        }
+    }
+
+    let report: SyncReport = client.sync_once().await.unwrap();
+    assert_eq!(report.uploaded_files, 1, "{report:?}");
+    assert_eq!(report.bytes_uploaded, total_size - seed_bytes as u64, "must resume only missing bytes");
+    assert_eq!(fs::read(server.sync_root.join("video-like.bin")).unwrap(), data);
+
+    // Revoked token fails on a fresh session.
+    let token_client_id = server.runtime.store().authenticate_token(&token_a, 1).unwrap().unwrap().client_id;
+    server.runtime.store().revoke_client(&token_client_id).unwrap();
+    let mut revoked = make_client(&temp, "revoked-new", &server, &token_a);
+    assert!(revoked.sync_once().await.is_err());
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protected_deletion_restores_local_and_propagated_delete_recycles_remote() {
+    let temp = tempdir().unwrap();
+    let protected_server = TestServer::start(false).await;
+    let token = protected_server.issue_token("pc-a");
+    let mut a = make_client(&temp, "pa", &protected_server, &token);
+    let root_a = temp.path().join("pa-root");
+    fs::write(root_a.join("keep.txt"), b"keep me").unwrap();
+    a.sync_once().await.unwrap();
+
+    fs::remove_file(root_a.join("keep.txt")).unwrap();
+    let rep = a.sync_once().await.unwrap();
+    assert_eq!(rep.downloaded_files, 1, "{rep:?}");
+    assert_eq!(fs::read(root_a.join("keep.txt")).unwrap(), b"keep me");
+    assert_eq!(fs::read(protected_server.sync_root.join("keep.txt")).unwrap(), b"keep me");
+    protected_server.stop().await;
+
+    let del_server = TestServer::start(true).await;
+    let token_a = del_server.issue_token("pc-a");
+    let token_b = del_server.issue_token("pc-b");
+    let mut ca = make_client(&temp, "da", &del_server, &token_a);
+    let mut cb = make_client(&temp, "db", &del_server, &token_b);
+    let ra = temp.path().join("da-root");
+    let rb = temp.path().join("db-root");
+    fs::write(ra.join("drop.txt"), b"delete me").unwrap();
+    ca.sync_once().await.unwrap();
+    cb.sync_once().await.unwrap();
+
+    fs::remove_file(ra.join("drop.txt")).unwrap();
+    ca.sync_once().await.unwrap();
+    assert!(!del_server.sync_root.join("drop.txt").exists());
+    let rcb = cb.sync_once().await.unwrap();
+    assert!(!rb.join("drop.txt").exists(), "remote propagated delete must remove clean local file; report={rcb:?}");
+    assert!(!tree_files(&rb).contains_key("drop.txt"));
+    assert!(fs::read_dir(rb.join(".hoping-sync-trash")).unwrap().count() >= 1, "client keeps deleted file in local trash");
+    assert!(fs::read_dir(del_server.sync_root.join(".hoping-sync-trash")).unwrap().count() >= 1, "server keeps deleted file in trash");
+    del_server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_run_loop_auto_syncs_and_survives_server_restart() {
+    let temp = tempdir().unwrap();
+    let base = temp.path();
+    let data_dir = base.join("server-data");
+    let sync_root = base.join("server-root");
+    fs::create_dir_all(&sync_root).unwrap();
+    init_data_dir(&data_dir, Some("127.0.0.1:0")).unwrap();
+    let (_, mut store) = open_store(&data_dir).unwrap();
+    let (canonical, dev, ino) = inspect_root(&sync_root).unwrap();
+    store.create_space("docs", &canonical.to_string_lossy(), dev, ino, "{}", true).unwrap();
+    drop(store);
+
+    let runtime = ServerRuntime::open(&data_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (srv_stop, srv_rx) = watch::channel(false);
+    let rt1 = runtime.clone();
+    let srv_task = tokio::spawn(async move { serve_tcp(rt1, listener, srv_rx).await.unwrap() });
+    let ca_pem = fs::read(data_dir.join("ca.pem")).unwrap();
+    let token_a = runtime.issue_token("docs", "daemon-a").unwrap();
+    let token_b = runtime.issue_token("docs", "daemon-b").unwrap();
+
+    let mk = |name: &str, token: &str| {
+        let local_root = base.join(format!("{name}-root"));
+        fs::create_dir_all(&local_root).unwrap();
+        ClientEngine::new(ClientEngineConfig {
+            data_dir: base.join(format!("{name}-data")),
+            local_root,
+            server_addr: addr.to_string(),
+            server_ca_pem: ca_pem.clone(),
+            auth_token: token.to_string(),
+            space_name: "docs".into(),
+            device_name: name.into(),
+            poll_interval_ms: 50,
+        }).unwrap()
+    };
+    let mut da = mk("daemon-a", &token_a);
+    let mut db = mk("daemon-b", &token_b);
+    let da_local = base.join("daemon-a-root").join("live.txt");
+    let db_local = base.join("daemon-b-root").join("live.txt");
+    fs::write(&da_local, b"round 1").unwrap();
+
+    let (ca_stop, ca_rx) = watch::channel(false);
+    let (cb_stop, cb_rx) = watch::channel(false);
+    let ta = tokio::spawn(async move { da.run_loop(ca_rx).await });
+    let tb = tokio::spawn(async move { db.run_loop(cb_rx).await });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fs::read(&db_local).ok().as_deref() != Some(b"round 1") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("daemon loops should auto-sync without manual calls");
+
+    let _ = ca_stop.send(true);
+    let _ = cb_stop.send(true);
+    ta.await.unwrap().unwrap();
+    tb.await.unwrap().unwrap();
+    let _ = srv_stop.send(true);
+    srv_task.await.unwrap();
+
+    // Rebind the exact same server address from a fresh runtime on existing data dir.
+    let runtime2 = ServerRuntime::open(&data_dir).unwrap();
+    let listener2 = TcpListener::bind(addr).await.unwrap();
+    let (srv_stop2, srv_rx2) = watch::channel(false);
+    let srv_task2 = tokio::spawn(async move { serve_tcp(runtime2.clone(), listener2, srv_rx2).await.unwrap() });
+
+    let mut a2 = mk("daemon-a", &token_a);
+    let mut b2 = mk("daemon-b", &token_b);
+    fs::write(&da_local, b"after restart").unwrap();
+    a2.sync_once().await.unwrap();
+    b2.sync_once().await.unwrap();
+    assert_eq!(fs::read(&db_local).unwrap(), b"after restart");
+    assert_eq!(fs::read(sync_root.join("live.txt")).unwrap(), b"after restart");
+
+    let _ = srv_stop2.send(true);
+    srv_task2.await.unwrap();
+}

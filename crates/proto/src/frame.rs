@@ -94,6 +94,7 @@ mod tests {
             last_server_rev: 42,
             filter_version: 3,
             capabilities: 1,
+            auth_token: String::new(),
         };
         let (mut writer, mut reader) = tokio::io::duplex(64);
         let encoded = hello.encode_to_vec();

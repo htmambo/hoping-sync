@@ -1,0 +1,645 @@
+use crate::{open_store, verify_root_identity};
+use hoping_sync_core::hash::{digest_from_slice, hex_digest, Digest, LEAF_SIZE};
+use hoping_sync_core::merge::{ClientIntent, FileMeta};
+use hoping_sync_core::rules::{
+    checked_join, ensure_parent_dirs, system_time_from_nanos, system_time_to_nanos, validate_relative_path,
+};
+use hoping_sync_core::store::{
+    ClientChangeInput, CommitOutcome, EntryRecord, IngestSpec, PlannedKind, PlannedOp, ServerStore,
+    KIND_DELETED, KIND_DIR, KIND_FILE,
+};
+use hoping_sync_net::tls::{accept_tls, server_acceptor};
+use hoping_sync_net::FramedStream;
+use hoping_sync_proto::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File, FileTimes, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+pub const STAGE_DIR_NAME: &str = ".hoping-sync-stage-srv";
+const TRASH_DIR_NAME: &str = ".hoping-sync-trash";
+const SNAPSHOT_PAGE_SIZE: usize = 1_000;
+const MAX_BATCH_OPS: usize = 2_000;
+
+type SyncFramed = FramedStream<tokio_rustls::TlsStream<TcpStream>>;
+
+pub struct ServerRuntime {
+    pub data_dir: PathBuf,
+    pub store: Arc<Mutex<ServerStore>>,
+    space_locks: std::sync::Mutex<HashMap<i64, Arc<Mutex<()>>>>,
+}
+
+impl ServerRuntime {
+    pub fn open(data_dir: &Path) -> Result<Arc<Self>, String> {
+        let (_, store) = open_store(data_dir)?;
+        let runtime = Arc::new(Self {
+            data_dir: data_dir.to_path_buf(),
+            store: Arc::new(Mutex::new(store)),
+            space_locks: std::sync::Mutex::new(HashMap::new()),
+        });
+        runtime.recover_pending_batches(None)?;
+        Ok(runtime)
+    }
+
+    pub fn store(&self) -> std::sync::MutexGuard<'_, ServerStore> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn space_lock(&self, space_id: i64) -> Arc<Mutex<()>> {
+        let mut map = self.space_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(space_id).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    pub fn issue_token(&self, space_name: &str, device_name: &str) -> Result<String, String> {
+        let space_id = self
+            .store()
+            .space_by_name(space_name)?
+            .ok_or_else(|| format!("Space「{space_name}」不存在"))?
+            .id;
+        self.store().issue_space_token(space_id, device_name)
+    }
+
+    pub fn recover_now(&self) -> Result<(), String> {
+        self.recover_pending_batches(None)
+    }
+
+    fn recover_space(&self, space_id: i64) -> Result<(), String> {
+        self.recover_pending_batches(Some(space_id))
+    }
+
+    fn recover_pending_batches(&self, only_space: Option<i64>) -> Result<(), String> {
+        let journals = self.store().batch_journals()?;
+        for (journal_id, json) in journals {
+            let batch: RecoveryBatch = serde_json::from_str(&json).map_err(|err| format!("恢复日志 {journal_id} 损坏：{err}"))?;
+            if only_space.is_some_and(|s| s != batch.space_id) {
+                continue;
+            }
+            let lock = self.space_lock(batch.space_id);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let root = self.space_root_checked(batch.space_id)?;
+            apply_batch_fs(&root, &batch)?;
+            let mut store = self.store();
+            store.commit_planned(batch.space_id, &batch.client_id, batch.filter_version, &batch.planned)?;
+            for tid in &batch.consumed_transfers {
+                store.cleanup_ingest(tid)?;
+            }
+            store.delete_pending_op(&journal_id)?;
+        }
+        Ok(())
+    }
+
+    fn space_root_checked(&self, space_id: i64) -> Result<PathBuf, String> {
+        let space = self.store().space_by_id(space_id)?.ok_or("Space 不存在")?;
+        verify_root_identity(Path::new(&space.root_path), space.root_dev, space.root_ino)
+    }
+}
+
+pub fn stage_dir(root: &Path) -> Result<PathBuf, String> {
+    let dir = root.join(STAGE_DIR_NAME);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => (),
+        Ok(_) => return Err("服务端暂存目录被非普通目录占用".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
+        }
+        Err(err) => return Err(err.to_string()),
+    }
+    Ok(dir)
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoveryItem {
+    write_path: String,
+    staged_path: Option<String>,
+    is_delete: bool,
+    mtime_ns: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoveryBatch {
+    space_id: i64,
+    client_id: String,
+    filter_version: u32,
+    planned: Vec<PlannedOp>,
+    items: Vec<RecoveryItem>,
+    consumed_transfers: Vec<String>,
+    trash_subfolder: String,
+}
+
+fn set_file_mtime(path: &Path, mtime_ns: i64) -> Result<(), String> {
+    let file = OpenOptions::new().write(true).open(path).map_err(|err| format!("打开文件设置时间失败 {}：{err}", path.display()))?;
+    file.set_times(FileTimes::new().set_modified(system_time_from_nanos(mtime_ns))).map_err(|err| err.to_string())
+}
+
+fn apply_batch_fs(root: &Path, batch: &RecoveryBatch) -> Result<(), String> {
+    for p in &batch.planned {
+        if let PlannedKind::PutEntry { value, .. } = &p.kind {
+            if value.kind == KIND_DIR {
+                ensure_parent_dirs(root, &p.path)?;
+                let dir = checked_join(root, &p.path)?;
+                if !dir.exists() {
+                    fs::create_dir(&dir).map_err(|err| err.to_string())?;
+                }
+            }
+        }
+    }
+    for item in &batch.items {
+        if let Some(src) = &item.staged_path {
+            let src_path = Path::new(src);
+            let target = ensure_parent_dirs(root, &item.write_path)?;
+            if src_path.is_file() {
+                set_file_mtime(src_path, item.mtime_ns)?;
+                fs::rename(src_path, &target).map_err(|err| format!("原子写入 {} 失败：{err}", item.write_path))?;
+            } else if !target.is_file() {
+                return Err(format!("暂存源与目标都不存在：{}", item.write_path));
+            }
+        }
+    }
+    for item in &batch.items {
+        if item.is_delete {
+            let live = checked_join(root, &item.write_path)?;
+            if live.exists() {
+                let trash_root = root.join(TRASH_DIR_NAME);
+                match fs::symlink_metadata(&trash_root) {
+                    Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => return Err("回收目录不是普通目录".into()),
+                    Ok(_) => (),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&trash_root).map_err(|e| e.to_string())?,
+                    Err(err) => return Err(err.to_string()),
+                }
+                let trash_dest = trash_root.join(&batch.trash_subfolder).join(&item.write_path);
+                if let Some(parent) = trash_dest.parent() {
+                    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                }
+                fs::rename(&live, &trash_dest).map_err(|err| format!("移入回收目录失败 {}：{err}", item.write_path))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn serve_tcp(runtime: Arc<ServerRuntime>, listener: TcpListener, mut shutdown: watch::Receiver<bool>) -> Result<SocketAddr, String> {
+    let addr = listener.local_addr().map_err(|err| err.to_string())?;
+    let acceptor = server_acceptor(&runtime.data_dir)?;
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (socket, _) = accepted.map_err(|err| err.to_string())?;
+                socket.set_nodelay(true).ok();
+                let acceptor = acceptor.clone();
+                let runtime = runtime.clone();
+                tasks.spawn(async move {
+                    if let Ok(tls) = accept_tls(&acceptor, socket).await {
+                        tokio::task::spawn_blocking(move || {
+                            let rt = tokio::runtime::Handle::current();
+                            let _ = handle_connection_sync(tls, runtime, &rt);
+                        })
+                        .await
+                        .ok();
+                    }
+                });
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    }
+    Ok(addr)
+}
+
+fn err_envelope(code: ErrorCode, message: impl Into<String>) -> ServerEnvelope {
+    ServerEnvelope {
+        payload: Some(ServerPayload::Error(ErrorReply {
+            code: code as u32,
+            message: message.into(),
+            retry_after_ms: 1_000,
+        })),
+    }
+}
+
+fn send_sync(framed: &mut SyncFramed, env: &ServerEnvelope, rt: &tokio::runtime::Handle) -> Result<(), String> {
+    rt.block_on(framed.send(env)).map_err(|err| err.to_string())
+}
+
+fn recv_sync(framed: &mut SyncFramed, rt: &tokio::runtime::Handle) -> Result<Option<ClientEnvelope>, String> {
+    rt.block_on(framed.recv()).map_err(|err| err.to_string())
+}
+
+fn entry_to_proto(entry: &EntryRecord) -> EntryMeta {
+    EntryMeta {
+        path: entry.path.clone(),
+        kind: entry.kind as u32,
+        size: entry.size.max(0) as u64,
+        mtime_ns: entry.mtime_ns,
+        content_hash: entry.content_hash.map(|h| h.to_vec()).unwrap_or_default(),
+        entry_rev: entry.entry_rev,
+    }
+}
+
+fn opt_digest(bytes: &[u8]) -> Result<Option<Digest>, String> {
+    if bytes.is_empty() { Ok(None) } else { digest_from_slice(bytes).map(Some) }
+}
+
+fn handle_connection_sync(stream: tokio_rustls::TlsStream<TcpStream>, runtime: Arc<ServerRuntime>, rt: &tokio::runtime::Handle) -> Result<(), String> {
+    let mut framed = FramedStream::with_max_frame(stream, MAX_STREAM_FRAME);
+    let first = recv_sync(&mut framed, rt)?.ok_or("客户端未发送 Hello 即断开")?;
+    let ClientPayload::Hello(hello) = first.payload.ok_or("空握手消息")? else {
+        return Err("首条消息必须为 Hello".into());
+    };
+    let space = match runtime.store().space_by_name(&hello.space_name)? {
+        Some(s) => s,
+        None => {
+            send_sync(&mut framed, &err_envelope(ErrorCode::PermissionDenied, "Space 不存在"), rt)?;
+            return Ok(());
+        }
+    };
+    let Some(identity) = runtime.store().authenticate_token(&hello.auth_token, space.id)? else {
+        send_sync(&mut framed, &err_envelope(ErrorCode::AuthFailed, "令牌无效、已被吊销或不属于该 Space"), rt)?;
+        return Ok(());
+    };
+    let Ok((major, minor)) = negotiate(
+        VersionRange { min_major: hello.min_major, max_major: hello.max_major, max_minor: hello.max_minor },
+        VersionRange::current(),
+    ) else {
+        send_sync(&mut framed, &err_envelope(ErrorCode::VersionIncompatible, "协议主版本不兼容"), rt)?;
+        return Ok(());
+    };
+    let canonical_root = runtime.space_root_checked(space.id)?;
+    let welcome = Welcome {
+        major,
+        minor,
+        space_id: space.id,
+        head_rev: space.head_rev,
+        filter_version: space.filter_version,
+        max_frame: MAX_STREAM_FRAME as u32,
+        capabilities: 0,
+        root_identity: format!("{}:{}", space.root_dev, space.root_ino),
+        filter_json: space.filter_json.clone(),
+        client_id: identity.client_id.clone(),
+    };
+    send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::Welcome(welcome)) }, rt)?;
+
+    while let Some(env) = recv_sync(&mut framed, rt)? {
+        let Some(payload) = env.payload else { continue };
+        match payload {
+            ClientPayload::PrepareUploads(req) => {
+                match handle_prepare_uploads(&runtime, &canonical_root, space.id, req) {
+                    Ok(msg) => {
+                        send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::PreparedUploads(msg)) }, rt)?;
+                        let finished = recv_upload_stream(&mut framed, &runtime, space.id, rt)?;
+                        send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::UploadsFinished(finished)) }, rt)?;
+                    }
+                    Err(err) => {
+                        let _ = send_sync(&mut framed, &err_envelope(ErrorCode::SourceChanged, err), rt);
+                        break;
+                    }
+                }
+            }
+            ClientPayload::ClientBatch(batch) => {
+                let result = handle_client_batch(&runtime, &canonical_root, space.id, &identity.client_id, &identity.device_name, batch);
+                match result {
+                    Ok(msg) => send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::ClientBatchResult(msg)) }, rt)?,
+                    Err(err) => send_sync(&mut framed, &err_envelope(ErrorCode::BatchStale, err), rt)?,
+                }
+            }
+            ClientPayload::GetSnapshot(_) => {
+                let (head_rev, entries) = runtime.store().snapshot_entries(space.id)?;
+                let space_now = runtime.store().space_by_id(space.id)?.ok_or("Space 不存在")?;
+                if entries.is_empty() {
+                    send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(SnapshotPage {
+                        entries: Vec::new(), done: true, head_rev, filter_version: space_now.filter_version, filter_json: space_now.filter_json,
+                    })) }, rt)?;
+                } else {
+                    let total = entries.len();
+                    for (page_idx, chunk) in entries.chunks(SNAPSHOT_PAGE_SIZE).enumerate() {
+                        let done = (page_idx + 1) * SNAPSHOT_PAGE_SIZE >= total;
+                        let items: Vec<EntryMeta> = chunk.iter().map(entry_to_proto).collect();
+                        send_sync(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(SnapshotPage {
+                            entries: items, done, head_rev, filter_version: space_now.filter_version, filter_json: space_now.filter_json.clone(),
+                        })) }, rt)?;
+                    }
+                }
+            }
+            ClientPayload::DownloadFiles(req) => {
+                if let Err(err) = handle_download_files(&mut framed, &canonical_root, req, rt) {
+                    let _ = send_sync(&mut framed, &err_envelope(ErrorCode::SourceChanged, err), rt);
+                    break;
+                }
+            }
+            _ => {
+                let _ = send_sync(&mut framed, &err_envelope(ErrorCode::InvalidFrame, "当前状态收到不支持的请求"), rt);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, req: PrepareUploadsRequest) -> Result<PreparedUploads, String> {
+    if req.items.len() > MAX_BATCH_OPS {
+        return Err("单批准备上传文件数超过上限".into());
+    }
+    let staging = stage_dir(root)?;
+    let mut items = Vec::with_capacity(req.items.len());
+    for item in req.items {
+        validate_relative_path(&item.path)?;
+        let hash = digest_from_slice(&item.content_hash)?;
+        if item.transfer_id.is_empty() || item.transfer_id.len() > 128 || !item.transfer_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err("transfer_id 格式非法".into());
+        }
+        if let Some(live) = runtime.store().entry_at(space_id, &item.path)? {
+            if live.kind == KIND_FILE && live.size >= 0 && live.size as u64 == item.size && live.content_hash == Some(hash) {
+                items.push(PreparedItem { transfer_id: item.transfer_id, missing_ranges: Vec::new(), skip_upload: true });
+                continue;
+            }
+        }
+        let temp_path = staging.join(format!("{}.part", item.transfer_id));
+        {
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&temp_path).map_err(|err| err.to_string())?;
+            if file.metadata().map_err(|err| err.to_string())?.len() != item.size {
+                file.set_len(item.size).map_err(|err| err.to_string())?;
+            }
+        }
+        runtime.store().open_ingest(&IngestSpec {
+            transfer_id: item.transfer_id.clone(),
+            space_id,
+            target_path: item.path,
+            expected_size: item.size,
+            expected_hash: hash,
+            mtime_ns: item.mtime_ns,
+            temp_path: temp_path.to_string_lossy().into_owned(),
+        })?;
+        let missing = runtime.store().missing_ingest_ranges(&item.transfer_id)?;
+        let mut flat = Vec::with_capacity(missing.len() * 2);
+        for (s, e) in missing {
+            flat.push(s);
+            flat.push(e);
+        }
+        items.push(PreparedItem { transfer_id: item.transfer_id, missing_ranges: flat, skip_upload: false });
+    }
+    Ok(PreparedUploads { items })
+}
+
+fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, space_id: i64, rt: &tokio::runtime::Handle) -> Result<UploadsFinished, String> {
+    loop {
+        let env = recv_sync(framed, rt)?.ok_or("上传流中途断开")?;
+        match env.payload {
+            Some(ClientPayload::UploadChunk(chunk)) => {
+                let info = runtime.store().ingest_info(&chunk.transfer_id)?.ok_or("上传会话不存在")?;
+                if info.space_id != space_id {
+                    return Err("上传会话不属于当前 Space".into());
+                }
+                let mut file = OpenOptions::new().read(true).write(true).open(&info.temp_path).map_err(|err| err.to_string())?;
+                file.seek(SeekFrom::Start(chunk.offset)).map_err(|err| err.to_string())?;
+                file.write_all(&chunk.data).map_err(|err| err.to_string())?;
+                runtime.store().record_ingest_leaf(&chunk.transfer_id, chunk.offset, &chunk.data)?;
+            }
+            Some(ClientPayload::FinishUploads(req)) => {
+                let mut results = Vec::with_capacity(req.transfer_ids.len());
+                for tid in req.transfer_ids {
+                    match finish_one_upload(runtime, space_id, &tid) {
+                        Ok(()) => results.push(UploadResult { transfer_id: tid, ok: true, error: String::new() }),
+                        Err(err) => {
+                            if let Ok(Some(info)) = runtime.store().ingest_info(&tid) {
+                                let _ = fs::remove_file(&info.temp_path);
+                            }
+                            let _ = runtime.store().cleanup_ingest(&tid);
+                            results.push(UploadResult { transfer_id: tid, ok: false, error: err });
+                        }
+                    }
+                }
+                return Ok(UploadsFinished { results });
+            }
+            _ => return Err("上传阶段收到非上传数据帧".into()),
+        }
+    }
+}
+
+fn finish_one_upload(runtime: &ServerRuntime, space_id: i64, tid: &str) -> Result<(), String> {
+    let info = runtime.store().ingest_info(tid)?.ok_or("上传会话不存在")?;
+    if info.space_id != space_id {
+        return Err("上传会话不属于当前 Space".into());
+    }
+    if !runtime.store().missing_ingest_ranges(tid)?.is_empty() {
+        return Err("仍有未上传的字节区间".into());
+    }
+    let path = Path::new(&info.temp_path);
+    if !path.is_file() {
+        return Err("暂存文件不存在".into());
+    }
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    if file.metadata().map_err(|err| err.to_string())?.len() != info.expected_size {
+        return Err("暂存文件尺寸不匹配".into());
+    }
+    file.set_times(FileTimes::new().set_modified(system_time_from_nanos(info.mtime_ns))).map_err(|err| err.to_string())?;
+    file.sync_all().map_err(|err| err.to_string())?;
+    let computed = runtime.store().complete_ingest_hash(tid)?;
+    if computed != info.expected_hash {
+        return Err("暂存内容摘要与声明不符".into());
+    }
+    runtime.store().mark_ingest_ready(tid)
+}
+
+fn handle_client_batch(
+    runtime: &ServerRuntime,
+    root: &Path,
+    session_space_id: i64,
+    client_id: &str,
+    device_name: &str,
+    batch: ClientBatch,
+) -> Result<ClientBatchResult, String> {
+    if batch.ops.len() > MAX_BATCH_OPS {
+        return Err("单批操作数超过上限".into());
+    }
+    runtime.recover_space(session_space_id)?;
+    let space_lock = runtime.space_lock(session_space_id);
+    let _guard = space_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (space_id, planned, batch_id, consumed_transfers, recovery_batch) = {
+        let store = runtime.store();
+        let space = store.space_by_id(session_space_id)?.ok_or("Space 不存在")?;
+        if space.filter_version != batch.filter_version {
+            return Ok(ClientBatchResult {
+                ack: None,
+                events: Vec::new(),
+                head_rev: space.head_rev,
+                need_snapshot: true,
+                filter_version: space.filter_version,
+                filter_json: space.filter_json,
+            });
+        }
+        let space_id = space.id;
+        let mut inputs = Vec::with_capacity(batch.ops.len());
+        for op in &batch.ops {
+            let base_hash = opt_digest(&op.base_hash)?;
+            let intent = match op.op {
+                op_kind::PUT => ClientIntent::Put(FileMeta { size: op.size, mtime_ns: op.mtime_ns, hash: digest_from_slice(&op.content_hash)? }),
+                op_kind::MKDIR => ClientIntent::Mkdir,
+                op_kind::REMOVE => ClientIntent::Remove,
+                _ => return Err("未知 ClientOp 类型".into()),
+            };
+            inputs.push(ClientChangeInput { op_id: op.op_id.clone(), path: op.path.clone(), base_kind: op.base_kind, base_size: op.base_size, base_hash, intent });
+        }
+        let planned = store.plan_client_batch(space_id, batch.filter_version, device_name, &inputs)?;
+        let mut transfer_by_op = HashMap::new();
+        for op in &batch.ops {
+            transfer_by_op.insert(op.op_id.clone(), op.transfer_id.clone());
+        }
+        let mut items = Vec::with_capacity(planned.len());
+        let mut consumed = Vec::new();
+        for p in &planned {
+            let mut staged = None;
+            let mut is_delete = false;
+            let mut mtime_ns = 0i64;
+            match &p.kind {
+                PlannedKind::PutEntry { value, .. } if value.kind == KIND_FILE => {
+                    let tid = transfer_by_op.get(&p.op_id).cloned().unwrap_or_default();
+                    let info = store.ingest_info(&tid)?.ok_or_else(|| format!("操作缺少已上传暂存内容：{}", p.request_path))?;
+                    if info.space_id != space_id || info.state != 1 || info.expected_hash != value.hash.unwrap_or_default() || !Path::new(&info.temp_path).is_file() {
+                        return Err(format!("暂存内容未通过校验：{}", p.request_path));
+                    }
+                    staged = Some(info.temp_path);
+                    mtime_ns = value.mtime_ns;
+                    consumed.push(tid);
+                }
+                PlannedKind::PutEntry { value, .. } if value.kind == KIND_DELETED => {
+                    is_delete = true;
+                }
+                _ => {}
+            }
+            items.push(RecoveryItem {
+                write_path: p.path.clone(),
+                staged_path: staged,
+                is_delete,
+                mtime_ns,
+            });
+        }
+        let mut hash_input = Vec::new();
+        hash_input.extend_from_slice(client_id.as_bytes());
+        for op in &batch.ops {
+            hash_input.extend_from_slice(op.op_id.as_bytes());
+            hash_input.push(0);
+        }
+        let batch_id = format!("b-{}", &hex_digest(blake3::hash(&hash_input).as_bytes())[..24]);
+        if !batch.ops.is_empty() {
+            let rb = RecoveryBatch {
+                space_id,
+                client_id: client_id.to_string(),
+                filter_version: batch.filter_version,
+                planned: planned.clone(),
+                items,
+                consumed_transfers: consumed.clone(),
+                trash_subfolder: batch_id.clone(),
+            };
+            store.save_batch_journal(&batch_id, space_id, &serde_json::to_string(&rb).map_err(|err| err.to_string())?)?;
+            (space_id, planned, batch_id, consumed, Some(rb))
+        } else {
+            (space_id, planned, batch_id, consumed, None)
+        }
+    };
+
+    let outcome: CommitOutcome = if let Some(rb) = &recovery_batch {
+        apply_batch_fs(root, rb)?;
+        let mut store = runtime.store();
+        let committed = store.commit_planned(space_id, client_id, batch.filter_version, &planned)?;
+        for tid in &consumed_transfers {
+            store.cleanup_ingest(tid)?;
+        }
+        store.delete_pending_op(&batch_id)?;
+        committed
+    } else {
+        let head_rev = runtime.store().space_by_id(space_id)?.map_or(0, |s| s.head_rev);
+        CommitOutcome { head_rev, results: Vec::new() }
+    };
+
+    let (ack_items, events, head_rev, need_snapshot, filter_version, filter_json) = {
+        let store = runtime.store();
+        let space_now = store.space_by_id(space_id)?.ok_or("Space 不存在")?;
+        let mut ack_items = Vec::with_capacity(outcome.results.len());
+        for (p, r) in planned.iter().zip(outcome.results.iter()) {
+            let current = store.entry_at(space_id, &p.path)?;
+            let server_original = store.entry_at(space_id, &p.request_path)?;
+            ack_items.push(AckItem {
+                op_id: r.op_id.clone(),
+                outcome: r.outcome.clone(),
+                server_entry_rev: current.as_ref().map_or(r.entry_rev, |e| e.entry_rev),
+                detail_path: p.path.clone(),
+                entry: current.as_ref().map(entry_to_proto),
+                request_path: p.request_path.clone(),
+                server_entry: server_original.as_ref().map(entry_to_proto),
+            });
+        }
+        let span = space_now.head_rev - batch.client_cursor;
+        let need_snapshot = batch.client_cursor > space_now.head_rev || batch.client_cursor < 0 || span > 50_000;
+        let events = if need_snapshot {
+            Vec::new()
+        } else {
+            store.changes_since(space_id, batch.client_cursor, 50_001)?
+                .into_iter()
+                .map(|c| EventOp {
+                    rev: c.rev,
+                    kind: c.event_kind,
+                    entry: Some(entry_to_proto(&c.entry)),
+                    path: c.path,
+                    filter_version: c.filter_version,
+                    origin_client: c.origin_client,
+                })
+                .collect()
+        };
+        (ack_items, events, space_now.head_rev, need_snapshot, space_now.filter_version, space_now.filter_json)
+    };
+
+    Ok(ClientBatchResult {
+        ack: Some(AckBatch { head_rev, items: ack_items }),
+        events,
+        head_rev,
+        need_snapshot,
+        filter_version,
+        filter_json,
+    })
+}
+
+fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: DownloadFilesRequest, rt: &tokio::runtime::Handle) -> Result<(), String> {
+    let mut sources = Vec::with_capacity(req.items.len());
+    for item in &req.items {
+        let path = checked_join(root, &item.path)?;
+        let file = File::open(&path).map_err(|err| format!("打开下载文件失败 {}：{err}", item.path))?;
+        let meta = file.metadata().map_err(|err| err.to_string())?;
+        if !meta.is_file() {
+            return Err(format!("下载目标不是普通文件：{}", item.path));
+        }
+        sources.push((item, file, meta));
+    }
+    for (index, (item, mut file, meta)) in sources.into_iter().enumerate() {
+        let index = index as u32;
+        let mtime_ns = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);
+        send_sync(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileStart(DownloadFileStart {
+            index, path: item.path.clone(), size: meta.len(), mtime_ns, content_hash: item.expected_hash.clone(),
+        })) }, rt)?;
+        let mut offset = 0u64;
+        let mut buf = vec![0u8; LEAF_SIZE as usize];
+        loop {
+            let count = file.read(&mut buf).map_err(|err| err.to_string())?;
+            if count == 0 {
+                break;
+            }
+            send_sync(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk {
+                index, offset, data: buf[..count].to_vec(),
+            })) }, rt)?;
+            offset += count as u64;
+        }
+        send_sync(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd {
+            index, content_hash: item.expected_hash.clone(),
+        })) }, rt)?;
+    }
+    Ok(())
+}

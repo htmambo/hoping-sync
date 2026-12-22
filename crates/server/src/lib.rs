@@ -1,3 +1,5 @@
+pub mod engine;
+
 use hoping_sync_core::store::ServerStore;
 use hoping_sync_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use serde::{Deserialize, Serialize};
@@ -71,6 +73,7 @@ pub fn init_data_dir(data_dir: &Path, listen: Option<&str>) -> Result<ServerConf
         config
     };
     let _store = ServerStore::open(&database_path(data_dir), config.durability_strict)?;
+    hoping_sync_net::tls::ensure_server_pki(data_dir)?;
     Ok(config)
 }
 

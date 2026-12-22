@@ -86,15 +86,42 @@
 - 需重规划/重同步：`FilterMismatch`（重拉 Space 过滤配置与快照）、`CursorTooOld`（拉取一致性快照后从 `snapshot_rev` 重新订阅）、`ConflictReload`（重读 `entries` 后重新规划）。
 - 不可自动重试（直接报告）：`AuthFailed`、`PermissionDenied`、`PathInvalid`、`InsufficientSpace`、`SourceChanged`（源文件读取期间变化，仅重新标脏该文件进入下一轮去抖，不中断整任务）、`VersionIncompatible`、`InvalidFrame`。
 
-## 9. 当前分支实现进度
+## 9. 网络会话与流式消息（M2 已实现）
 
-本分支（`feat/client-server-architecture`）已完成并验证：
+### 9.1 传输加密与客户端认证
+
+- 网络底层当前为 **TLS 1.3（`rustls` + `ring`）承载的 `FramedStream`**，控制消息与文件数据在同一条持久 TLS 流上按请求阶段顺序收发；`MAX_STREAM_FRAME = 4 MiB`。
+- 服务端首次 `init` 生成私有根 CA（`ca.pem`/`ca-key.pem`）与服务器证书（`server.pem`/`server-key.pem`，SAN 固定为 `hoping-sync-server`）。客户端使用钉住（只信任）该 `ca.pem` 的 `RootCertStore` 和固定域名 `hoping-sync-server` 完成服务端身份认证，不依赖公共 CA 或 IP SAN。
+- 管理员通过 `hoping-sync-server client invite` 为指定 Space 与设备签发高熵令牌（`hs1_...`），数据库只保存令牌 BLAKE3 哈希。令牌在 TLS 加密通道内的 `Hello.auth_token` 中提交；服务端校验哈希、`space_id` 和客户端未吊销状态，得到服务端分配的 `token client_id` 与 `device_name`（客户端不能伪造冲突命名设备名）。令牌认证当前非 mTLS；吊销后新连接立即拒绝。
+- 建议每台客户端设备使用独立签发的令牌：`changes.origin_client` 记录令牌对应的 `client_id`。
+
+### 9.2 持久连接上的消息状态机（`ClientEnvelope` / `ServerEnvelope`）
+
+连接建立后客户端发送 `Hello`，服务端回 `Welcome`（含协商版本、`space_id`、`head_rev`、`filter_version`、`filter_json`、服务端分配 `client_id`）。之后一个轮次按固定序列执行：
+
+1. （需要时）`GetSnapshot` → 服务端在单个 SQLite 一致性读事务中取 `(head_rev, entries)` 快照，再按 1,000 条分页连续回 `SnapshotPage`（最后一页 `done=true`）。
+2. `PrepareUploads`（含 `transfer_id, path, size, mtime_ns, content_hash` 列表）→ 服务端回 `PreparedUploads`（每项含展平的缺失 `[start, end)` 区间 `missing_ranges` 和 `skip_upload`）。
+   - 若服务端目标路径已是相同尺寸与哈希的活文件 → `skip_upload=true`，客户端不发字节。
+   - 服务端为其他文件在 Space 内 `.hoping-sync-stage-srv/<transfer_id>.part` 预建稀疏文件并打开 `ingest_sessions`（已存在会话保留已写区间实现跨进程续传）。
+3. 客户端连续发送 `UploadChunk { transfer_id, offset, data }`（无逐块响应，`data` 按 1 MiB 叶块对齐且非末叶满 1 MiB），随后发送 `FinishUploads { transfer_ids }` → 服务端回 `UploadsFinished`。
+   - 服务端收到每个叶块即写入文件 offset 并在同一 SQLite 事务内记录叶哈希与合并区间；完成时对全部叶哈希按序计算 `content_hash` 比对、`sync_all` 后置 `state=1`。
+   - 校验失败的暂存文件被清理，下一轮重传；连接中途断开已记录区间保留，重连后只补传缺失字节。
+4. `ClientBatch`（可为空以纯拉取变更）→ 服务端在**该 Space 的短提交锁**内执行：恢复未完成批次 → 过滤版本检查（不一致回 `need_snapshot`）→ `plan_client_batch` → 写 `pending_ops` 批次恢复日志 → 暂存文件 `rename` 原子落盘、删除项 `rename` 移入 `.hoping-sync-trash/<batch_id>/<原路径>` → 单事务 `commit_planned`（路径 `entry_rev` CAS + `processed_ops` 幂等）→ 清理日志与已消费上传记录 → 释放锁后回 `ClientBatchResult`（`ack` + `events` + `head_rev`）。
+   - 进程崩溃遗留的 `client_batch` 日志在服务端启动或下次提交前按相同顺序重放文件 rename 和幂等 DB 提交，再清理日志。
+5. `DownloadFiles`（非空项）→ 服务端先预检全部路径安全与普通文件属性，再按顺序流式回 `DownloadFileStart` → `DownloadChunk*` → `DownloadFileEnd`。
+   - 客户端写入本地 `.hoping-sync-stage/` 临时文件并流式 `ContentHasher` 校验，核对总哈希后设置 mtime 并原子 `rename` 到目标路径；所有下载成功后才在一个 SQLite 事务中提交 `base_entries`/`local_entries` 并推进 `last_server_rev`（失败不推进游标，下轮按哈希幂等重放）。
+
+常驻循环（`hoping-sync-client run` 或引擎 `run_loop`）复用同一条持久 TLS 连接按 `poll_interval_ms`（默认 1000ms）轮询本地扫描与远端变更；网络异常时连接丢弃并按 0.5s 起指数退避（上限 30s）重连。远端变更在当前轮询周期内被感知（常驻连接零握手开销）；服务端主动长轮询推送与 QUIC 通道为后续优化项。
+
+## 10. 当前分支实现进度与后续里程碑
+
+已完成并验证：
 
 - 工作区包与二进制命名切换、`gui` feature 隔离、无头客户端二进制（无 WebKit/Tauri 动态库链接）。
-- `hoping-sync-proto` 帧编解码、Protobuf 消息定义、版本区间协商、结构化错误码。
-- `hoping-sync-core` 哈希、区间合并、路径/过滤/冲突命名、三方合并纯函数、`RevTracker` 水位线。
-- 服务端 SQLite 存储（Space/客户端/条目/版本日志/游标/上传会话与区间/`pending_ops`/`processed_ops` 幂等重放）与客户端 SQLite 索引（`client_id`、`base_entries`、`local_entries` 持久 `outbox`、游标 CAS 推进）。
-- `hoping-sync-net` 通用帧流（已在真实 loopback TCP 上测试）。
-- `hoping-sync-server` CLI（`init`、`space add/list`、`status`）与无头 `hoping-sync-client` CLI（`init`、`status`、`protocol-version`）。
+- `hoping-sync-proto` 帧编解码、Protobuf 消息与信封、版本区间协商、结构化错误码。
+- `hoping-sync-core` 哈希、区间合并、路径/过滤/冲突命名、三方合并纯函数、`RevTracker`，以及服务端/客户端 SQLite 存储与 CAS/幂等/恢复接口。
+- TLS 1.3 证书初始化与钉住 CA 客户端连接、令牌签发/鉴权/吊销。
+- 服务端 `serve` 常驻监听与完整上传、摄入续传、原子提交/恢复日志、删除回收、事件与快照下发、下载流。
+- 客户端 `hoping-sync-client-engine` 与无头 CLI `sync-once` / `run`：本地扫描缓存、快照三方对齐、持久 outbox、流式上传下载、冲突双版本保留与收敛、保护删除恢复与传播删除回收。
 
-尚未在本里程碑实现（后续按 M2/M3 接入）：mTLS/邀请码网络握手与证书签发、QUIC/TLS 网络监听与 `serve` 常驻 RPC 循环、服务端文件摄入暂存与 `pending_ops` 原子 rename 执行器、客户端 watcher 与实际上传下载会话、FastCDC/CAS/小文件压缩。现有 `hoping-sync-server` 与无头客户端 CLI 不会伪装成已在执行同步；旧桌面 GUI 同步链路保持原行为可用。
+尚未实现（后续里程碑）：mTLS 证书认证替换令牌、QUIC 与 TCP 端口自适应多路复用、服务端长轮询即时推送（替代客户端周期轮询拉取）、服务端外部目录变更 watcher 接入版本日志（当前外部直接改服务端目录需在后续接入 watcher 后自动广播）、FastCDC 块级差分与 CAS 秒传、小文件聚合压缩、failpoint 断电级故障注入矩阵。旧 GUI 的 NAS/rsync 任务尚未切换到新引擎。
