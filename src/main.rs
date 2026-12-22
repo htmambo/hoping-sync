@@ -164,6 +164,7 @@ fn update_rows(
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    platform::cleanup_orphan_nas_helpers();
     #[cfg(not(feature = "ui-smoke"))]
     let data = app.path().app_data_dir()?;
     #[cfg(feature = "ui-smoke")]

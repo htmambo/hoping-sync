@@ -179,6 +179,88 @@ fn local_background_scans_only_watched_paths_on_both_sides() {
 }
 
 #[test]
+fn interrupted_batch_keeps_committed_files_and_resumes_the_remainder() {
+    let (_temp, left, right, job) = setup();
+    for index in 0..130 {
+        fs::write(left.join(format!("file-{index:03}")), index.to_string()).unwrap();
+    }
+    let cancel = AtomicBool::new(false);
+    let mut checkpoints = 0;
+    let result = synchronize(&job, None, None, Run::Apply, &cancel, |phase| {
+        if phase == "校验并写入中…" {
+            checkpoints += 1;
+            if checkpoints == 2 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    assert!(result.is_err());
+    for index in 0..128 {
+        assert_eq!(
+            fs::read_to_string(right.join(format!("file-{index:03}"))).unwrap(),
+            index.to_string()
+        );
+    }
+    assert!(!right.join("file-128").exists());
+    assert!(right.join(".hoping-sync-stage").is_dir());
+
+    cancel.store(false, Ordering::Relaxed);
+    let (_, report) = run(&job, None);
+    assert_eq!(report.uploaded, 2);
+    assert_eq!(report.downloaded, 0);
+    assert_eq!(fs::read_to_string(right.join("file-129")).unwrap(), "129");
+    assert!(!right.join(".hoping-sync-stage").exists());
+}
+
+#[test]
+fn transfer_batches_bound_file_count_and_bytes() {
+    let paths = (0..130)
+        .map(|index| format!("file-{index}"))
+        .collect::<Vec<_>>();
+    let files = paths
+        .iter()
+        .map(|path| {
+            (
+                path.clone(),
+                FileState {
+                    hash: "hash".into(),
+                    size: 64 * 1024 * 1024,
+                    stamp: String::new(),
+                },
+            )
+        })
+        .collect();
+    let snapshot = Snapshot {
+        files,
+        ..Default::default()
+    };
+    assert_eq!(transfer_batch_end(&paths, &snapshot, 0, false), 2);
+    assert_eq!(transfer_batch_end(&paths, &snapshot, 2, false), 4);
+    assert_eq!(transfer_batch_end(&paths, &snapshot, 0, true), 1);
+
+    let small = Snapshot {
+        files: snapshot
+            .files
+            .iter()
+            .map(|(path, file)| {
+                (
+                    path.clone(),
+                    FileState {
+                        size: 1,
+                        ..file.clone()
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    assert_eq!(transfer_batch_end(&paths, &small, 0, false), 128);
+    assert_eq!(transfer_batch_end(&paths, &small, 128, false), 130);
+    assert_eq!(transfer_batch_end(&paths, &small, 0, true), 64);
+    assert_eq!(transfer_batch_end(&paths, &small, 64, true), 128);
+}
+
+#[test]
 fn estimates_only_with_measured_progress() {
     let mut digest = DigestProgress::new(4, 400);
     let elapsed = Duration::from_secs(25);
@@ -374,6 +456,7 @@ fn preserve_nonempty_unshared_and_intentionally_empty_directories() {
 fn apply_reuses_preview_digests() {
     let (_root, left, right, job) = setup();
     fs::write(left.join("a"), "content").unwrap();
+    fs::write(right.join("a"), "other").unwrap();
     let cancel = AtomicBool::new(false);
     let (preview, _) = synchronize(&job, None, None, Run::Preview, &cancel, |_| {}).unwrap();
     let mut phases = Vec::new();
@@ -382,6 +465,32 @@ fn apply_reuses_preview_digests() {
     })
     .unwrap();
     assert!(phases.iter().all(|phase| !phase.contains("计算摘要")));
+    assert_eq!(fs::read(right.join("a")).unwrap(), b"other");
+    assert_eq!(fs::read(left.join("a")).unwrap(), b"other");
+}
+
+#[test]
+fn one_sided_preview_defers_digests_until_apply() {
+    let (_root, left, right, job) = setup();
+    fs::write(left.join("a"), "content").unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut preview_phases = Vec::new();
+    let (preview, report) = synchronize(&job, None, None, Run::Preview, &cancel, |phase| {
+        preview_phases.push(phase)
+    })
+    .unwrap();
+    assert_eq!(report.uploaded, 1);
+    assert!(preview_phases
+        .iter()
+        .all(|phase| !phase.contains("计算摘要")));
+    assert!(preview[0].files["a"].hash.is_empty());
+
+    let mut apply_phases = Vec::new();
+    synchronize(&job, None, Some(&preview), Run::Apply, &cancel, |phase| {
+        apply_phases.push(phase)
+    })
+    .unwrap();
+    assert!(apply_phases.iter().any(|phase| phase.contains("计算摘要")));
     assert_eq!(fs::read(right.join("a")).unwrap(), b"content");
 }
 
@@ -510,11 +619,7 @@ fn clients_share_a_hub_but_keep_independent_history() {
         assert_eq!(fs::read(folder.join(name)).unwrap(), b"new from first");
         assert_eq!(fs::read(folder.join(saved)).unwrap(), b"new from second");
     }
-    assert!(!hub.read_dir().unwrap().any(|entry| entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".hoping-sync-stage-")));
+    assert!(!hub.join(".hoping-sync-stage").exists());
 }
 
 #[test]

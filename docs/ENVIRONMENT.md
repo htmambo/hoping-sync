@@ -8,7 +8,7 @@
 
 本地复制和 NAS 传输都会调用 rsync。本机需要 **rsync 3.2.7 或更高版本**；NAS 模式的 NAS 端也需满足相同版本要求。
 
-应用使用 `--secluded-args`、`--outbuf=L`、`--from0`、`--files-from` 等参数。`--secluded-args` 名称由 [rsync 3.2.7](https://download.samba.org/pub/rsync/NEWS) 开始提供。macOS 自带的 `openrsync` 或仅兼容 rsync 2.6.9 的命令不满足要求。
+应用使用 `--secluded-args`、`--outbuf=L`、`--from0`、`--files-from`、`--partial`、`--compress`、`--skip-compress` 等参数。`--secluded-args` 名称由 [rsync 3.2.7](https://download.samba.org/pub/rsync/NEWS) 开始提供。macOS 自带的 `openrsync` 或仅兼容 rsync 2.6.9 的命令不满足要求。
 
 | 系统 | 客户端查找顺序 |
 | --- | --- |

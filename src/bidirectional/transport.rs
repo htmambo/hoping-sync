@@ -362,8 +362,10 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
     let mut messages = Vec::new();
     let mut report = |message| messages.push(message);
     let mut scan = ScanProgress::new(&cancel, true, &mut report);
-    let (mut local, before) =
+    let (mut local, mut before) =
         Peer::open(client.to_str().unwrap(), None, false, None, &mut scan).unwrap();
+    let paths = before.files.keys().cloned().collect::<Vec<_>>();
+    local.ensure_hashes(&mut before, &paths, &mut scan).unwrap();
     scan.begin("NAS", hub.to_str().unwrap());
     let mut remote = Remote::start(
         test_endpoint(&temp),
@@ -375,7 +377,11 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
         &mut scan,
     )
     .unwrap();
-    let snapshot = remote.snapshot(None, &mut scan).unwrap();
+    let mut snapshot = remote.snapshot(None, &mut scan).unwrap();
+    let paths = snapshot.files.keys().cloned().collect::<Vec<_>>();
+    remote
+        .ensure_hashes(&mut snapshot, &paths, &mut scan)
+        .unwrap();
     assert!(messages
         .iter()
         .any(|message| message.contains("NAS · 第 1 项\n")));
@@ -399,6 +405,9 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
         &mut |completed, path| transfers.push(format!("下载 {completed} {path}")),
     )
     .unwrap();
+    assert!(local.commit("文档 1", "-", "wrong").is_err());
+    peer.stage(&mut local, &["文档 1".into()], &cancel, &mut |_, _| {})
+        .unwrap();
     assert_eq!(transfers, ["上传 0 upload", "下载 0 文档 1"]);
     assert_eq!(fs::read(hub.join("upload")).unwrap(), b"old");
     peer.commit(
@@ -412,6 +421,10 @@ fn remote_protocol_stages_uploads_and_downloads_through_rsync() {
         .unwrap();
     assert_eq!(fs::read(hub.join("upload")).unwrap(), b"new");
     assert_eq!(fs::read(client.join("文档 1")).unwrap(), b"download");
+    peer.finish().unwrap();
+    local.finish().unwrap();
+    assert!(!hub.join(".hoping-sync-stage").exists());
+    assert!(!client.join(".hoping-sync-stage").exists());
     let saved = peer.trash("upload", &before.files["upload"].hash).unwrap();
     assert_eq!(fs::read(hub.join(saved)).unwrap(), b"new");
     fs::create_dir_all(hub.join("-目录/子 目录")).unwrap();
@@ -505,14 +518,27 @@ impl Remote {
         #[cfg(windows)]
         let (socket, shell) = (None, platform::remote_shell(job.port, true));
         command.arg(address).arg(format!(
-            "/usr/bin/bash --noprofile --norc -c '{}'",
-            HELPER.replace('\'', "'\\''")
+            "/usr/bin/bash --noprofile --norc -c '{}' {}",
+            HELPER.replace('\'', "'\\''"),
+            platform::NAS_HELPER_MARKER
         ));
         Self::start(command, path, root, socket, shell, identity, scan)
     }
 }
 
 impl Peer {
+    pub(super) fn ensure_hashes(
+        &mut self,
+        snapshot: &mut Snapshot,
+        paths: &[String],
+        scan: &mut ScanProgress<'_>,
+    ) -> Result<()> {
+        match self {
+            Self::Local(peer) => peer.ensure_hashes(snapshot, paths, scan),
+            Self::Nas(peer) => peer.ensure_hashes(snapshot, paths, scan),
+        }
+    }
+
     pub(super) fn verify(&mut self, path: &str, hash: &str) -> Result<()> {
         match self {
             Self::Local(peer) => peer.verify(path, hash),
@@ -552,6 +578,16 @@ impl Peer {
         }
     }
 
+    pub(super) fn finish(&mut self) -> Result<()> {
+        match self {
+            Self::Local(peer) => peer.finish(),
+            Self::Nas(peer) => match peer.request(&["finish"])?.as_str() {
+                "ok" => Ok(()),
+                _ => Err("NAS 暂存清理响应异常".into()),
+            },
+        }
+    }
+
     pub(super) fn stage(
         &mut self,
         target: &mut Peer,
@@ -564,9 +600,7 @@ impl Peer {
             (Self::Local(from), Self::Local(to)) => from.stage(to, paths, cancel, progress),
             (Self::Local(from), Self::Nas(to)) => {
                 let stage = to.request(&["stage"])?;
-                if !stage.strip_prefix(".hoping-sync-stage-").is_some_and(|id| {
-                    id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                }) {
+                if stage != ".hoping-sync-stage" {
                     return Err("无效暂存目录".into());
                 }
                 to.transfer(
@@ -758,8 +792,6 @@ impl Remote {
             }
         };
         snapshot.cursor = peer.cursor.clone();
-        let mut pending = Vec::new();
-        let mut bytes = 0u64;
         let mode = if scan.remote_delta {
             "查询变更"
         } else {
@@ -807,18 +839,27 @@ impl Remote {
                         .filter(|file| {
                             file.size == size && file.stamp == stamp && !stamp.is_empty()
                         });
-                    let hash = if let Some(file) = cached {
-                        file.hash.clone()
-                    } else {
-                        pending.push(name.clone());
-                        bytes = bytes.saturating_add(size);
-                        String::new()
-                    };
+                    let hash = cached.map_or_else(String::new, |file| file.hash.clone());
                     snapshot.files.insert(name, FileState { hash, size, stamp });
                 }
                 _ => return Err(format!("请先移出符号链接或特殊文件：{name}")),
             }
         }
+        Ok(snapshot)
+    }
+
+    pub(super) fn ensure_hashes(
+        &mut self,
+        snapshot: &mut Snapshot,
+        paths: &[String],
+        scan: &mut ScanProgress<'_>,
+    ) -> Result<()> {
+        let pending = paths
+            .iter()
+            .filter(|name| snapshot.files[*name].hash.is_empty())
+            .cloned()
+            .collect::<Vec<_>>();
+        let bytes = pending.iter().map(|name| snapshot.files[name].size).sum();
         let mut index = 0;
         let mut digest = DigestProgress::new(pending.len(), bytes);
         for batch in pending.chunks(128) {
@@ -826,18 +867,13 @@ impl Remote {
             let mut fields = vec!["hash"];
             fields.extend(batch.iter().map(String::as_str));
             fields.push("");
-            peer.send(&fields)?;
+            self.send(&fields)?;
             for path in batch {
                 check(scan.cancel)?;
                 index += 1;
-                let file = snapshot.files.get_mut(path).unwrap();
-                digest.update(
-                    scan,
-                    path,
-                    index,
-                    index == 1 || file.size >= 32 * 1024 * 1024,
-                );
-                let record = peer.field()?;
+                let size = snapshot.files[path].size;
+                digest.update(scan, path, index, index == 1 || size >= 32 * 1024 * 1024);
+                let record = self.field()?;
                 let (hash, name) = record.split_once("  ./").ok_or("摘要格式错误")?;
                 if name != path
                     || hash.len() != 64
@@ -845,14 +881,14 @@ impl Remote {
                 {
                     return Err(format!("摘要与路径不符：{path}"));
                 }
-                file.hash = hash.into();
-                digest.done = digest.done.saturating_add(file.size);
+                snapshot.files.get_mut(path).unwrap().hash = hash.into();
+                digest.done = digest.done.saturating_add(size);
             }
-            if peer.field()? != "ok" {
+            if self.field()? != "ok" {
                 return Err("未完成文件校验".into());
             }
         }
-        Ok(snapshot)
+        Ok(())
     }
 
     fn failure(&mut self) -> String {
@@ -931,6 +967,9 @@ impl Remote {
                 "--ignore-times",
                 "--times",
                 "--no-whole-file",
+                "--partial",
+                "--compress",
+                "--skip-compress=apk/7z/avi/bz2/deb/dmg/flac/gz/heic/iso/jpeg/jpg/m4a/m4v/mkv/mov/mp3/mp4/ogg/ogv/png/rar/tbz/tgz/webm/webp/xz/zip/zst",
                 "--copy-dest=..",
                 "--timeout=180",
                 "--perms",

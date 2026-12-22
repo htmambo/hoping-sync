@@ -541,6 +541,30 @@ fn include_parents(dirs: &mut BTreeSet<String>, path: &str) {
     }
 }
 
+const LOCAL_TRANSFER_FILE_LIMIT: usize = 128;
+const LOCAL_TRANSFER_BYTE_LIMIT: u64 = 128 * 1024 * 1024;
+const NAS_TRANSFER_FILE_LIMIT: usize = 64;
+const NAS_TRANSFER_BYTE_LIMIT: u64 = 32 * 1024 * 1024;
+
+fn transfer_batch_end(paths: &[String], snapshot: &Snapshot, start: usize, nas: bool) -> usize {
+    let (file_limit, byte_limit) = if nas {
+        (NAS_TRANSFER_FILE_LIMIT, NAS_TRANSFER_BYTE_LIMIT)
+    } else {
+        (LOCAL_TRANSFER_FILE_LIMIT, LOCAL_TRANSFER_BYTE_LIMIT)
+    };
+    let mut end = start;
+    let mut bytes = 0u64;
+    while end < paths.len() {
+        let size = snapshot.files[&paths[end]].size;
+        if end > start && (end - start >= file_limit || bytes.saturating_add(size) > byte_limit) {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        end += 1;
+    }
+    end
+}
+
 pub fn synchronize(
     job: &SyncJob,
     previous: Option<&Baseline>,
@@ -597,7 +621,7 @@ pub fn synchronize(
     let (left, local) = Peer::open(&job.local, None, background, cached(0), &mut scan)?;
     let remote_delta = scan.remote_delta;
     let local_delta = scan.local_changes.is_some();
-    progress(format!(
+    (scan.report)(format!(
         "比对中 · 本机 {} 项 · {} {} 项",
         local.files.len() + local.folders.len(),
         if job.nas { "NAS" } else { "对端" },
@@ -621,6 +645,26 @@ pub fn synchronize(
         snapshot.filters = job.filters.clone();
         snapshot.before_empty.clear();
     }
+    let mut peers = [left, right];
+    for side in 0..2 {
+        let required = current[side]
+            .files
+            .keys()
+            .filter(|path| {
+                current[1 - side].files.contains_key(*path)
+                    || previous.is_some_and(|old| old[side].files.contains_key(*path))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        scan.side = if side == 0 {
+            "本机"
+        } else if job.nas {
+            "NAS"
+        } else {
+            "对端"
+        };
+        peers[side].ensure_hashes(&mut current[side], &required, &mut scan)?;
+    }
     check_names(&current)?;
     if preview.is_some_and(|expected| {
         expected != &current
@@ -631,7 +675,6 @@ pub fn synchronize(
     }) {
         return Err("文件与预览不一致，请重新预览".into());
     }
-    let mut peers = [left, right];
     let mut transfers = [Vec::new(), Vec::new()];
     let mut recycle = Vec::new();
     let mut time_updates = Vec::new();
@@ -787,50 +830,6 @@ pub fn synchronize(
             current[0].files.insert(saved.clone(), file);
         }
         for (side, paths) in transfers.iter().enumerate() {
-            if !paths.is_empty() {
-                let [left, right] = &mut peers;
-                let (from, to, direction) = if side == 0 {
-                    (
-                        left,
-                        right,
-                        if job.nas {
-                            "↑ 上传"
-                        } else {
-                            "本机 → 对端"
-                        },
-                    )
-                } else {
-                    (
-                        right,
-                        left,
-                        if job.nas {
-                            "↓ 下载"
-                        } else {
-                            "对端 → 本机"
-                        },
-                    )
-                };
-                let total = paths.len();
-                progress(format!(
-                    "{direction} · 已完成 0/{total} 个文件 · 剩余 {total}\n等待传输开始…"
-                ));
-                let mut last: Option<Instant> = None;
-                from.stage(to, paths, cancel, &mut |completed, path| {
-                    if last.is_some_and(|time| time.elapsed() < Duration::from_millis(300)) {
-                        return;
-                    }
-                    last = Some(Instant::now());
-                    progress(format!(
-                        "{direction} · 已完成 {completed}/{total} 个文件 · 剩余 {}\n正在传输：{path}",
-                        total - completed
-                    ));
-                })?;
-            }
-        }
-        if transfers.iter().any(|paths| !paths.is_empty()) || !recycle.is_empty() {
-            progress("校验并写入中…".into());
-        }
-        for (side, paths) in transfers.into_iter().enumerate() {
             if side == 1 {
                 for (_, saved) in &forks {
                     check(cancel)?;
@@ -839,20 +838,81 @@ pub fn synchronize(
                     }
                 }
             }
-            let target = 1 - side;
-            for path in paths {
-                check(cancel)?;
-                let mut file = current[side].files[&path].clone();
-                let old = current[target]
-                    .files
-                    .get(&path)
-                    .map_or("-", |file| &file.hash);
-                peers[side].verify(&path, &file.hash)?;
-                peers[target].commit(&path, old, &file.hash)?;
-                file.stamp.clear();
-                current[target].add_parents(&path);
-                current[target].files.insert(path, file);
+            if paths.is_empty() {
+                continue;
             }
+            let [left, right] = &mut peers;
+            let (from, to, direction) = if side == 0 {
+                (
+                    left,
+                    right,
+                    if job.nas {
+                        "↑ 上传"
+                    } else {
+                        "本机 → 对端"
+                    },
+                )
+            } else {
+                (
+                    right,
+                    left,
+                    if job.nas {
+                        "↓ 下载"
+                    } else {
+                        "对端 → 本机"
+                    },
+                )
+            };
+            let total = paths.len();
+            progress(format!(
+                "{direction} · 已完成 0/{total} 个文件 · 剩余 {total}\n等待传输开始…"
+            ));
+            let target = 1 - side;
+            let mut last: Option<Instant> = None;
+            let mut start = 0;
+            while start < total {
+                check(cancel)?;
+                let end = transfer_batch_end(paths, &current[side], start, job.nas);
+                let mut digest_scan = ScanProgress::new(cancel, false, &mut progress);
+                digest_scan.side = if side == 0 {
+                    "本机"
+                } else if job.nas {
+                    "NAS"
+                } else {
+                    "对端"
+                };
+                from.ensure_hashes(&mut current[side], &paths[start..end], &mut digest_scan)?;
+                drop(digest_scan);
+                from.stage(to, &paths[start..end], cancel, &mut |completed, path| {
+                    if last.is_some_and(|time| time.elapsed() < Duration::from_millis(300)) {
+                        return;
+                    }
+                    last = Some(Instant::now());
+                    let completed = start + completed;
+                    progress(format!(
+                        "{direction} · 已完成 {completed}/{total} 个文件 · 剩余 {}\n正在传输：{path}",
+                        total - completed
+                    ));
+                })?;
+                progress("校验并写入中…".into());
+                for path in &paths[start..end] {
+                    check(cancel)?;
+                    let mut file = current[side].files[path].clone();
+                    let old = current[target]
+                        .files
+                        .get(path)
+                        .map_or("-", |file| &file.hash);
+                    from.verify(path, &file.hash)?;
+                    to.commit(path, old, &file.hash)?;
+                    file.stamp.clear();
+                    current[target].add_parents(path);
+                    current[target].files.insert(path.clone(), file);
+                }
+                start = end;
+            }
+        }
+        if transfers.iter().all(|paths| paths.is_empty()) && !recycle.is_empty() {
+            progress("校验并写入中…".into());
         }
         for (side, path) in recycle {
             check(cancel)?;
@@ -915,6 +975,9 @@ pub fn synchronize(
         }
         for snapshot in &mut current {
             snapshot.modified = BTreeMap::new();
+        }
+        for peer in &mut peers {
+            peer.finish()?;
         }
     }
     check(cancel)?;

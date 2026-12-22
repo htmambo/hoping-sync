@@ -115,11 +115,15 @@ backup() {
 
 stage=''
 cleanup() {
-    if [[ $stage == .hoping-sync-stage-???????????? && -d $stage && ! -L $stage ]]; then
-        find "$stage" -xdev -depth -delete
+    if [[ $stage == .hoping-sync-stage ]]; then
+        check_real "$stage"
+        [[ ! -e $stage || -d $stage ]] || fail '暂存路径不是目录'
+        if [[ -d $stage ]]; then
+            find "$stage" -xdev -depth -delete
+        fi
+        stage=''
     fi
 }
-trap cleanup EXIT
 while field operation; do
     verify_root
     case $operation in
@@ -153,9 +157,15 @@ while field operation; do
             reply ok
             ;;
         stage)
-            [[ -z $stage ]] || fail '重复暂存'
-            stage=$(mktemp -d .hoping-sync-stage-XXXXXXXXXXXX)
+            stage=.hoping-sync-stage
+            check_real "$stage"
+            [[ ! -e $stage || -d $stage ]] || fail '暂存路径不是目录'
+            mkdir -p -- "$stage"
             reply "$stage"
+            ;;
+        finish)
+            cleanup
+            reply ok
             ;;
         rmdir)
             field path

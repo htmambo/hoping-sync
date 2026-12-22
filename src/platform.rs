@@ -3,6 +3,18 @@ use std::{
     process::Command,
 };
 
+pub const NAS_HELPER_MARKER: &str = "hoping-sync-nas-helper";
+
+pub fn cleanup_orphan_nas_helpers() {
+    #[cfg(unix)]
+    if let Err(err) = Command::new("/usr/bin/pkill")
+        .args(["-TERM", "-P", "1", "-f", NAS_HELPER_MARKER])
+        .status()
+    {
+        eprintln!("清理上次遗留的 NAS 会话失败：{err}");
+    }
+}
+
 pub fn rsync() -> Command {
     #[cfg(target_os = "macos")]
     let paths = ["/opt/homebrew/bin/rsync", "/usr/local/bin/rsync"];

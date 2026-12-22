@@ -6,20 +6,18 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
-use tempfile::TempDir;
 use walkdir::WalkDir;
 
 pub(super) struct Local {
     pub root: PathBuf,
     identity: String,
     _lock: File,
-    stage: Option<TempDir>,
+    stage: Option<PathBuf>,
 }
 
 #[cfg(unix)]
 impl Drop for Local {
     fn drop(&mut self) {
-        self.stage.take();
         let _ = self._lock.unlock();
     }
 }
@@ -172,8 +170,6 @@ impl Local {
             };
             roots.push(root.clone());
         }
-        let mut files = 0;
-        let mut bytes = 0u64;
         for start in roots {
             for entry in WalkDir::new(start)
                 .follow_root_links(false)
@@ -227,41 +223,9 @@ impl Local {
                 let cached = previous
                     .and_then(|old| old.files.get(&name))
                     .filter(|file| !stamp.is_empty() && file.stamp == stamp && file.size == size);
-                let hash = match cached {
-                    Some(file) => file.hash.clone(),
-                    None => {
-                        files += 1;
-                        bytes = bytes.saturating_add(size);
-                        String::new()
-                    }
-                };
+                let hash = cached.map_or_else(String::new, |file| file.hash.clone());
                 snapshot.files.insert(name, FileState { hash, size, stamp });
             }
-        }
-        let mut digest = DigestProgress::new(files, bytes);
-        let pending = snapshot
-            .files
-            .iter_mut()
-            .filter(|(_, file)| file.hash.is_empty());
-        for (index, (name, file)) in pending.enumerate() {
-            check(scan.cancel)?;
-            let path = root.join(name);
-            if dunce::canonicalize(&path).map_err(error)? != path
-                || !path.symlink_metadata().map_err(error)?.is_file()
-            {
-                return Err(format!("扫描期间路径已变化：{name}"));
-            }
-            digest.update(
-                scan,
-                name,
-                index + 1,
-                index == 0 || file.size >= 32 * 1024 * 1024,
-            );
-            let cancel = scan.cancel;
-            file.hash = hash(&path, cancel, |count| {
-                digest.done = digest.done.saturating_add(count);
-                digest.update(scan, name, index + 1, false);
-            })?;
         }
         Ok((
             Self {
@@ -272,6 +236,44 @@ impl Local {
             },
             snapshot,
         ))
+    }
+
+    pub fn ensure_hashes(
+        &self,
+        snapshot: &mut Snapshot,
+        paths: &[String],
+        scan: &mut ScanProgress<'_>,
+    ) -> Result<()> {
+        let pending = paths
+            .iter()
+            .filter(|name| snapshot.files[*name].hash.is_empty())
+            .cloned()
+            .collect::<Vec<_>>();
+        let bytes = pending.iter().map(|name| snapshot.files[name].size).sum();
+        let mut digest = DigestProgress::new(pending.len(), bytes);
+        for (index, name) in pending.iter().enumerate() {
+            check(scan.cancel)?;
+            let path = self.root.join(name);
+            if dunce::canonicalize(&path).map_err(error)? != path
+                || !path.symlink_metadata().map_err(error)?.is_file()
+            {
+                return Err(format!("扫描期间路径已变化：{name}"));
+            }
+            let size = snapshot.files[name].size;
+            digest.update(
+                scan,
+                name,
+                index + 1,
+                index == 0 || size >= 32 * 1024 * 1024,
+            );
+            let cancel = scan.cancel;
+            let hash = hash(&path, cancel, |count| {
+                digest.done = digest.done.saturating_add(count);
+                digest.update(scan, name, index + 1, false);
+            })?;
+            snapshot.files.get_mut(name).unwrap().hash = hash;
+        }
+        Ok(())
     }
 
     fn resolve(&self, relative: &str) -> Result<PathBuf> {
@@ -357,13 +359,41 @@ impl Local {
     }
 
     pub fn stage_dir(&mut self) -> Result<PathBuf> {
-        let temp = tempfile::Builder::new()
-            .prefix(".hoping-sync-stage-")
-            .tempdir_in(&self.root)
-            .map_err(error)?;
-        let path = temp.path().to_owned();
-        self.stage = Some(temp);
+        let path = self.root.join(".hoping-sync-stage");
+        match path.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&path)
+                        .map_err(error)?;
+                }
+                #[cfg(not(unix))]
+                fs::create_dir(&path).map_err(error)?;
+            }
+            Err(err) => return Err(error(err)),
+            Ok(meta) if !meta.is_dir() || meta.is_symlink() => {
+                return Err("暂存路径不是普通目录".into())
+            }
+            Ok(_) => (),
+        }
+        if dunce::canonicalize(&path).map_err(error)? != path {
+            return Err("暂存目录已改变".into());
+        }
+        self.stage = Some(path.clone());
         Ok(path)
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        if let Some(path) = self.stage.take() {
+            if dunce::canonicalize(&path).map_err(error)? != path {
+                return Err("暂存目录已改变".into());
+            }
+            fs::remove_dir_all(path).map_err(error)?;
+        }
+        Ok(())
     }
 
     pub fn stage(
@@ -379,13 +409,16 @@ impl Local {
             progress(index, path);
             let dest = stage.join(path);
             fs::create_dir_all(dest.parent().unwrap()).map_err(error)?;
+            if dest.symlink_metadata().is_ok() {
+                fs::remove_file(&dest).map_err(error)?;
+            }
             copy_new(&self.resolve(path)?, &dest)?;
         }
         Ok(())
     }
 
     pub fn commit(&self, path: &str, old: &str, incoming: &str) -> Result<()> {
-        let stage = self.stage.as_ref().ok_or("没有暂存目录")?.path().join(path);
+        let stage = self.stage.as_ref().ok_or("没有暂存目录")?.join(path);
         if dunce::canonicalize(&stage).map_err(error)? != stage {
             return Err("暂存目录已改变".into());
         }

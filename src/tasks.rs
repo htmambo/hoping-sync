@@ -232,24 +232,107 @@ struct Work {
     checkpoint: Option<Checkpoint>,
 }
 
+const RETRY_DELAYS: [u64; 6] = [5, 10, 20, 40, 60, 60];
+
+fn retryable_network_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    err.trim_end().ends_with("目录状态：")
+        || [
+            "broken pipe",
+            "connection aborted",
+            "connection closed",
+            "connection refused",
+            "connection reset",
+            "connection timed out",
+            "error in rsync protocol data stream",
+            "exit code: 10",
+            "exit code: 12",
+            "exit code: 30",
+            "exit code: 255",
+            "exit status 10",
+            "exit status 12",
+            "exit status 30",
+            "exit status 255",
+            "exit status: 10",
+            "exit status: 12",
+            "exit status: 30",
+            "exit status: 255",
+            "host is down",
+            "kex_exchange_identification",
+            "network is unreachable",
+            "no route to host",
+            "operation timed out",
+            "resource temporarily unavailable",
+            "ssh_exchange_identification",
+            "temporary failure",
+            "timed out",
+            "timeout",
+            "unexpectedly closed",
+        ]
+        .iter()
+        .any(|text| lower.contains(text))
+}
+
+fn wait_for_retry(cancel: &AtomicBool, seconds: u64) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已停止，已完成的文件保留".into());
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(200)));
+    }
+}
+
 impl Work {
     fn run(self, mut progress: impl FnMut(String)) -> Result<(Option<Baseline>, Report)> {
         self.job.validate(&self.data)?;
         if self.action == Action::Apply && self.preview.is_none() {
             return Err("请先预览".into());
         }
+        if !self.job.nas {
+            return self.run_once(false, &mut progress);
+        }
+        let mut attempt = 0;
+        loop {
+            match self.run_once(attempt > 0, &mut progress) {
+                Ok(result) => return Ok(result),
+                Err(err) if attempt < RETRY_DELAYS.len() && retryable_network_error(&err) => {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return Err("已停止，已完成的文件保留".into());
+                    }
+                    let seconds = RETRY_DELAYS[attempt];
+                    progress(format!(
+                        "网络连接失败 · {seconds} 秒后自动重试（第 {}/{} 次）\n{err}",
+                        attempt + 1,
+                        RETRY_DELAYS.len()
+                    ));
+                    wait_for_retry(&self.cancel, seconds)?;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn run_once(
+        &self,
+        resume: bool,
+        progress: &mut dyn FnMut(String),
+    ) -> Result<(Option<Baseline>, Report)> {
         let mut poll = None;
         if self.action == Action::Background
             && self.job.nas
             && !self.changes.rescan
             && self.changes.paths.is_empty()
         {
-            if let Some(checkpoint) = self.checkpoint {
-                if let Some(mut response) =
-                    checkpoint.poll(&self.job, &self.cancel, &mut progress)?
-                {
-                    if response.idle(&checkpoint)? {
-                        return Ok((None, Report::idle(checkpoint)));
+            if let Some(checkpoint) = &self.checkpoint {
+                if let Some(mut response) = checkpoint.poll(&self.job, &self.cancel, progress)? {
+                    if response.idle(checkpoint)? {
+                        return Ok((None, Report::idle(checkpoint.clone())));
                     }
                     poll = Some(Box::new(response));
                 }
@@ -269,10 +352,12 @@ impl Work {
         if self.action == Action::Background && previous.is_none() {
             return Err("请先手动同步一次".into());
         }
+        // A resumed apply may already contain committed batches from the previous attempt.
+        let preview = if resume { None } else { self.preview.as_ref() };
         let (snapshot, report) = synchronize(
             &self.job,
             previous.as_ref(),
-            self.preview.as_ref(),
+            preview,
             match self.action {
                 Action::Preview => Run::Preview,
                 Action::Apply => Run::Apply,
@@ -862,6 +947,32 @@ mod tests {
             event(&root.path().join("outside"))
         ));
         assert!(changes.rescan);
+    }
+
+    #[test]
+    fn network_retries_only_cover_transient_connection_failures() {
+        assert!(retryable_network_error(
+            "同步中断，请检查权限、SSH 和目录状态："
+        ));
+        assert!(retryable_network_error(
+            "同步中断，请检查权限、SSH 和目录状态：Connection reset by peer"
+        ));
+        assert!(retryable_network_error(
+            "rsync 暂存失败（exit status: 12）：error in rsync protocol data stream"
+        ));
+        assert!(retryable_network_error(
+            "rsync 暂存失败（exit status 30）：timeout"
+        ));
+        assert!(!retryable_network_error("Permission denied (publickey)"));
+        assert!(!retryable_network_error("Host key verification failed"));
+        assert!(!retryable_network_error("文件在扫描后变化"));
+        assert!(!retryable_network_error(
+            "rsync 暂存失败（exit status 23）：permission denied"
+        ));
+        assert!(!retryable_network_error("已停止，已完成的文件保留"));
+
+        let cancel = AtomicBool::new(true);
+        assert!(wait_for_retry(&cancel, 5).is_err());
     }
 
     #[test]
