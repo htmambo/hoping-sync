@@ -58,7 +58,7 @@ enum Action {
 struct Task {
     status: Status,
     started: Option<Instant>,
-    preview: Option<(Instant, Baseline)>,
+    preview: Option<Baseline>,
     queued: Option<Action>,
     cancel: Arc<AtomicBool>,
     due: Instant,
@@ -196,7 +196,7 @@ struct Work {
     job: SyncJob,
     cancel: Arc<AtomicBool>,
     action: Action,
-    preview: Option<(Instant, Baseline)>,
+    preview: Option<Baseline>,
     data: PathBuf,
     changes: Changes,
     checkpoint: Option<Checkpoint>,
@@ -205,13 +205,8 @@ struct Work {
 impl Work {
     fn run(self, mut progress: impl FnMut(String)) -> Result<(Option<Baseline>, Report)> {
         self.job.validate(&self.data)?;
-        if self.action == Action::Apply
-            && !self
-                .preview
-                .as_ref()
-                .is_some_and(|(stamp, _)| stamp.elapsed() < Duration::from_secs(600))
-        {
-            return Err("请重新预览（有效期 10 分钟）".into());
+        if self.action == Action::Apply && self.preview.is_none() {
+            return Err("请先预览".into());
         }
         let mut poll = None;
         if self.action == Action::Background
@@ -247,7 +242,7 @@ impl Work {
         let (snapshot, report) = synchronize(
             &self.job,
             previous.as_ref(),
-            self.preview.as_ref().map(|pair| &pair.1),
+            self.preview.as_ref(),
             match self.action {
                 Action::Preview => Run::Preview,
                 Action::Apply => Run::Apply,
@@ -646,7 +641,7 @@ impl Tasks {
                         return;
                     }
                     task.status.previewed = true;
-                    task.preview = Some((Instant::now(), snapshot));
+                    task.preview = Some(snapshot);
                     task.status.message = "预览完成，同步目录内的文件尚未更改".into();
                 } else {
                     task.status.initialized = true;

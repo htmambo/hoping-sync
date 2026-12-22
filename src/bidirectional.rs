@@ -552,7 +552,11 @@ pub fn synchronize(
     check(cancel)?;
     let dry_run = matches!(run, Run::Preview);
     let background = matches!(run, Run::Background(..));
-    let cached = |index: usize| previous.map(|base| &base[index]);
+    let cached = |index: usize| {
+        previous
+            .map(|base| &base[index])
+            .or_else(|| preview.map(|base| &base[index]))
+    };
     let mut scan = ScanProgress::new(cancel, dry_run, &mut progress);
     scan.filters = job.filters.clone();
     scan.track_times = job.nas && !background;

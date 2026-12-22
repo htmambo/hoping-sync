@@ -340,6 +340,21 @@ fn preserve_nonempty_unshared_and_intentionally_empty_directories() {
 }
 
 #[test]
+fn apply_reuses_preview_digests() {
+    let (_root, left, right, job) = setup();
+    fs::write(left.join("a"), "content").unwrap();
+    let cancel = AtomicBool::new(false);
+    let (preview, _) = synchronize(&job, None, None, Run::Preview, &cancel, |_| {}).unwrap();
+    let mut phases = Vec::new();
+    synchronize(&job, None, Some(&preview), Run::Apply, &cancel, |phase| {
+        phases.push(phase)
+    })
+    .unwrap();
+    assert!(phases.iter().all(|phase| !phase.contains("计算摘要")));
+    assert_eq!(fs::read(right.join("a")).unwrap(), b"content");
+}
+
+#[test]
 fn preview_never_writes_or_applies_changed_files() {
     let (root, left, right, mut job) = setup();
     fs::write(left.join("a"), "before").unwrap();
