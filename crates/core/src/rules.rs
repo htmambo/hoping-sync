@@ -209,7 +209,15 @@ pub fn ensure_parent_dirs(root: &std::path::Path, relative: &str) -> Result<std:
             Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => (),
             Ok(_) => return Err(format!("父目录路径被非目录或链接占用：{current:?}")),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&current).map_err(|e| format!("创建目录失败 {}：{e}", current.display()))?;
+                match std::fs::create_dir(&current) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if !std::fs::symlink_metadata(&current).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+                            return Err(format!("并发创建后目录类型异常：{}", current.display()));
+                        }
+                    }
+                    Err(e) => return Err(format!("创建目录失败 {}：{e}", current.display())),
+                }
             }
             Err(err) => return Err(err.to_string()),
         }
@@ -266,5 +274,28 @@ mod tests {
         assert!(rules.excludes("x.bak", false));
         assert!(!rules.excludes("normal.txt", false));
         assert!(rules.excludes_path(".hoping-sync-trash/a"));
+    }
+
+    #[test]
+    fn concurrent_ensure_parent_dirs_handles_simultaneous_mkdir() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for thread_idx in 0..8 {
+                let root_ref = &root;
+                handles.push(scope.spawn(move || {
+                    for round in 0..20 {
+                        let rel = format!("shared/sub{}/thread-{thread_idx}/f-{round}.txt", thread_idx % 2);
+                        let target = ensure_parent_dirs(root_ref, &rel).unwrap();
+                        std::fs::write(&target, b"ok").unwrap();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        assert!(root.join("shared").is_dir());
     }
 }
