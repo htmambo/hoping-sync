@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 struct TestServer {
     addr: std::net::SocketAddr,
     ca_pem: Vec<u8>,
+    data_dir: PathBuf,
     sync_root: PathBuf,
     runtime: Arc<ServerRuntime>,
     shutdown: watch::Sender<bool>,
@@ -49,7 +50,7 @@ impl TestServer {
             serve_tcp(server_runtime, listener, rx).await.unwrap();
         });
         let ca_pem = fs::read(data_dir.join("ca.pem")).unwrap();
-        Self { addr, ca_pem, sync_root, runtime, shutdown, handle }
+        Self { addr, ca_pem, data_dir, sync_root, runtime, shutdown, handle }
     }
 
     fn issue_token(&self, device: &str) -> String {
@@ -597,5 +598,44 @@ async fn local_watcher_interrupts_long_long_poll_for_fast_local_upload() {
 
     let _ = stop.send(true);
     tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap();
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_policy_change_takes_effect_on_running_server_without_restart() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(false).await; // initially protect deletion
+    let token_a = server.issue_token("pa");
+    let token_b = server.issue_token("pb");
+    let mut a = make_client(&temp, "pa", &server, &token_a);
+    let mut b = make_client(&temp, "pb", &server, &token_b);
+    let ra = temp.path().join("pa-root");
+    let rb = temp.path().join("pb-root");
+    fs::write(ra.join("shared.txt"), b"keep version").unwrap();
+    a.sync_once().await.unwrap();
+    b.sync_once().await.unwrap();
+
+    // Under protect policy, deleting locally is restored from server.
+    fs::remove_file(ra.join("shared.txt")).unwrap();
+    a.sync_once().await.unwrap();
+    assert!(ra.join("shared.txt").is_file(), "protected delete restores local file");
+    assert!(server.sync_root.join("shared.txt").is_file());
+
+    // Update policy via a SEPARATE SQLite connection while server is running (same as CLI process).
+    let db_file = server.data_dir.join("server.sqlite3");
+    {
+        let mut external_store = hoping_sync_core::store::ServerStore::open(&db_file, false).unwrap();
+        let updated = external_store.set_delete_propagation(1, true).unwrap();
+        assert!(updated.delete_propagation);
+    }
+
+    // Next sync uses new propagate policy on the running server without restart.
+    fs::remove_file(ra.join("shared.txt")).unwrap();
+    a.sync_once().await.unwrap();
+    assert!(!server.sync_root.join("shared.txt").exists(), "propagate policy now removes live server file to trash");
+    b.sync_once().await.unwrap();
+    assert!(!rb.join("shared.txt").exists(), "other clean client receives propagated deletion");
+    assert!(server.sync_root.join(".hoping-sync-trash").exists(), "deleted file kept in trash, not permanently erased");
+
     server.stop().await;
 }

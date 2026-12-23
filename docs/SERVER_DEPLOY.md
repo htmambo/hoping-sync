@@ -84,6 +84,34 @@ sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server client invite \
 # 安全地把 /tmp/office-pc.json 交给该台电脑（0400/0600 权限），在桌面「服务器同步」页导入。
 ```
 
+### 修改已创建 Space 的删除策略（无需重建、无需重启服务）
+
+`hoping-sync-server` 支持运行中直接修改 Space 的删除策略：
+
+```sh
+# 查看当前策略（delete=protect 为默认保护删除，delete=propagate 为传播删除）
+sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server space list
+
+# 改为传播删除：客户端删除自己未改动的文件时移入回收目录并同步删除给其他客户端
+sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server space set-policy --name docs --policy propagate
+
+# 改回保护删除：客户端误删本地文件时由服务端拉回恢复
+sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server space set-policy --name docs --policy protect
+
+# 如果跑在 Docker 容器中（在容器内执行，无需重启容器）：
+docker exec hoping-sync-server /usr/local/bin/hoping-sync-server --data-dir /data space set-policy --name docs --policy propagate
+```
+
+生效与安全语义：
+
+- **立即生效、无需重启**：只更新 `spaces.delete_propagation` 字段。运行中的 `serve` 每轮处理客户端同步批次时都会重新从 SQLite 读取 Space 配置（跨进程 WAL 读取已提交事务），因此下一轮客户端同步（包括 outbox 中排队尚未提交的删除请求）立即按新策略裁决。客户端无需重新导入注册文件，本机 `client_id`、游标与基线全部保持不变。
+- **不动现有文件**：切换策略本身不扫描、不移动、不删除任何现有文件，也不改变 `head_rev` 或版本日志。服务端 `space set-policy` 会打印 `旧策略 → 新策略`；重复设置为相同策略会提示无需修改并返回成功（幂等）。
+- **两档策略含义**：
+  - `protect`（保护删除，默认）：客户端 A 删除本地文件并同步时，服务端拒绝该删除（`pull_server`），客户端下一轮把服务端文件拉回本地（本地已删文件相当于恢复）。删除和修改同时发生时修改优先。
+  - `propagate`（传播删除）：客户端 A 删除自己未改动的文件时，服务端把该文件原子移入服务端 `.hoping-sync-trash/<批次目录>/<原路径>` 回收目录（**可找回，不是物理抹除**），并写入墓碑删除事件。其他客户端同步时，把自己未改动的本地副本也移入各自本机 `.hoping-sync-trash/`；若另一端在删除前已修改过该文件（内容不同于删除方基线），修改优先，文件保留并恢复给删除方，不会被删掉。
+  - 补充边界：`delete_propagation` 裁决的是**客户端通过协议上报的删除请求**。如果管理员直接在服务端根目录（如 NAS SMB）外部物理删除文件，服务端 watcher 会将其视为中心目录的权威变更广播墓碑；各客户端拉取时同样先把本地未改动副本移入本机回收目录而非直接抹掉。
+- **与旧「双向同步」的区别**：旧模式删除策略存在各客户端自己的任务里，各端不一致可能互相恢复已删文件；新模式删除策略由 Space 在服务端统一保存，所有客户端遵循同一份配置，事后改这一处即可全端生效。
+
 ## 3. 方式二：Docker / Docker Compose
 
 ### 构建镜像（支持多架构 buildx）

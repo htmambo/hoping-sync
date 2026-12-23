@@ -49,3 +49,28 @@ fn server_cli_initializes_and_manages_spaces_end_to_end() {
     assert_eq!(value["spaces"][0]["name"], "docs");
     assert_eq!(value["spaces"][0]["head_rev"], 0);
 }
+#[test]
+fn space_set_policy_updates_existing_space_via_cli() {
+    let temp = tempdir().unwrap();
+    let data = temp.path().join("data");
+    let root = temp.path().join("sync-root");
+    std::fs::create_dir(&root).unwrap();
+    let ds = data.to_str().unwrap();
+    let rs = root.to_str().unwrap();
+
+    run(&["--data-dir", ds, "init"]);
+    run(&["--data-dir", ds, "space", "add", "--name", "docs", "--root", rs]);
+    let (ok, out) = run(&["--data-dir", ds, "space", "set-policy", "--name", "docs", "--policy", "propagate"]);
+    assert!(ok, "{out}");
+    assert!(out.contains("保护删除 → 传播删除") && out.contains("无需重启"), "{out}");
+    let (_, list) = run(&["--data-dir", ds, "space", "list"]);
+    assert!(list.contains("delete=propagate"), "{list}");
+
+    let (ok, out) = run(&["--data-dir", ds, "space", "set-policy", "--name", "docs", "--policy", "protect"]);
+    assert!(ok, "{out}");
+    let (_, list) = run(&["--data-dir", ds, "space", "list"]);
+    assert!(list.contains("delete=protect"), "{list}");
+
+    let (ok, err) = run(&["--data-dir", ds, "space", "set-policy", "--name", "missing", "--policy", "propagate"]);
+    assert!(!ok && err.contains("不存在"), "{err}");
+}

@@ -1421,6 +1421,46 @@ impl ServerStore {
     }
 }
 
+
+
+impl ServerStore {
+    pub fn set_delete_propagation(&mut self, space_id: i64, enabled: bool) -> Result<SpaceRecord, String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let changed = tx
+            .execute("UPDATE spaces SET delete_propagation=?2 WHERE id=?1", params![space_id, enabled])
+            .map_err(|err| err.to_string())?;
+        if changed == 0 {
+            return Err(format!("Space #{space_id} 不存在"));
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        self.space_by_id(space_id)?.ok_or_else(|| "Space 更新后读取失败".to_string())
+    }
+}
+
+
+impl ServerStore {
+    pub fn processed_results(&self, client_id: &str, op_ids: &[String]) -> Result<std::collections::HashMap<String, OpResult>, String> {
+        let mut out = std::collections::HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT result_json FROM processed_ops WHERE client_id=?1 AND op_id=?2")
+            .map_err(|err| err.to_string())?;
+        for id in op_ids {
+            if out.contains_key(id) {
+                continue;
+            }
+            let raw: Option<String> = stmt
+                .query_row(params![client_id, id], |row| row.get(0))
+                .optional()
+                .map_err(|err| err.to_string())?;
+            if let Some(json) = raw {
+                out.insert(id.clone(), serde_json::from_str(&json).map_err(|err| err.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

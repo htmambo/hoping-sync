@@ -119,7 +119,19 @@ impl ServerRuntime {
             let lock = self.space_lock(batch.space_id);
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let root = self.space_root_checked(batch.space_id)?;
-            apply_batch_fs(&root, &batch, batch.space_id, &self.self_expected)?;
+            let ids: Vec<String> = batch.planned.iter().map(|p| p.op_id.clone()).collect();
+            let done = self.store().processed_results(&batch.client_id, &ids)?;
+            let keep: Vec<usize> = (0..batch.planned.len()).filter(|&i| !done.contains_key(&batch.planned[i].op_id)).collect();
+            let fs_batch = RecoveryBatch {
+                space_id: batch.space_id,
+                client_id: batch.client_id.clone(),
+                filter_version: batch.filter_version,
+                planned: keep.iter().map(|&i| batch.planned[i].clone()).collect(),
+                items: keep.iter().map(|&i| batch.items[i].clone()).collect(),
+                consumed_transfers: batch.consumed_transfers.clone(),
+                trash_subfolder: batch.trash_subfolder.clone(),
+            };
+            apply_batch_fs(&root, &fs_batch, batch.space_id, &self.self_expected)?;
             let mut store = self.store();
             store.commit_planned(batch.space_id, &batch.client_id, batch.filter_version, &batch.planned)?;
             for tid in &batch.consumed_transfers {
@@ -160,7 +172,7 @@ pub fn stage_dir(root: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RecoveryItem {
     write_path: String,
     staged_path: Option<String>,
@@ -168,7 +180,7 @@ struct RecoveryItem {
     mtime_ns: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RecoveryBatch {
     space_id: i64,
     client_id: String,
@@ -693,7 +705,7 @@ async fn handle_client_batch(
     let space_lock = runtime.space_lock(session_space_id);
     let _guard = space_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    let (space_id, planned, batch_id, consumed_transfers, recovery_batch) = {
+    let (space_id, planned, batch_id, consumed_transfers, recovery_batch, cached_results) = {
         let store = runtime.store();
         let space = store.space_by_id(session_space_id)?.ok_or("Space 不存在")?;
         if space.filter_version != batch.filter_version {
@@ -707,8 +719,13 @@ async fn handle_client_batch(
             });
         }
         let space_id = space.id;
+        let all_ids: Vec<String> = batch.ops.iter().map(|op| op.op_id.clone()).collect();
+        let cached_results = store.processed_results(client_id, &all_ids)?;
         let mut inputs = Vec::with_capacity(batch.ops.len());
         for op in &batch.ops {
+            if cached_results.contains_key(&op.op_id) {
+                continue;
+            }
             let base_hash = opt_digest(&op.base_hash)?;
             let intent = match op.op {
                 op_kind::PUT => ClientIntent::Put(FileMeta { size: op.size, mtime_ns: op.mtime_ns, hash: digest_from_slice(&op.content_hash)? }),
@@ -754,12 +771,12 @@ async fn handle_client_batch(
         }
         let mut hash_input = Vec::new();
         hash_input.extend_from_slice(client_id.as_bytes());
-        for op in &batch.ops {
-            hash_input.extend_from_slice(op.op_id.as_bytes());
+        for op_id in planned.iter().map(|p| p.op_id.clone()) {
+            hash_input.extend_from_slice(op_id.as_bytes());
             hash_input.push(0);
         }
         let batch_id = format!("b-{}", &hex_digest(blake3::hash(&hash_input).as_bytes())[..24]);
-        if !batch.ops.is_empty() {
+        if !planned.is_empty() {
             let rb = RecoveryBatch {
                 space_id,
                 client_id: client_id.to_string(),
@@ -770,9 +787,9 @@ async fn handle_client_batch(
                 trash_subfolder: batch_id.clone(),
             };
             store.save_batch_journal(&batch_id, space_id, &serde_json::to_string(&rb).map_err(|err| err.to_string())?)?;
-            (space_id, planned, batch_id, consumed, Some(rb))
+            (space_id, planned, batch_id, consumed, Some(rb), cached_results)
         } else {
-            (space_id, planned, batch_id, consumed, None)
+            (space_id, planned, batch_id, consumed, None, cached_results)
         }
     };
 
@@ -795,17 +812,30 @@ async fn handle_client_batch(
     let (ack_items, events, head_rev, need_snapshot, filter_version, filter_json) = {
         let store = runtime.store();
         let space_now = store.space_by_id(space_id)?.ok_or("Space 不存在")?;
-        let mut ack_items = Vec::with_capacity(outcome.results.len());
-        for (p, r) in planned.iter().zip(outcome.results.iter()) {
-            let current = store.entry_at(space_id, &p.path)?;
-            let server_original = store.entry_at(space_id, &p.request_path)?;
+        let fresh_by_op: HashMap<&str, (&PlannedOp, &hoping_sync_core::store::OpResult)> = planned
+            .iter()
+            .zip(outcome.results.iter())
+            .map(|(p, r)| (p.op_id.as_str(), (p, r)))
+            .collect();
+        let mut ack_items = Vec::with_capacity(batch.ops.len());
+        for op in &batch.ops {
+            let (r, detail_path): (&hoping_sync_core::store::OpResult, String) =
+                if let Some((p, r)) = fresh_by_op.get(op.op_id.as_str()).copied() {
+                    (r, p.path.clone())
+                } else if let Some(r) = cached_results.get(&op.op_id) {
+                    (r, r.detail_path.clone())
+                } else {
+                    continue;
+                };
+            let current = store.entry_at(space_id, &detail_path)?;
+            let server_original = store.entry_at(space_id, &op.path)?;
             ack_items.push(AckItem {
                 op_id: r.op_id.clone(),
                 outcome: r.outcome.clone(),
                 server_entry_rev: current.as_ref().map_or(r.entry_rev, |e| e.entry_rev),
-                detail_path: p.path.clone(),
+                detail_path,
                 entry: current.as_ref().map(entry_to_proto),
-                request_path: p.request_path.clone(),
+                request_path: op.path.clone(),
                 server_entry: server_original.as_ref().map(entry_to_proto),
             });
         }

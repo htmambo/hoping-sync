@@ -84,6 +84,22 @@ pub struct LocalOutboxOp {
     pub transfer_id: String,
 }
 
+impl LocalOutboxOp {
+    /// Two outbox entries represent the same user intent when target and base content match.
+    /// mtime-only touches refresh payload metadata without creating a new operation id.
+    pub fn same_intent(&self, other: &Self) -> bool {
+        self.space_id == other.space_id
+            && self.path == other.path
+            && self.kind == other.kind
+            && self.size == other.size
+            && self.hash_hex == other.hash_hex
+            && self.base_kind == other.base_kind
+            && self.base_size == other.base_size
+            && self.base_hash_hex == other.base_hash_hex
+            && self.transfer_id == other.transfer_id
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientSpaceState {
     pub space_id: String,
@@ -315,15 +331,33 @@ impl ClientStore {
         self.conn.query_row("SELECT count(*) FROM base_entries", [], |row| row.get(0)).map_err(|err| err.to_string())
     }
 
-    pub fn enqueue_outbox(&self, op: &LocalOutboxOp) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO outbox(op_id,space_id,path,payload_json,created_at) VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(space_id,path) DO UPDATE SET op_id=excluded.op_id, payload_json=excluded.payload_json, created_at=excluded.created_at",
-                params![op.op_id, op.space_id, op.path, serde_json::to_string(op).map_err(|err| err.to_string())?, now_secs()],
-            )
+    pub fn enqueue_outbox(&mut self, op: &LocalOutboxOp) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let existing: Option<String> = tx
+            .query_row("SELECT payload_json FROM outbox WHERE space_id=?1 AND path=?2", params![op.space_id, op.path], |row| row.get(0))
+            .optional()
             .map_err(|err| err.to_string())?;
-        Ok(())
+        let mut chosen = op.clone();
+        let mut keep = false;
+        if let Some(json) = existing {
+            if let Ok(prev) = serde_json::from_str::<LocalOutboxOp>(&json) {
+                if prev.same_intent(op) {
+                    chosen.op_id = prev.op_id;
+                    keep = true;
+                }
+            }
+        }
+        if !keep {
+            chosen.op_id = format!("op-{}", uuid::Uuid::new_v4().simple());
+        }
+        let payload = serde_json::to_string(&chosen).map_err(|err| err.to_string())?;
+        tx.execute(
+            "INSERT INTO outbox(op_id,space_id,path,payload_json,created_at) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(space_id,path) DO UPDATE SET op_id=excluded.op_id, payload_json=excluded.payload_json, created_at=excluded.created_at",
+            params![chosen.op_id, chosen.space_id, chosen.path, payload, now_secs()],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
     }
 
     pub fn outbox_batch(&self, limit: usize) -> Result<Vec<LocalOutboxOp>, String> {
@@ -369,20 +403,38 @@ mod tests {
         let db = dir.path().join("index.sqlite3");
         let mut store = ClientStore::open(&db).unwrap();
         let id1 = store.client_id().unwrap();
-        let op1 = LocalOutboxOp { op_id: "o1".into(), space_id: "s".into(), path: "a.txt".into(), kind: "put".into(), size: 3, mtime_ns: 5, hash_hex: "aa".into(), base_kind: 0, base_size: 0, base_hash_hex: String::new(), transfer_id: "t1".into() };
-        let mut op2 = op1.clone();
-        op2.op_id = "o2".into();
-        op2.hash_hex = "bb".into();
+        let op1 = LocalOutboxOp { op_id: "template1".into(), space_id: "s".into(), path: "a.txt".into(), kind: "put".into(), size: 3, mtime_ns: 5, hash_hex: "aa".into(), base_kind: 0, base_size: 0, base_hash_hex: String::new(), transfer_id: "t1".into() };
         store.enqueue_outbox(&op1).unwrap();
+        let assigned1 = store.outbox_batch(10).unwrap()[0].op_id.clone();
+
+        // Same intent re-enqueued by periodic scan keeps the SAME op_id for idempotent server retries.
+        let mut retry = op1.clone();
+        retry.mtime_ns = 99;
+        store.enqueue_outbox(&retry).unwrap();
+        let kept = store.outbox_batch(10).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].op_id, assigned1);
+
+        // Changed content is a NEW intent and supersedes old op_id; stale ack of old op_id does not delete it.
+        let mut op2 = op1.clone();
+        op2.hash_hex = "bb".into();
         store.enqueue_outbox(&op2).unwrap();
-        assert_eq!(store.outbox_count().unwrap(), 1, "newer change on same path supersedes older outbox op");
-        store.ack_outbox(&["o1".to_string()]).unwrap();
+        let assigned2 = store.outbox_batch(10).unwrap()[0].op_id.clone();
+        assert_ne!(assigned2, assigned1);
+        store.ack_outbox(&[assigned1]).unwrap();
         assert_eq!(store.outbox_count().unwrap(), 1, "stale ack must not delete superseding outbox op");
         drop(store);
 
-        let reopened = ClientStore::open(&db).unwrap();
+        let mut reopened = ClientStore::open(&db).unwrap();
         assert_eq!(reopened.client_id().unwrap(), id1);
-        assert_eq!(reopened.outbox_batch(10).unwrap()[0].op_id, "o2");
+        assert_eq!(reopened.outbox_batch(10).unwrap()[0].op_id, assigned2);
+        reopened.ack_outbox(std::slice::from_ref(&assigned2)).unwrap();
+        assert_eq!(reopened.outbox_count().unwrap(), 0);
+
+        // A genuinely new user action after ack (identical content deleted again) gets a FRESH op_id.
+        reopened.enqueue_outbox(&op2).unwrap();
+        let assigned3 = reopened.outbox_batch(10).unwrap()[0].op_id.clone();
+        assert_ne!(assigned3, assigned2);
     }
 
     #[test]

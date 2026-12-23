@@ -78,6 +78,11 @@
   - `delete_propagation = true` 但服务端文件已被修改 → `RejectAndPullServer`（修改优先于删除，客户端拉回修改版）。
 - 路径安全：所有路径通过 `validate_relative_path`（拒绝 `..`、反斜杠、冒号、控制字符、`.hoping-sync-` 内部前缀、单组件超 255 字节及 Windows 保留名），并以 `path_norm`（逐路径 NFC + lowercase）部分唯一索引拦截大小写/规范化冲突；冲突时整个批次回滚。
 
+### 7.1 操作幂等 `op_id` 与文件系统副作用顺序
+
+- **客户端 `op_id` 表示一次用户变更意图**：首次写入持久 `outbox` 时分配 UUID（`op-<32位hex>`）。只要同一 `(space_id, path)` 在 `outbox` 中还是**同一意图**（目标类型/内容哈希/基准哈希一致），周期扫描重复入队只刷新元数据而**保留原 `op_id`**，断网重连或服务端未确认时的重发因此可被服务端幂等去重。一旦收到 ack 从 `outbox` 移除后再次发生相同内容的新删除/修改（例如保护删除恢复后又改策略再删一次），属于**全新意图**，分配全新的 `op_id`，绝不会命中旧 `processed_ops` 缓存。
+- **服务端先过滤已处理项再碰磁盘**：`handle_client_batch` 在任何 `plan`、`pending_ops` 日志写入和 `apply_batch_fs`（原子 rename、移入回收目录）之前，先批量查询 `processed_ops` 剔除已经提交过的 `op_id`；这些重放项直接返回缓存的 `OpResult` 组装 ack，不产生任何文件系统动作或新版本。崩溃恢复重放 `pending_ops` 时同样跳过已出现在 `processed_ops` 中的项。这样从结构上杜绝“物理文件已移动但 DB 命中旧缓存未更新”的错位。
+
 ## 8. 错误码与重试（`hoping-sync-proto::error`）
 
 协议返回结构化 `ProtocolError { code, message, retry_after_ms }`，不依赖 stderr 文本匹配：

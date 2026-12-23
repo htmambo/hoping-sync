@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use hoping_sync_core::rules::FilterRules;
 use hoping_sync_net::tls::{ca_cert_path, ca_fingerprint_hex};
 use hoping_sync_server::engine::{serve_tcp, ServerRuntime};
@@ -56,6 +56,21 @@ enum SpaceCommand {
         filter_json: Option<String>,
     },
     List,
+    /// 修改已存在 Space 的删除策略（无需重建 Space，无需重启 serve，也不移动现有文件）
+    SetPolicy {
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_enum)]
+        policy: DeletePolicyArg,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DeletePolicyArg {
+    /// 保护删除（默认）：客户端删除本地文件时从服务端拉回恢复
+    Protect,
+    /// 传播删除：客户端删除未改动文件时移入回收目录并同步删除给其他客户端
+    Propagate,
 }
 
 #[derive(Subcommand)]
@@ -154,6 +169,21 @@ fn run() -> Result<String, String> {
                     .map(|s| format!("#{}\t{}\trev={}\tfilter_v={}\tdelete={}\t{}", s.id, s.name, s.head_rev, s.filter_version, if s.delete_propagation { "propagate" } else { "protect" }, s.root_path))
                     .collect::<Vec<_>>()
                     .join("\n"))
+            }
+            SpaceCommand::SetPolicy { name, policy } => {
+                let (_, mut store) = open_store(&data_dir)?;
+                let space = store.space_by_name(&name)?.ok_or_else(|| format!("Space「{name}」不存在，可用 space list 查看已有 Space"))?;
+                let new_flag = matches!(policy, DeletePolicyArg::Propagate);
+                if space.delete_propagation == new_flag {
+                    return Ok(format!("Space「{name}」当前已是「{}」策略，无需修改", if new_flag { "传播删除" } else { "保护删除" }));
+                }
+                let updated = store.set_delete_propagation(space.id, new_flag)?;
+                Ok(format!(
+                    "已更新 Space「{}」删除策略：{} → {}\n说明：立即对下一轮同步生效（运行中的服务端无需重启、无需重建 Space）；现有文件与同步历史版本/墓碑保持不变。",
+                    updated.name,
+                    if space.delete_propagation { "传播删除" } else { "保护删除" },
+                    if updated.delete_propagation { "传播删除（删除进 .hoping-sync-trash 回收目录）" } else { "保护删除（误删自动拉回）" }
+                ))
             }
         },
         Command::Client { command } => match command {

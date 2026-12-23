@@ -595,17 +595,8 @@ fn base_fields(base: Option<&EntryRecord>) -> (u32, u64, String) {
 
 fn make_outbox_put(space_key: &str, local: &LocalFile, base: Option<&EntryRecord>) -> LocalOutboxOp {
     let hash = local.hash;
-    let mtime = local.record.mtime_ns;
     let size = local.record.size.max(0) as u64;
     let (base_kind, base_size, base_hex) = base_fields(base);
-    let mut id_material = Vec::new();
-    id_material.extend_from_slice(space_key.as_bytes());
-    id_material.push(0);
-    id_material.extend_from_slice(local.record.path.as_bytes());
-    id_material.extend_from_slice(&hash);
-    id_material.extend_from_slice(&size.to_le_bytes());
-    id_material.extend_from_slice(&mtime.to_le_bytes());
-    let op_id = format!("op-{}", hex_digest(blake3::hash(&id_material).as_bytes()));
     let mut tr_material = Vec::new();
     tr_material.extend_from_slice(space_key.as_bytes());
     tr_material.push(0);
@@ -613,12 +604,12 @@ fn make_outbox_put(space_key: &str, local: &LocalFile, base: Option<&EntryRecord
     tr_material.extend_from_slice(&hash);
     let transfer_id = format!("tr-{}", hex_digest(blake3::hash(&tr_material).as_bytes()));
     LocalOutboxOp {
-        op_id,
+        op_id: String::new(),
         space_id: space_key.to_string(),
         path: local.record.path.clone(),
         kind: "put".into(),
         size,
-        mtime_ns: mtime,
+        mtime_ns: local.record.mtime_ns,
         hash_hex: hash_hex(hash),
         base_kind,
         base_size,
@@ -628,15 +619,9 @@ fn make_outbox_put(space_key: &str, local: &LocalFile, base: Option<&EntryRecord
 }
 
 fn make_outbox_remove(space_key: &str, path: &str, base: &EntryRecord) -> LocalOutboxOp {
-    let base_hash = base.content_hash.unwrap_or([0u8; 32]);
     let (base_kind, base_size, base_hex) = base_fields(Some(base));
-    let mut material = Vec::new();
-    material.extend_from_slice(b"remove\0");
-    material.extend_from_slice(path.as_bytes());
-    material.extend_from_slice(&base_hash);
-    let op_id = format!("op-{}", hex_digest(blake3::hash(&material).as_bytes()));
     LocalOutboxOp {
-        op_id,
+        op_id: String::new(),
         space_id: space_key.to_string(),
         path: path.to_string(),
         kind: "remove".into(),
