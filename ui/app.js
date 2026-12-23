@@ -215,6 +215,42 @@ function recentAction(item) {
   return { text: '上传 ↑', cls: 'up', title: '上传到服务器' };
 }
 
+const RECENT_META_COL_SPECS = [
+  { label: '时间', cls: 'rtTime', width: 136, min: 126, max: 280 },
+  { label: '来源', cls: 'rtSource', width: 120, min: 64, max: 360 },
+  { label: '大小', cls: 'rtSize', width: 92, min: 76, max: 200 },
+  { label: '操作', cls: 'rtActHead', width: 82, min: 78, max: 200 },
+];
+const RECENT_COL_WIDTHS_KEY = 'recentMetaColWidthsV1';
+let recentMetaWidths = loadRecentMetaWidths();
+
+function loadRecentMetaWidths() {
+  const defaults = RECENT_META_COL_SPECS.map(s => s.width);
+  try {
+    const saved = JSON.parse(localStorage.getItem(RECENT_COL_WIDTHS_KEY) || 'null');
+    if (Array.isArray(saved) && saved.length === defaults.length) {
+      return RECENT_META_COL_SPECS.map((s, i) => {
+        const n = Number(saved[i]);
+        return Number.isFinite(n) ? Math.min(s.max, Math.max(s.min, Math.round(n))) : defaults[i];
+      });
+    }
+  } catch (_) {}
+  return defaults;
+}
+
+function applyMetaWidthsToTables(tables, widths) {
+  const total = widths.reduce((a, b) => a + b, 0);
+  for (const table of tables) {
+    table.style.width = `${total}px`;
+    const cols = table.querySelectorAll('colgroup col');
+    widths.forEach((w, i) => { if (cols[i]) cols[i].style.width = `${w}px`; });
+  }
+}
+
+function saveRecentMetaWidths() {
+  try { localStorage.setItem(RECENT_COL_WIDTHS_KEY, JSON.stringify(recentMetaWidths)); } catch (_) {}
+}
+
 function buildRecentBox(task, view) {
   const all = Array.isArray(task.recent_files) ? task.recent_files : [];
   const box = document.createElement('div');
@@ -222,11 +258,7 @@ function buildRecentBox(task, view) {
 
   const makeColgroup = () => {
     const colgroup = document.createElement('colgroup');
-    for (const width of [136, 74, 120, 92, 82]) {
-      const col = document.createElement('col');
-      col.style.width = `${width}px`;
-      colgroup.append(col);
-    }
+    for (let i = 0; i < RECENT_META_COL_SPECS.length; i++) colgroup.append(document.createElement('col'));
     return colgroup;
   };
 
@@ -241,12 +273,65 @@ function buildRecentBox(task, view) {
   headMetaTable.className = 'srvRecentTable rtMetaTable';
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
-  for (const [label, cls] of [['时间', 'rtTime'], ['版本', 'rtRev'], ['来源', 'rtSource'], ['大小', 'rtSize'], ['操作', 'rtActHead']]) {
-    const th = node('th', label);
-    th.className = cls;
+  const startColResize = (e, handle, index, side) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const spec = RECENT_META_COL_SPECS[index];
+    const startX = e.clientX;
+    const startW = recentMetaWidths[index];
+    const containerWidth = box.clientWidth;
+    document.body.classList.add('rt-resizing');
+    try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+    const onMove = ev => {
+      const dx = ev.clientX - startX;
+      const otherTotal = recentMetaWidths.reduce((sum, w, idx) => sum + (idx === index ? 0 : w), 0);
+      const maxBySpace = Math.max(spec.min, containerWidth - 96 - otherTotal);
+      const raw = side === 'left' ? startW - dx : startW + dx;
+      const next = Math.min(spec.max, maxBySpace, Math.max(spec.min, Math.round(raw)));
+      if (next === recentMetaWidths[index]) return;
+      const updated = recentMetaWidths.slice();
+      updated[index] = next;
+      recentMetaWidths = updated;
+      applyMetaWidthsToTables(document.querySelectorAll('.rtMetaTable'), recentMetaWidths);
+    };
+    const finish = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      document.body.classList.remove('rt-resizing');
+      saveRecentMetaWidths();
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  };
+
+  RECENT_META_COL_SPECS.forEach((spec, index) => {
+    const th = node('th', spec.label);
+    th.className = spec.cls;
     th.scope = 'col';
+    const leftGrip = document.createElement('span');
+    leftGrip.className = 'rtColResizer left';
+    leftGrip.title = `拖动调整「${spec.label}」列宽（双击恢复默认）`;
+    leftGrip.addEventListener('pointerdown', e => startColResize(e, leftGrip, index, 'left'));
+    leftGrip.addEventListener('dblclick', e => {
+      e.stopPropagation();
+      const updated = recentMetaWidths.slice();
+      updated[index] = spec.width;
+      recentMetaWidths = updated;
+      applyMetaWidthsToTables(document.querySelectorAll('.rtMetaTable'), recentMetaWidths);
+      saveRecentMetaWidths();
+    });
+    th.append(leftGrip);
+    if (index === RECENT_META_COL_SPECS.length - 1) {
+      const rightGrip = document.createElement('span');
+      rightGrip.className = 'rtColResizer right';
+      rightGrip.title = `拖动调整「${spec.label}」列宽`;
+      rightGrip.addEventListener('pointerdown', e => startColResize(e, rightGrip, index, 'right'));
+      th.append(rightGrip);
+    }
     headRow.append(th);
-  }
+  });
   thead.append(headRow);
   headMetaTable.append(makeColgroup(), thead);
   head.append(headPathClip, headMetaTable);
@@ -274,6 +359,7 @@ function buildRecentBox(task, view) {
   more.className = 'srvRecentMore';
   body.append(bodyRow, more);
   box.append(head, body);
+  applyMetaWidthsToTables([headMetaTable, metaTable], recentMetaWidths);
 
   const renderRows = () => {
     const slice = all.slice(0, view.count);
@@ -290,8 +376,6 @@ function buildRecentBox(task, view) {
       const mtr = document.createElement('tr');
       const timeTd = node('td', formatRecentTime(item.time) || '—');
       timeTd.className = 'rtTime';
-      const revTd = node('td', Number(item.rev) > 0 ? `rev ${item.rev}` : '—');
-      revTd.className = 'rtRev';
       const sourceTd = node('td', item.source || '—');
       sourceTd.className = 'rtSource';
       sourceTd.title = item.source || '';
@@ -301,7 +385,7 @@ function buildRecentBox(task, view) {
       const actTd = node('td', action.text);
       actTd.className = `rtAct ${action.cls}`;
       actTd.title = action.title;
-      mtr.append(timeTd, revTd, sourceTd, sizeTd, actTd);
+      mtr.append(timeTd, sourceTd, sizeTd, actTd);
       metaRows.push(mtr);
     }
     pathBody.replaceChildren(...pathRows);

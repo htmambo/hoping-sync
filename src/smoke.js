@@ -111,6 +111,29 @@ void (async () => {
       && Math.abs(headShift + currentPath.scrollLeft) <= 1;
   });
 
+  const resizeBox = element('serverTasks').querySelector('.srvRecent');
+  const sourceTh = resizeBox.querySelectorAll('.srvRecentHead .rtMetaTable thead th')[1];
+  const sourceGrip = sourceTh.querySelector('.rtColResizer.left');
+  const beforeSourceW = sourceTh.getBoundingClientRect().width;
+  const dxResize = beforeSourceW < 300 ? -24 : 24;
+  const startGripX = sourceGrip.getBoundingClientRect().left + 4;
+  sourceGrip.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: startGripX, pointerId: 1 }));
+  window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: startGripX + dxResize, pointerId: 1 }));
+  window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }));
+  await until('拖动调整来源列宽生效并保存', () => {
+    const b = element('serverTasks').querySelector('.srvRecent');
+    const thW = b.querySelectorAll('.srvRecentHead .rtMetaTable thead th')[1].getBoundingClientRect().width;
+    const tdW = b.querySelectorAll('.srvRecentBodyRow .rtMetaTable tbody tr:first-child td')[1].getBoundingClientRect().width;
+    const saved = JSON.parse(localStorage.getItem('recentMetaColWidthsV1') || 'null');
+    return Math.abs(thW - (beforeSourceW - dxResize)) <= 1.5 && Math.abs(tdW - (beforeSourceW - dxResize)) <= 1.5
+      && saved && Math.abs(saved[1] - (beforeSourceW - dxResize)) <= 1;
+  });
+  sourceGrip.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  await until('双击恢复默认列宽', () => {
+    const b = element('serverTasks').querySelector('.srvRecent');
+    return Math.abs(b.querySelectorAll('.srvRecentHead .rtMetaTable thead th')[1].getBoundingClientRect().width - 120) <= 1;
+  });
+
   document.body.dataset.smokeDeleteReady = '1';
   await until('本机测试文件删除', () => document.body.dataset.smokeFileDeleted === '1');
   delete document.body.dataset.smokeDeleteReady;
@@ -121,13 +144,13 @@ void (async () => {
     const current = list.find(item => item.id === task.id);
     const del = current && current.recent_files.find(f => f.direction === 'del_up' && f.rev > 0 && f.time > 0 && f.source);
     const box = element('serverTasks').querySelector('.srvRecent');
-    if (del && box && box.querySelectorAll('.rtMetaTable thead th').length === 5
+    if (del && box && box.querySelectorAll('.rtMetaTable thead th').length === 4
       && box.querySelector('.rtHeadPathInner')?.textContent === '文件路径'
       && box.querySelector('.rtMetaTable tbody tr .rtAct.del')
       && box.querySelectorAll('.rtMetaTable tbody tr').length === box.querySelectorAll('.rtPathTable tbody tr').length
       && box.querySelectorAll('.rtPathTable tbody tr').length > 0
       && box.querySelectorAll('.rtPathTable tbody tr:first-child td').length === 1
-      && box.querySelectorAll('.rtMetaTable tbody tr:first-child td').length === 5) {
+      && box.querySelectorAll('.rtMetaTable tbody tr:first-child td').length === 4) {
       const pathScroll = box.querySelector('.srvRecentPathScroll');
       if (pathScroll && getComputedStyle(pathScroll).overflowX === 'auto' && getComputedStyle(box).overflowX === 'hidden') break;
     }
