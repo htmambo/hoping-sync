@@ -180,10 +180,10 @@
 在不改变文件 `content_hash` 规范的前提下，上传准备阶段支持服务端本地块复用：
 
 - **`PrepareItem.block_hashes`（tag 6）**：客户端对 ≥ 4 MiB 的上传文件发送每个 1 MiB 叶的 32 字节 BLAKE3 哈希紧凑拼接（小文件该字段为空）。服务端校验叶数等于 `expected_leaves(size)` 且由叶列表算出的外层哈希等于 `content_hash` 后才使用。
-- **跨路径 / 跨客户端整文件秒传**：若 `entries` 中已有同 `size` 且同 `content_hash` 的其他活文件（含本批前面刚落盘或同批已暂存校验的同哈希文件按实现可用基准），服务端从该基准文件**同一个打开的文件句柄**逐叶读取字节、在内存算 BLAKE3 并与期望叶哈希核对相等（`verified_copy_leaves`）后才写入稀疏暂存，再写入 `ingest_chunks` / `ingest_ranges`。客户端收到的 `missing_ranges` 为空，**网络传输 0 字节**即完成 `FinishUploads` 与原子落盘。
+- **跨路径 / 跨客户端整文件秒传**：仅对 `received_bytes == 0` 的全新会话，若 `entries` 中已有同 `size` 且同 `content_hash` 的其他活文件（含本批前面刚落盘或同批已暂存校验的同哈希文件按实现可用基准），服务端从该基准文件**同一个打开的文件句柄**逐叶读取字节、在内存算 BLAKE3 并与期望叶哈希核对相等（`verified_copy_leaves`）后才写入稀疏暂存，再写入 `ingest_chunks` / `ingest_ranges`。客户端收到的 `missing_ranges` 为空，**网络传输 0 字节**即完成 `FinishUploads` 与原子落盘。非全新会话（含上次秒传预填后中断残留的会话，或多流辅助连接重复发来的 `PrepareUploads`）不再重复预填，直接返回该会话已有的 `missing_ranges` 续传/收尾。
 - **大文件固定叶块差分**：客户端发送了 `block_hashes` 且目标路径在服务端已有旧版本活文件时，服务端比较旧文件叶哈希与新文件 `block_hashes`（旧文件叶哈希缓存在 `file_blocks` 表，以基准 `content_hash` 为键；首次读取基准时校验其读前/读后 `size/mtime_ns` 不变且总哈希与索引一致；服务端启动时 `prune_file_blocks` 清理不再对应活文件的孤儿缓存），把相同下标的未变叶通过 `verified_copy_leaves` 从基准句柄读实际字节、验哈希后写入稀疏暂存，并只对全新会话调用 `prefill_ingest_leaves` 记录区间。客户端只收到变化叶的 `missing_ranges` 并仅上传这些字节。
   - 预填叶哈希来自服务端写暂存时实际验证过的内存字节，绝不直接采信客户端或缓存哈希；`FinishUploads` 再由 `ingest_chunks` 的已验证叶哈希算总哈希核对。
-  - `prefill_ingest_leaves` 只允许写入 `received_bytes == 0`（尚无任何区间记录）的全新会话，防止覆盖已有续传进度。预填完成后未变区间已进入 `ingest_ranges`，若后续中断重连，缺失区间仍只含未上传的变化块。基准文件读取/校验异常时在不写预填记录的前提下退回常规区间上传。
+  - `prefill_ingest_leaves` 只允许写入 `received_bytes == 0`（尚无任何区间记录）的全新会话，防止覆盖已有续传进度。预填完成后未变区间已进入 `ingest_ranges`，若后续中断重连，缺失区间仍只含未上传的变化块。基准文件读取/校验异常或预填写入失败时在不写预填记录的前提下退回常规区间上传（返回当前缺失区间，不导致整批 `PrepareUploads` 失败）。
   - 当前差分为**固定 1 MiB 偏移**：对文件头插入导致后续内容整体偏移的场景命中率有限（FastCDC 可变长分块列为后续增强）。
 - **复用指标**：`SyncReport.reused_bytes` 累加 `skip_upload` 免传整文件字节与差分免传未变叶字节（`size - needed`）。桌面卡片摘要格式为 `上传 {} · 下载 {} · 删除保护/回收 {} · 冲突 {} · 实际上传 {} · 下载字节 {} · 版本 {}`，当 `reused_bytes > 0` 时末尾追加 ` · 本地复用省传 {} 字节`。
 - **多流分组原则**：客户端 `transfer_streams` 默认 4、钳制 1–8；上传与下载均按文件大小/剩余字节 LPT 均衡分组、**按文件独占**分配到某一条连接（单个大文件不跨流并行分片），避免多个连接对同一 `transfer_id` 并发 `FinishUploads` 的竞态。

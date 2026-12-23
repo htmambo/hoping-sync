@@ -592,7 +592,7 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
         }.is_some_and(|info| info.received_bytes == 0);
 
         // 1) Whole-file cross-path dedup ("instant upload"): server already stores identical content elsewhere.
-        if item.size > 0 {
+        if fresh && item.size > 0 {
             let other = match runtime.reader() {
                 Some(r) => r.find_live_file_by_hash(space_id, item.size, hash)?,
                 None => runtime.store().find_live_file_by_hash(space_id, item.size, hash)?,
@@ -609,9 +609,10 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
                         if let Some(leaves) = blocks {
                             let all_indices: Vec<u64> = (0..expected_leaves(item.size)).collect();
                             if let Ok(records) = verified_copy_leaves(&basis_abs, &PathBuf::from(&spec.temp_path), item.size, &leaves, &all_indices) {
-                                runtime.store().prefill_ingest_leaves(&item.transfer_id, &records)?;
-                                out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: false });
-                                continue;
+                                if runtime.store().prefill_ingest_leaves(&item.transfer_id, &records).is_ok() {
+                                    out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: false });
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -637,13 +638,14 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
                                 let indices: Vec<u64> = (0..shared).filter(|&i| basis_blocks[i] == new_leaves[i]).map(|i| i as u64).collect();
                                 if !indices.is_empty() {
                                     if let Ok(records) = verified_copy_leaves(&basis_abs, &PathBuf::from(&spec.temp_path), item.size, &new_leaves, &indices) {
-                                        runtime.store().prefill_ingest_leaves(&item.transfer_id, &records)?;
-                                        let missing = match runtime.reader() {
-                                            Some(r) => r.missing_ingest_ranges(&item.transfer_id)?,
-                                            None => runtime.store().missing_ingest_ranges(&item.transfer_id)?,
-                                        };
-                                        out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: flatten_ranges(missing), skip_upload: false });
-                                        continue;
+                                        if runtime.store().prefill_ingest_leaves(&item.transfer_id, &records).is_ok() {
+                                            let missing = match runtime.reader() {
+                                                Some(r) => r.missing_ingest_ranges(&item.transfer_id)?,
+                                                None => runtime.store().missing_ingest_ranges(&item.transfer_id)?,
+                                            };
+                                            out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: flatten_ranges(missing), skip_upload: false });
+                                            continue;
+                                        }
                                     }
                                 }
                             }

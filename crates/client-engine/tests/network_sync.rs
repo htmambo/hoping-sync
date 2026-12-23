@@ -1,6 +1,6 @@
 use hoping_sync_client_engine::{ClientEngine, ClientEngineConfig, SyncReport};
-use hoping_sync_core::hash::{hex_digest, ContentHasher, LEAF_SIZE};
-use hoping_sync_core::store::IngestSpec;
+use hoping_sync_core::hash::{hex_digest, leaf_hash, ContentHasher, LEAF_SIZE};
+use hoping_sync_core::store::{IngestSpec, PrefillLeaf};
 use hoping_sync_server::engine::{serve_tcp, ServerRuntime, STAGE_DIR_NAME};
 use hoping_sync_server::{init_data_dir, inspect_root, open_store};
 use std::collections::BTreeMap;
@@ -219,6 +219,114 @@ async fn upload_resumes_only_missing_ranges_and_enforces_tokens() {
     server.runtime.store().revoke_client(&token_client_id).unwrap();
     let mut revoked = make_client(&temp, "revoked-new", &server, &token_a);
     assert!(revoked.sync_once().await.is_err());
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_prepare_after_instant_prefill_resumes_without_clobber_error() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("pc-a");
+    let mut client = make_client(&temp, "pc-a", &server, &token);
+    let local_root = temp.path().join("pc-a-root");
+
+    let total_size = 5 * LEAF_SIZE + 77_777;
+    let data: Vec<u8> = (0..total_size).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+    fs::write(local_root.join("basis.bin"), &data).unwrap();
+    let first = client.sync_once().await.unwrap();
+    assert_eq!(first.uploaded_files, 1, "{first:?}");
+
+    let hash_of = |bytes: &[u8]| {
+        let mut hasher = ContentHasher::new(bytes.len() as u64);
+        hasher.update(bytes).unwrap();
+        hasher.finalize().unwrap()
+    };
+    let tid_for = |path: &str, hash: &[u8]| {
+        let space_key = format!("{}#1", server.addr);
+        let mut material = Vec::new();
+        material.extend_from_slice(space_key.as_bytes());
+        material.push(0);
+        material.extend_from_slice(path.as_bytes());
+        material.extend_from_slice(hash);
+        format!("tr-{}", hex_digest(blake3::hash(&material).as_bytes()))
+    };
+
+    let staging = hoping_sync_server::engine::stage_dir(&server.sync_root).unwrap();
+    let seed_session = |path: &str, tid: &str| {
+        let part_path = staging.join(format!("{tid}.part"));
+        fs::write(&part_path, &data).unwrap();
+        server.runtime.store().open_ingest(&IngestSpec {
+            transfer_id: tid.to_string(),
+            space_id: 1,
+            target_path: path.to_string(),
+            expected_size: total_size,
+            expected_hash: hash_of(&data),
+            mtime_ns: 1,
+            temp_path: part_path.to_string_lossy().into_owned(),
+        }).unwrap();
+    };
+
+    // Leftover from a previous unified PrepareUploads that prefilled cross-path dedup
+    // but never reached FinishUploads/ClientBatch.
+    let expected_hash = hash_of(&data);
+    let prefilled_tid = tid_for("prefilled-copy.bin", &expected_hash);
+    seed_session("prefilled-copy.bin", &prefilled_tid);
+    let prefill_leaves: Vec<PrefillLeaf> = {
+        let mut out = Vec::new();
+        let mut offset = 0u64;
+        while offset < total_size {
+            let len = LEAF_SIZE.min(total_size - offset);
+            let s = offset as usize;
+            out.push(PrefillLeaf { offset, len, hash: leaf_hash(&data[s..s + len as usize]) });
+            offset += len;
+        }
+        out
+    };
+    server.runtime.store().prefill_ingest_leaves(&prefilled_tid, &prefill_leaves).unwrap();
+
+    // Leftover partial upload progress for the same content (basis.bin exists for cross-path dedup).
+    let seed_bytes = 2 * LEAF_SIZE;
+    let partial_tid = tid_for("partial-copy.bin", &expected_hash);
+    {
+        let part_path = staging.join(format!("{partial_tid}.part"));
+        let mut f = fs::File::create(&part_path).unwrap();
+        f.write_all(&data[..seed_bytes as usize]).unwrap();
+        f.set_len(total_size).unwrap();
+        let mut store = server.runtime.store();
+        store.open_ingest(&IngestSpec {
+            transfer_id: partial_tid.clone(),
+            space_id: 1,
+            target_path: "partial-copy.bin".into(),
+            expected_size: total_size,
+            expected_hash,
+            mtime_ns: 1,
+            temp_path: part_path.to_string_lossy().into_owned(),
+        }).unwrap();
+        for idx in 0..2u64 {
+            let s = (idx * LEAF_SIZE) as usize;
+            store.record_ingest_leaf(&partial_tid, idx * LEAF_SIZE, &data[s..s + LEAF_SIZE as usize]).unwrap();
+        }
+    }
+
+    fs::write(local_root.join("prefilled-copy.bin"), &data).unwrap();
+    fs::write(local_root.join("partial-copy.bin"), &data).unwrap();
+    let other_data: Vec<u8> = (0..(3 * 1024 * 1024 + 31)).map(|i| (i % 199) as u8).collect();
+    fs::write(local_root.join("fresh-other.bin"), &other_data).unwrap();
+
+    // Exercises both the unified PrepareUploads and any multi-stream helper PrepareUploads.
+    let report = client.sync_once().await.unwrap();
+    assert_eq!(report.uploaded_files, 3, "{report:?}");
+    assert_eq!(
+        report.bytes_uploaded,
+        (total_size - seed_bytes) + other_data.len() as u64,
+        "prefilled session must send 0 bytes and partial session must send only missing tail: {report:?}"
+    );
+    assert_eq!(fs::read(server.sync_root.join("prefilled-copy.bin")).unwrap(), data);
+    assert_eq!(fs::read(server.sync_root.join("partial-copy.bin")).unwrap(), data);
+    assert_eq!(fs::read(server.sync_root.join("fresh-other.bin")).unwrap(), other_data);
+    assert!(server.runtime.store().ingest_info(&prefilled_tid).unwrap().is_none());
+    assert!(server.runtime.store().ingest_info(&partial_tid).unwrap().is_none());
 
     server.stop().await;
 }
