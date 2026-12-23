@@ -1,4 +1,3 @@
-use crate::tasks::Tasks;
 use hoping_sync_client_engine::{ClientEngine, ClientEngineConfig, MigrationPreview, SyncReport};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -38,7 +37,7 @@ pub struct BundleInfo {
 pub struct RecentSyncItem {
     pub name: String,
     pub size: u64,
-    /// "up" = upload, "down" = download.
+    /// "up" = upload, "down" = download, "del_up" = local delete synced to server, "del_down" = remote delete applied locally.
     pub direction: String,
 }
 
@@ -57,7 +56,6 @@ pub struct RemoteTaskStatus {
     pub space_name: String,
     pub updated: i64,
     pub preview: Option<MigrationPreview>,
-    pub migrated_from: Option<i64>,
     pub recent_files: Vec<RecentSyncItem>,
 }
 
@@ -109,7 +107,7 @@ fn overlaps(a: &str, b: &str) -> bool {
 
 fn summarize(r: &SyncReport) -> String {
     let mut text = format!(
-        "上传 {} · 下载 {} · 删除保护/回收 {} · 冲突 {} · 实际上传 {} · 下载字节 {} · 版本 {}",
+        "上传 {} · 下载 {} · 删除 {} · 冲突 {} · 实际上传 {} · 下载字节 {} · 版本 {}",
         r.uploaded_files, r.downloaded_files, r.deleted_files, r.conflicts, r.bytes_uploaded, r.bytes_downloaded, r.last_server_rev
     );
     if r.reused_bytes > 0 {
@@ -173,14 +171,7 @@ CREATE TABLE IF NOT EXISTS server_tasks (
     server_addr TEXT NOT NULL DEFAULT '',
     space_name TEXT NOT NULL DEFAULT '',
     updated INTEGER NOT NULL,
-    migrated_from INTEGER,
     recent_files TEXT NOT NULL DEFAULT '[]'
-);
-CREATE TABLE IF NOT EXISTS server_migrations (
-    legacy_id INTEGER PRIMARY KEY,
-    server_task_id INTEGER NOT NULL,
-    prev_message TEXT NOT NULL,
-    created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sync_log(
     id INTEGER PRIMARY KEY, time INTEGER NOT NULL, label TEXT NOT NULL,
@@ -257,7 +248,6 @@ impl RemoteTasks {
                 space_name: row.get("space_name")?,
                 updated: row.get("updated")?,
                 preview: None,
-                migrated_from: row.get("migrated_from")?,
                 recent_files: serde_json::from_str::<Vec<RecentSyncItem>>(&row.get::<_, String>("recent_files")?).unwrap_or_default(),
             })
         }).map_err(|err| err.to_string())?;
@@ -289,11 +279,12 @@ impl RemoteTasks {
 
     fn insert_log(&self, name: &str, result: &Result<SyncReport, String>, summary: &str) {
         let (failed, message) = match result {
-            Ok(_r) => (false, summary.to_string()),
+            Ok(report) if !report.messages.is_empty() => (false, format!("{summary}\n{}", report.messages.join("\n"))),
+            Ok(_) => (false, summary.to_string()),
             Err(err) => (true, err.clone()),
         };
-        let label = format!("服务器同步 · {name}");
-        let msg: String = message.chars().take(400).collect();
+        let label = format!("双向同步 · {name}");
+        let msg = &message[..message.floor_char_boundary(1024)];
         let _ = result;
         let _ = self.db.execute(
             "INSERT INTO sync_log(time,label,failed,message) VALUES(?1,?2,?3,?4)",
@@ -302,7 +293,7 @@ impl RemoteTasks {
     }
 
     fn engine_config(&self, id: i64, long_poll_ms: u64) -> Result<ClientEngineConfig, String> {
-        let entry = self.items.get(&id).ok_or("未找到服务器任务")?;
+        let entry = self.items.get(&id).ok_or("未找到双向任务")?;
         let bundle = load_bundle(&entry.status.job.bundle_path)?;
         Ok(ClientEngineConfig {
             data_dir: self.data.join("server_tasks").join(id.to_string()),
@@ -332,7 +323,7 @@ impl RemoteTasks {
             return Err("应用正在退出".into());
         }
         let cfg = self.engine_config(id, if continuous { self.items[&id].status.job.poll_ms } else { 0 })?;
-        let entry = self.items.get_mut(&id).ok_or("未找到服务器任务")?;
+        let entry = self.items.get_mut(&id).ok_or("未找到双向任务")?;
         if entry.handle.as_ref().is_some_and(|h| !h.join.is_finished()) {
             return Err("任务后台进程仍在运行，请稍候".into());
         }
@@ -368,7 +359,7 @@ impl RemoteTasks {
 
     fn spawn_preview(&mut self, id: i64) -> Result<(), String> {
         let cfg = self.engine_config(id, 0)?;
-        let entry = self.items.get_mut(&id).ok_or("未找到服务器任务")?;
+        let entry = self.items.get_mut(&id).ok_or("未找到双向任务")?;
         if entry.handle.as_ref().is_some_and(|h| !h.join.is_finished()) {
             return Err("任务正在运行，请先暂停".into());
         }
@@ -517,8 +508,6 @@ impl RemoteTasks {
         &mut self,
         id: Option<i64>,
         mut input: RemoteJobInput,
-        migrate_from: Option<i64>,
-        legacy: &mut Tasks,
     ) -> Result<i64, String> {
         self.drain()?;
         if input.name.trim().is_empty() || input.name.trim().len() > 64 {
@@ -539,71 +528,14 @@ impl RemoteTasks {
         }
         input.local_root = canonical.to_string_lossy().into_owned();
 
-        for (other_id, root) in legacy.local_root_pairs() {
-            if Some(other_id) == migrate_from {
-                continue;
-            }
-            if overlaps(&input.local_root, &root) {
-                return Err(format!("本机目录与已有旧任务 #{other_id} 重叠，请先检查目录隔离"));
-            }
-        }
         for (other_id, entry) in &self.items {
             if Some(*other_id) != id && overlaps(&input.local_root, &entry.status.job.local_root) {
-                return Err(format!("本机目录与服务器任务「{}」重叠", entry.status.job.name));
+                return Err(format!("本机目录与双向任务「{}」重叠", entry.status.job.name));
             }
-        }
-
-        if let Some(legacy_id) = migrate_from {
-            if id.is_some() {
-                return Err("迁移创建任务时不应修改现有 ID".into());
-            }
-            let (old_job, old_busy) = legacy.migration_info(legacy_id)?;
-            if old_busy {
-                return Err("旧任务正在运行，请先暂停并等待当前轮结束".into());
-            }
-            let old_root = Path::new(&old_job.local).canonicalize().map_err(|err| err.to_string())?;
-            if old_root != canonical {
-                return Err("迁移任务的本机目录必须与旧任务本机目录一致".into());
-            }
-            let already: bool = self.db.query_row("SELECT 1 FROM server_migrations WHERE legacy_id=?1", params![legacy_id], |_| Ok(()))
-                .is_ok();
-            if already {
-                return Err("该旧任务已有关联的高速任务，请先回退或移除后再迁移".into());
-            }
-            let tx = self.db.transaction().map_err(|err| err.to_string())?;
-            let (raw_job, prev_message): (String, String) = tx.query_row("SELECT job,message FROM tasks WHERE id=?1", params![legacy_id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|err| err.to_string())?;
-            let mut job_value: serde_json::Value = serde_json::from_str(&raw_job).map_err(|err| err.to_string())?;
-            job_value["sync_mode"] = serde_json::Value::String("paused".into());
-            let encoded_job = serde_json::to_string(&job_value).map_err(|err| err.to_string())?;
-            let note = "已迁移到服务器高速任务（旧任务保持暂停，原基线已保留）";
-            tx.execute(
-                "UPDATE tasks SET job=?2, enabled=0, message=?3, updated=?4 WHERE id=?1",
-                params![legacy_id, encoded_job, note, now()],
-            ).map_err(|err| err.to_string())?;
-            tx.execute(
-                "INSERT INTO server_tasks(name,bundle_path,local_root,auto,poll_ms,enabled,initialized,message,summary,server_addr,space_name,updated,migrated_from)
-                 VALUES(?1,?2,?3,?4,?5,0,0,'迁移已创建，请先只读预览差异后确认', '', ?6,?7,?8,?9)",
-                params![input.name, input.bundle_path, input.local_root, input.auto, input.poll_ms as i64, info.server_addr, info.space_name, now(), legacy_id],
-            ).map_err(|err| err.to_string())?;
-            let new_id = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO server_migrations(legacy_id,server_task_id,prev_message,created_at) VALUES(?1,?2,?3,?4)",
-                params![legacy_id, new_id, prev_message, now()],
-            ).map_err(|err| err.to_string())?;
-            tx.commit().map_err(|err| err.to_string())?;
-            legacy.refresh_from_db(legacy_id)?;
-            let status = RemoteTaskStatus {
-                id: new_id, job: input, enabled: false, initialized: false, busy: false, auto_running: false,
-                previewed: false, message: "迁移已创建，请先只读预览差异后确认".into(), summary: String::new(),
-                server_addr: info.server_addr, space_name: info.space_name,
-                updated: now(), preview: None, migrated_from: Some(legacy_id), recent_files: Vec::new(),
-            };
-            self.items.insert(new_id, Entry { status, generation: 0, handle: None });
-            return Ok(new_id);
         }
 
         if let Some(edit_id) = id {
-            let entry = self.items.get(&edit_id).ok_or("未找到服务器任务")?;
+            let entry = self.items.get(&edit_id).ok_or("未找到双向任务")?;
             if entry.status.busy || entry.handle.is_some() {
                 return Err("任务正在运行，请先暂停并等待停止后修改".into());
             }
@@ -634,18 +566,18 @@ impl RemoteTasks {
             id: new_id, job: input, enabled: false, initialized: false, busy: false, auto_running: false,
             previewed: false, message: "已保存，请只读预览对齐差异后确认同步".into(), summary: String::new(),
             server_addr: info.server_addr, space_name: info.space_name,
-            updated: now(), preview: None, migrated_from: None, recent_files: Vec::new(),
+            updated: now(), preview: None, recent_files: Vec::new(),
         };
         self.items.insert(new_id, Entry { status, generation: 0, handle: None });
         Ok(new_id)
     }
 
-    pub fn action(&mut self, id: i64, action: &str, legacy: &mut Tasks) -> Result<(), String> {
+    pub fn action(&mut self, id: i64, action: &str) -> Result<(), String> {
         self.drain()?;
         if self.quitting && action != "shutdown" {
             return Err("应用正在退出".into());
         }
-        let entry = self.items.get(&id).ok_or("未找到服务器任务")?;
+        let entry = self.items.get(&id).ok_or("未找到双向任务")?;
         match action {
             "preview" => {
                 if entry.status.busy || entry.handle.is_some() {
@@ -724,35 +656,6 @@ impl RemoteTasks {
                     return Err("请先暂停任务并等待停止后再移除".into());
                 }
                 self.db.execute("DELETE FROM server_tasks WHERE id=?1", params![id]).map_err(|err| err.to_string())?;
-                if let Some(legacy_id) = entry.status.migrated_from {
-                    self.db.execute("DELETE FROM server_migrations WHERE legacy_id=?1", params![legacy_id]).map_err(|err| err.to_string())?;
-                    let msg = "关联的高速任务已移除；旧任务仍保持暂停，可预览核对后启动";
-                    self.db.execute("UPDATE tasks SET message=?2 WHERE id=?1", params![legacy_id, msg]).map_err(|err| err.to_string())?;
-                    legacy.refresh_from_db(legacy_id)?;
-                }
-                self.items.remove(&id);
-                let cache_dir = self.data.join("server_tasks").join(id.to_string());
-                remove_safe_cache_dir(&self.data, &cache_dir);
-            }
-            "rollback" => {
-                let legacy_id = entry.status.migrated_from.ok_or("该任务不是迁移任务")?;
-                if let Some(handle) = self.items.get_mut(&id).and_then(|e| e.handle.as_mut()) {
-                    if let Some(stop) = handle.stop.take() {
-                        let _ = stop.send(true);
-                    }
-                }
-                if let Some(handle) = self.items.get_mut(&id).and_then(|e| e.handle.take()) {
-                    std::thread::spawn(move || {
-                        let _ = handle.join.join();
-                    });
-                }
-                let prev_message: Option<String> = self.db.query_row("SELECT prev_message FROM server_migrations WHERE legacy_id=?1", params![legacy_id], |row| row.get(0)).ok();
-                self.db.execute("DELETE FROM server_tasks WHERE id=?1", params![id]).map_err(|err| err.to_string())?;
-                self.db.execute("DELETE FROM server_migrations WHERE legacy_id=?1", params![legacy_id]).map_err(|err| err.to_string())?;
-                let msg = prev_message.unwrap_or_else(|| "迁移已回退；旧任务保持暂停，预览核对后可启动".into());
-                let restored_msg = format!("{msg}（已回退，保持暂停）");
-                self.db.execute("UPDATE tasks SET enabled=0, message=?2, updated=?3 WHERE id=?1", params![legacy_id, restored_msg, now()]).map_err(|err| err.to_string())?;
-                legacy.refresh_from_db(legacy_id)?;
                 self.items.remove(&id);
                 self.last_error.remove(&id);
                 let cache_dir = self.data.join("server_tasks").join(id.to_string());
@@ -761,6 +664,27 @@ impl RemoteTasks {
             _ => return Err("未知操作".into()),
         }
         Ok(())
+    }
+
+    pub fn all(&mut self, action: &str) {
+        let ids: Vec<i64> = self.items.keys().copied().collect();
+        for id in ids {
+            let Some(entry) = self.items.get(&id) else { continue };
+            let enabled = entry.status.enabled;
+            let running = entry.handle.is_some();
+            let initialized = entry.status.initialized;
+            let auto = entry.status.job.auto;
+            let next = match action {
+                "pause" if enabled || running => Some("pause"),
+                "now" if initialized && !running => Some(if auto { "start" } else { "once" }),
+                _ => None,
+            };
+            if let Some(next) = next {
+                if let Err(err) = self.action(id, next) {
+                    eprintln!("托盘批量操作失败（任务 #{id}）：{err}");
+                }
+            }
+        }
     }
 
     pub fn shutdown(&mut self) {
@@ -794,8 +718,6 @@ fn remove_safe_cache_dir(data_root: &Path, target: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bidirectional::{SyncJob, SyncMode};
-    use hoping_sync_agent::Filters;
     use hoping_sync_core::rules::FilterRules;
     use hoping_sync_server::engine::{serve_tcp, ServerRuntime};
     use hoping_sync_server::{init_data_dir, inspect_root, open_store};
@@ -869,10 +791,10 @@ mod tests {
         RemoteJobInput { name: name.into(), bundle_path: bundle.into(), local_root: local.to_string_lossy().into_owned(), auto: true, poll_ms: 300 }
     }
 
-    fn wait_until(mut condition: impl FnMut() -> bool) {
+    fn wait_until(label: &str, mut condition: impl FnMut() -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !condition() {
-            assert!(std::time::Instant::now() < deadline, "条件在 15 秒内未满足");
+            assert!(std::time::Instant::now() < deadline, "条件在 15 秒内未满足：{label}");
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
     }
@@ -881,7 +803,6 @@ mod tests {
     fn token_is_never_persisted_in_sqlite_or_exposed_in_status() {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("app-data");
-        let mut legacy = Tasks::open(data.clone()).unwrap();
         let mut mgr = RemoteTasks::open(data.clone()).unwrap();
         let bundle_dir = temp.path().join("bundle-dir");
         fs::create_dir_all(&bundle_dir).unwrap();
@@ -896,83 +817,50 @@ mod tests {
         }).to_string()).unwrap();
         let local = temp.path().join("local");
         fs::create_dir(&local).unwrap();
-        mgr.save(None, input("服务器文档", &bundle_path.to_string_lossy(), &local), None, &mut legacy).unwrap();
+        mgr.save(None, input("服务器文档", &bundle_path.to_string_lossy(), &local)).unwrap();
         let raw: String = mgr.db.query_row("SELECT group_concat(name || bundle_path || local_root || message, '|') FROM server_tasks", [], |r| r.get(0)).unwrap();
         assert!(!raw.contains(secret));
         let statuses = serde_json::to_string(&mgr.list().unwrap()).unwrap();
         assert!(!statuses.contains(secret));
-        assert!(mgr.db.query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0)).unwrap() == 0);
         mgr.shutdown();
     }
 
     #[test]
-    fn desktop_save_preview_confirm_and_migration_rollback_against_real_server() {
+    fn desktop_save_preview_confirm_and_remove_against_real_server() {
         let temp = tempfile::tempdir().unwrap();
         let server = start_server(temp.path());
         fs::write(server.root.join("server-seed.txt"), b"from-server").unwrap();
-        wait_until(|| {
+        wait_until("server-seed ingested", || {
             server.runtime.store().entries_for_space(1, false).unwrap().iter().any(|e| e.path == "server-seed.txt")
         });
         let bundle = server.write_bundle(temp.path());
 
         let data = temp.path().join("app-data");
-        let mut legacy = Tasks::open(data.clone()).unwrap();
         let mut mgr = RemoteTasks::open(data.clone()).unwrap();
 
-        // Plain server task: preview is strictly read-only, confirm syncs both ways.
         let local_a = temp.path().join("local-a");
         fs::create_dir(&local_a).unwrap();
         fs::write(local_a.join("from-local.txt"), b"from-local").unwrap();
-        let id = mgr.save(None, input("高速文档", &bundle, &local_a), None, &mut legacy).unwrap();
-        mgr.action(id, "preview", &mut legacy).unwrap();
-        wait_until(|| mgr.list().unwrap().into_iter().find(|s| s.id == id).is_some_and(|s| s.previewed));
+        let id = mgr.save(None, input("高速文档", &bundle, &local_a)).unwrap();
+        mgr.action(id, "preview").unwrap();
+        wait_until("previewed", || mgr.list().unwrap().into_iter().find(|s| s.id == id).is_some_and(|s| s.previewed));
         let preview = mgr.list().unwrap().into_iter().find(|s| s.id == id).unwrap().preview.unwrap();
         assert_eq!((preview.upload_files, preview.download_files), (1, 1), "{preview:?}");
         assert!(!local_a.join("server-seed.txt").exists(), "preview must not download files");
         assert!(!server.root.join("from-local.txt").exists(), "preview must not upload files");
 
-        mgr.action(id, "confirm", &mut legacy).unwrap();
-        wait_until(|| local_a.join("server-seed.txt").is_file() && server.root.join("from-local.txt").is_file());
+        mgr.action(id, "confirm").unwrap();
+        wait_until("first sync files present", || local_a.join("server-seed.txt").is_file() && server.root.join("from-local.txt").is_file());
         let st = mgr.list().unwrap().into_iter().find(|s| s.id == id).unwrap();
         assert!(st.initialized && st.auto_running);
-        mgr.action(id, "pause", &mut legacy).unwrap();
-        wait_until(|| !mgr.list().unwrap().into_iter().find(|s| s.id == id).is_some_and(|s| s.busy));
-        mgr.action(id, "remove", &mut legacy).unwrap();
-
-        // Migration of legacy NAS task keeps old task paused and baseline untouched.
-        let legacy_local = temp.path().join("legacy-local");
-        fs::create_dir(&legacy_local).unwrap();
-        fs::write(legacy_local.join("local-mig.txt"), b"legacy-file").unwrap();
-        fs::write(server.root.join("srv-mig.txt"), b"server-mig-file").unwrap();
-        let job = SyncJob {
-            name: "旧 NAS 任务".into(), filters: Filters::default(), sync_mode: SyncMode::Manual,
-            device: "old-pc".into(), local: legacy_local.to_string_lossy().into_owned(),
-            other: server.root.to_string_lossy().into_owned(), nas: true, user: "u".into(),
-            host: "192.0.2.1".into(), port: 22, delete_propagation: false, watch: false,
-            pack_small_files: false, chunk_large_files: false, minutes: 10, audit_hours: 24,
-        };
-        let legacy_id = legacy.save(None, job, None).unwrap();
-        let raw_db = Connection::open(data.join("tasks.sqlite3")).unwrap();
-        raw_db.execute("UPDATE tasks SET baseline='[1]' WHERE id=?1", params![legacy_id]).unwrap();
-        legacy.refresh_from_db(legacy_id).unwrap();
-        drop(raw_db);
-
-        let server_task_id = mgr.save(None, input("迁移后任务", &bundle, &legacy_local), Some(legacy_id), &mut legacy).unwrap();
-        assert_eq!(mgr.list().unwrap()[0].migrated_from, Some(legacy_id));
-        let (legacy_job, _) = legacy.migration_info(legacy_id).unwrap();
-        assert_eq!(legacy_job.sync_mode, SyncMode::Paused);
-        assert_eq!(Connection::open(data.join("tasks.sqlite3")).unwrap().query_row("SELECT baseline FROM tasks WHERE id=?1", params![legacy_id], |r| r.get::<_, String>(0)).unwrap(), "[1]");
-
-        mgr.action(server_task_id, "preview", &mut legacy).unwrap();
-        wait_until(|| mgr.list().unwrap().iter().any(|s| s.id == server_task_id && s.previewed));
-        mgr.action(server_task_id, "confirm", &mut legacy).unwrap();
-        wait_until(|| legacy_local.join("srv-mig.txt").is_file() && server.root.join("local-mig.txt").is_file());
-
-        mgr.action(server_task_id, "rollback", &mut legacy).unwrap();
+        mgr.all("pause");
+        wait_until("paused idle", || !mgr.list().unwrap().into_iter().find(|s| s.id == id).is_some_and(|s| s.busy));
+        mgr.all("now");
+        wait_until("auto running after tray now", || mgr.list().unwrap().into_iter().find(|s| s.id == id).is_some_and(|s| s.auto_running));
+        mgr.action(id, "pause").unwrap();
+        wait_until("paused idle 2", || !mgr.list().unwrap().into_iter().find(|s| s.id == id).is_some_and(|s| s.busy));
+        mgr.action(id, "remove").unwrap();
         assert!(mgr.list().unwrap().is_empty());
-        let (after_job, _) = legacy.migration_info(legacy_id).unwrap();
-        assert_eq!(after_job.sync_mode, SyncMode::Paused);
-        assert_eq!(Connection::open(data.join("tasks.sqlite3")).unwrap().query_row("SELECT baseline FROM tasks WHERE id=?1", params![legacy_id], |r| r.get::<_, String>(0)).unwrap(), "[1]");
 
         mgr.shutdown();
         drop(mgr);
@@ -1021,19 +909,17 @@ mod tests {
         let bundle = server.write_bundle(temp.path());
 
         {
-            let mut legacy = Tasks::open(data.clone()).unwrap();
             let mut mgr = RemoteTasks::open(data.clone()).unwrap();
-            let id = mgr.save(None, input("最近记录测试", &bundle, &local), None, &mut legacy).unwrap();
-            mgr.action(id, "preview", &mut legacy).unwrap();
-            wait_until(|| mgr.list().unwrap().iter().any(|s| s.id == id && s.previewed));
-            mgr.action(id, "confirm", &mut legacy).unwrap();
-            wait_until(|| local.join("srv-mig.txt").is_file() || local.exists());
+            let id = mgr.save(None, input("最近记录测试", &bundle, &local)).unwrap();
+            mgr.action(id, "preview").unwrap();
+            wait_until("recent previewed", || mgr.list().unwrap().iter().any(|s| s.id == id && s.previewed));
+            mgr.action(id, "confirm").unwrap();
 
             fs::write(server.root.join("下载文件.txt"), b"hello download").unwrap();
             fs::create_dir_all(local.join("子目录")).unwrap();
             fs::write(local.join("子目录/上传文件.bin"), b"hello upload").unwrap();
 
-            wait_until(|| {
+            wait_until("up and down in recent", || {
                 let list = mgr.list().unwrap();
                 list.iter().any(|s| s.id == id && s.recent_files.iter().any(|f| f.name == "下载文件.txt") && s.recent_files.iter().any(|f| f.name == "子目录/上传文件.bin"))
             });
@@ -1044,17 +930,58 @@ mod tests {
             let up = item.recent_files.iter().find(|f| f.name == "子目录/上传文件.bin").unwrap();
             assert_eq!(up.direction, "up");
             assert_eq!(up.size, 12);
+
+            fs::remove_file(local.join("子目录/上传文件.bin")).unwrap();
+            let mut got_del_up = false;
+            for _ in 0..250 {
+                let ok = mgr.list().unwrap().into_iter().find(|s| s.id == id)
+                    .is_some_and(|s| s.recent_files.first().is_some_and(|f| f.name == "子目录/上传文件.bin" && f.direction == "del_up"));
+                if ok { got_del_up = true; break; }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            assert!(got_del_up, "del_up timeout: {:#?} server={:?}", mgr.list().unwrap(), server.runtime.store().entries_for_space(1, true));
+
+            let peer_local = temp.path().join("peer-local");
+            let peer_data = temp.path().join("peer-data");
+            fs::create_dir_all(&peer_local).unwrap();
+            let peer_cfg = ClientEngineConfig {
+                data_dir: peer_data,
+                local_root: peer_local.clone(),
+                server_addr: server.addr.clone(),
+                server_ca_pem: server.ca_pem.clone().into_bytes(),
+                auth_token: server.token.clone(),
+                space_name: "docs".into(),
+                device_name: "peer-device".into(),
+                poll_interval_ms: 1000,
+                long_poll_ms: 0,
+                transfer_streams: 2,
+            };
+            let peer_rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let mut peer = ClientEngine::new(peer_cfg).unwrap();
+            peer_rt.block_on(peer.sync_once()).unwrap();
+            fs::remove_file(peer_local.join("下载文件.txt")).unwrap();
+            let peer_del = peer_rt.block_on(peer.sync_once()).unwrap();
+            assert_eq!(peer_del.deleted_files, 1, "{peer_del:?}");
+
+            wait_until("del_down at first", || {
+                mgr.list().unwrap().into_iter().find(|s| s.id == id)
+                    .is_some_and(|s| s.recent_files.first().is_some_and(|f| f.name == "下载文件.txt" && f.direction == "del_down"))
+            });
+            let logs: Vec<String> = {
+                let mut stmt = mgr.db.prepare("SELECT message FROM sync_log ORDER BY id").unwrap();
+                stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+            };
+            assert!(logs.iter().any(|m| m.contains("本机删除已同步：子目录/上传文件.bin")), "{logs:?}");
+            assert!(logs.iter().any(|m| m.contains("远端删除已在本机生效：下载文件.txt")), "{logs:?}");
+            assert!(!local.join("下载文件.txt").exists());
+            assert!(fs::read_dir(local.join(".hoping-sync-trash")).unwrap().count() >= 1);
             mgr.shutdown();
         }
 
-        // Re-open from the same database: recent list survives restart.
-        let legacy2 = Tasks::open(data.clone()).unwrap();
         let mut mgr2 = RemoteTasks::open(data.clone()).unwrap();
         let canon_local = fs::canonicalize(&local).unwrap().to_string_lossy().into_owned();
         let restored = mgr2.list().unwrap().into_iter().find(|s| s.job.local_root == canon_local).unwrap();
-        assert!(restored.recent_files.iter().any(|f| f.name == "子目录/上传文件.bin"));
-        assert!(restored.recent_files.iter().any(|f| f.name == "下载文件.txt"));
-        drop(legacy2);
+        assert!(restored.recent_files.iter().any(|f| f.name == "下载文件.txt" && f.direction == "del_down"));
         mgr2.shutdown();
         drop(server);
     }

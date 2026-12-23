@@ -28,11 +28,6 @@ pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
     use hoping_sync_server::{init_data_dir, inspect_root, open_store};
 
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("source");
-    let target = root.path().join("target");
-    let peer = root.path().join("peer");
-    fs::create_dir(&peer).unwrap();
-    fs::write(peer.join("对端.txt"), "other").unwrap();
 
     // Start a real TLS sync server for the new desktop server-task smoke flow.
     let srv_data = root.path().join("srv-data");
@@ -77,38 +72,37 @@ pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
 
     let bundle_str = bundle_path.to_str().unwrap().to_string();
     let srv_local_str = srv_local.to_str().unwrap().to_string();
-    fs::create_dir(&source).unwrap();
-    fs::create_dir(&target).unwrap();
-    fs::write(source.join("样例.txt"), "example").unwrap();
     builder.on_page_load(move |view, event| {
+        let _keep_temp_root_alive = &root;
         if event.event() != PageLoadEvent::Finished {
             return;
         }
         let script = include_str!("smoke.js")
-            .replace(
-                "__ROOT__",
-                &root
-                    .path()
-                    .to_str()
-                    .unwrap()
-                    .replace('\\', "/")
-                    .replace('\'', "\\'"),
-            )
             .replace("__SRV_BUNDLE__", &bundle_str.replace('\'', "\\'"))
             .replace("__SRV_LOCAL__", &srv_local_str.replace('\'', "\\'"));
         view.eval(script).unwrap();
         let view = view.clone();
-        let srv_expected = srv_local.join("from-server.txt");
-        let file = target.join("样例.txt");
-        let incoming = source.join("对端.txt");
-        let outgoing = peer.join("样例.txt");
+        let delete_path = srv_local.join("from-server.txt");
+        let server_file = srv_root.join("from-server.txt");
+        let requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         std::thread::spawn(move || {
+            let mut removed_for_delete_test = false;
             for _attempt in 0..200 {
                 std::thread::sleep(Duration::from_millis(100));
-                let result = fs::read_to_string(&file).is_ok_and(|text| text == "example")
-                    && fs::read_to_string(&incoming).is_ok_and(|text| text == "other")
-                    && fs::read_to_string(&outgoing).is_ok_and(|text| text == "example")
-                    && fs::read_to_string(&srv_expected).is_ok_and(|text| text == "server smoke data");
+                let flag = std::sync::Arc::clone(&requested);
+                view.eval_with_callback("document.body.dataset.smokeDeleteReady || ''", move |value| {
+                    if value.contains("1") {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }).unwrap();
+                if requested.load(std::sync::atomic::Ordering::Relaxed) && !removed_for_delete_test {
+                    let _ = fs::remove_file(&delete_path);
+                    if !delete_path.exists() {
+                        removed_for_delete_test = true;
+                        view.eval("document.body.dataset.smokeFileDeleted = '1'").unwrap();
+                    }
+                }
+                let result = !server_file.exists() && removed_for_delete_test;
                 let handle = view.app_handle().clone();
                 view.eval_with_callback(
                     "document.getElementById('status')?.textContent",
@@ -117,7 +111,7 @@ pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
                         eprintln!("UI smoke JS error: {message}");
                         handle.exit(3);
                     }
-                    if result && message.contains("单向和双向同步完成") {
+                    if result && message.contains("双向同步自测完成") {
                             println!("UI smoke OK: {message}");
                             handle.exit(0);
                         }

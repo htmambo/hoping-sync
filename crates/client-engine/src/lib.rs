@@ -67,7 +67,8 @@ pub struct MigrationPreview {
 pub struct SyncFileItem {
     pub path: String,
     pub size: u64,
-    /// "up" = uploaded to server, "down" = downloaded from server.
+    /// "up" = uploaded, "down" = downloaded, "del_up" = local deletion committed on server,
+    /// "del_down" = remote deletion applied locally.
     pub direction: String,
 }
 
@@ -88,6 +89,7 @@ pub struct SyncReport {
 struct Session {
     framed: TlsFramed,
     space_key: String,
+    server_client_id: String,
     filter_version: u32,
     filter_json: String,
     need_snapshot: bool,
@@ -703,7 +705,7 @@ fn open_stream_hello(cfg: &ClientEngineConfig, client_id: String, rt: &Handle) -
 
 fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity: &str, rt: &Handle) -> Result<Session, String> {
     let cid = store.client_id()?;
-    let (framed, w) = open_stream_hello(cfg, cid, rt)?;
+    let (framed, w) = open_stream_hello(cfg, cid.clone(), rt)?;
     let space_key = format!("{}#{}", cfg.server_addr, w.space_id);
     store.ensure_space(&space_key, w.filter_version as i64, local_identity)?;
     if let Some(state) = store.space_state(&space_key)? {
@@ -711,9 +713,11 @@ fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity
             return Err("本机同步目录标识已变化，请检查挂载或新建数据目录绑定".into());
         }
     }
+    let server_client_id = if w.client_id.is_empty() { cid } else { w.client_id };
     Ok(Session {
         framed,
         space_key,
+        server_client_id,
         filter_version: w.filter_version,
         filter_json: w.filter_json,
         need_snapshot: false,
@@ -1217,7 +1221,11 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 if clean_local || !local_map.contains_key(path) {
                     if clean_local {
                         local_trash_file(root, path)?;
-                        report.deleted_files += 1;
+                    }
+                    report.deleted_files += 1;
+                    report.items.push(SyncFileItem { path: path.clone(), size: old.size.max(0) as u64, direction: "del_down".into() });
+                    if report.messages.len() < 50 {
+                        report.messages.push(format!("远端删除已在本机生效：{path}"));
                     }
                     local_changes.push((path.clone(), None));
                 }
@@ -1453,6 +1461,15 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                             outbox.iter().find(|op| op.op_id == item.op_id).map_or(0, |op| op.size)
                         });
                         report.items.push(SyncFileItem { path: item.detail_path.clone(), size, direction: "up".into() });
+                    } else if item.outcome == "deleted" {
+                        let size = item.entry.as_ref().map(|e| e.size).unwrap_or_else(|| {
+                            outbox.iter().find(|op| op.op_id == item.op_id).map_or(0, |op| op.size)
+                        });
+                        report.deleted_files += 1;
+                        report.items.push(SyncFileItem { path: item.detail_path.clone(), size, direction: "del_up".into() });
+                        if report.messages.len() < 50 {
+                            report.messages.push(format!("本机删除已同步：{}", item.detail_path));
+                        }
                     }
                     if item.detail_path != item.request_path {
                         // Conflict copy created: preserve both versions on client and base.
@@ -1517,6 +1534,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         }
     }
 
+    let my_client_id = session.server_client_id.clone();
     let mut cursor = state.last_server_rev;
     for event in &result.events {
         if event.rev <= cursor {
@@ -1526,12 +1544,15 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             session.need_snapshot = true;
             break;
         }
+        let path = event.path.clone();
+        cursor = event.rev;
+        if event.origin_client == my_client_id {
+            continue;
+        }
         let Some(meta) = &event.entry else {
             session.need_snapshot = true;
             break;
         };
-        let path = event.path.clone();
-        cursor = event.rev;
         if event.kind == event_kind::DELETE || meta.kind == KIND_DELETED as u32 {
             let clean_local = local_map.get(&path).is_some_and(|lf| {
                 base_map.get(&path).and_then(|b| b.content_hash).is_some_and(|bh| bh == lf.hash)
@@ -1539,7 +1560,11 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             if clean_local || !local_map.contains_key(&path) {
                 if clean_local {
                     local_trash_file(root, &path)?;
-                    report.deleted_files += 1;
+                }
+                report.deleted_files += 1;
+                report.items.push(SyncFileItem { path: path.clone(), size: meta.size, direction: "del_down".into() });
+                if report.messages.len() < 50 {
+                    report.messages.push(format!("远端删除已在本机生效：{path}"));
                 }
                 local_updates.insert(path.clone(), None);
             }

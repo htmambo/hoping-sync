@@ -1,16 +1,10 @@
 mod headless;
 #[cfg(feature = "gui")]
-mod bidirectional;
-#[cfg(feature = "gui")]
-mod platform;
+mod app_state;
 #[cfg(feature = "ui-smoke")]
 mod smoke;
 #[cfg(feature = "ui-smoke")]
 pub(crate) use gui::update_rows;
-#[cfg(feature = "gui")]
-mod sync;
-#[cfg(feature = "gui")]
-mod tasks;
 #[cfg(feature = "gui")]
 mod remote_tasks;
 #[cfg(feature = "gui")]
@@ -18,26 +12,16 @@ mod window_state;
 
 #[cfg(feature = "gui")]
 mod gui {
-    use crate::{bidirectional, platform, tasks, window_state};
-    use crate::remote_tasks::{bundle_info, RemoteJobInput, RemoteTaskStatus, RemoteTasks};
-    use crate::remote_tasks::BundleInfo;
-    use crate::bidirectional::{SyncJob, SyncMode};
+    use crate::app_state::{self, AppState, LogEntry};
+    use crate::remote_tasks::{bundle_info, BundleInfo, RemoteJobInput, RemoteTaskStatus, RemoteTasks};
+    use crate::window_state;
     use std::{sync::Mutex, thread, time::Duration};
-    use crate::sync::{Job, Plan, Summary};
-    use crate::tasks::{LogEntry, Status, Tasks};
     use tauri::{
-        ipc::Channel,
         menu::{Menu, MenuItem},
         tray::TrayIconBuilder,
         Manager, State,
     };
     use tauri_plugin_dialog::DialogExt;
-
-    #[derive(Default)]
-    struct Session {
-        plan: Mutex<Option<Plan>>,
-        operation: Mutex<()>,
-    }
 
     #[tauri::command]
     async fn folder(app: tauri::AppHandle) -> Option<String> {
@@ -57,111 +41,22 @@ mod gui {
     }
 
     #[tauri::command]
-    async fn sync_log(tasks: State<'_, Mutex<Tasks>>) -> Result<Vec<LogEntry>, String> {
-        tasks.lock().unwrap().logs()
-    }
-
-    #[tauri::command]
-    async fn preview(
-        job: Job,
-        session: State<'_, Session>,
-        tasks: State<'_, Mutex<Tasks>>,
-    ) -> Result<Summary, String> {
-        let _operation = session
-            .operation
-            .try_lock()
-            .map_err(|_| "另一个任务正在运行")?;
-        let mut slot = session.plan.try_lock().map_err(|_| "另一个任务正在运行")?;
-        *slot = None;
-        let label = format!("单向预览 · {}", job.tray_label());
-        let result = Plan::preview(job).map(|plan| {
-            let summary = plan.summary();
-            *slot = Some(plan);
-            summary
-        });
-        tasks.lock().unwrap().record(&label, &result, |summary| {
-            format!("待新增 {} 个文件", summary.count)
-        });
-        result
-    }
-
-    #[tauri::command]
-    async fn transfer(
-        job: Job,
-        session: State<'_, Session>,
-        tasks: State<'_, Mutex<Tasks>>,
-        progress: Channel<Summary>,
-    ) -> Result<Summary, String> {
-        let _operation = session
-            .operation
-            .try_lock()
-            .map_err(|_| "另一个任务正在运行")?;
-        let mut slot = session.plan.try_lock().map_err(|_| "另一个任务正在运行")?;
-        let plan = slot.take().ok_or("请先预览")?;
-        let label = job.tray_label();
-        tasks.lock().unwrap().manual = Some("单向补传 · 检查中…".into());
-        let result = plan.transfer(job, |summary| {
-            tasks.lock().unwrap().manual = Some(format!("{label} · 已传 {} 个文件", summary.count));
-            if summary.count > 0 {
-                let _ = progress.send(summary);
-            }
-        });
-        let mut tasks = tasks.lock().unwrap();
-        tasks.manual = None;
-        tasks.record(&label, &result, |summary| {
-            format!("已新增 {} 个文件", summary.count)
-        });
-        result
-    }
-
-    #[tauri::command]
-    fn device_name() -> String {
-        bidirectional::device_name()
-    }
-
-    #[tauri::command]
-    async fn save_task(
-        id: Option<i64>,
-        mut job: SyncJob,
-        previous_mode: Option<SyncMode>,
-        tasks: State<'_, Mutex<Tasks>>,
-    ) -> Result<i64, String> {
-        if job.device.is_empty() {
-            job.device = bidirectional::device_name();
-        }
-        tasks.lock().unwrap().save(id, job, previous_mode)
-    }
-
-    #[tauri::command]
-    async fn task_action(
-        id: i64,
-        action: String,
-        tasks: State<'_, Mutex<Tasks>>,
-    ) -> Result<(), String> {
-        tasks.lock().unwrap().action(id, &action)
-    }
-
-    #[tauri::command]
-    async fn list_tasks(tasks: State<'_, Mutex<Tasks>>) -> Result<Vec<Status>, String> {
-        Ok(tasks.lock().unwrap().list())
+    async fn sync_log(state: State<'_, Mutex<AppState>>) -> Result<Vec<LogEntry>, String> {
+        state.lock().map_err(|_| "日志锁冲突")?.logs()
     }
 
     #[tauri::command]
     async fn list_server_tasks(manager: State<'_, Mutex<RemoteTasks>>) -> Result<Vec<RemoteTaskStatus>, String> {
-        manager.lock().map_err(|_| "服务器任务锁冲突")?.list()
+        manager.lock().map_err(|_| "双向任务锁冲突")?.list()
     }
 
     #[tauri::command]
     async fn save_server_task(
         id: Option<i64>,
         input: RemoteJobInput,
-        migrate_from: Option<i64>,
         manager: State<'_, Mutex<RemoteTasks>>,
-        legacy: State<'_, Mutex<Tasks>>,
     ) -> Result<i64, String> {
-        let mut legacy = legacy.lock().map_err(|_| "旧任务锁冲突")?;
-        let mut manager = manager.lock().map_err(|_| "服务器任务锁冲突")?;
-        manager.save(id, input, migrate_from, &mut legacy)
+        manager.lock().map_err(|_| "双向任务锁冲突")?.save(id, input)
     }
 
     #[tauri::command]
@@ -169,11 +64,8 @@ mod gui {
         id: i64,
         action: String,
         manager: State<'_, Mutex<RemoteTasks>>,
-        legacy: State<'_, Mutex<Tasks>>,
     ) -> Result<(), String> {
-        let mut legacy = legacy.lock().map_err(|_| "旧任务锁冲突")?;
-        let mut manager = manager.lock().map_err(|_| "服务器任务锁冲突")?;
-        manager.action(id, &action, &mut legacy)
+        manager.lock().map_err(|_| "双向任务锁冲突")?.action(id, &action)
     }
 
     #[tauri::command]
@@ -223,7 +115,6 @@ mod gui {
     }
 
     fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-        platform::cleanup_orphan_nas_helpers();
         #[cfg(not(feature = "ui-smoke"))]
         let data = app.path().app_data_dir()?;
         #[cfg(feature = "ui-smoke")]
@@ -239,12 +130,12 @@ mod gui {
         }
         app.manage(Mutex::new(window_state));
         let remote = RemoteTasks::open(data.clone())?;
-        app.manage(Mutex::new(Tasks::open(data)?));
+        app.manage(Mutex::new(AppState::open(data)?));
         app.manage(Mutex::new(remote));
         let item = |id, label| MenuItem::with_id(app, id, label, true, None::<&str>);
         let open = item("open", "打开多端同步")?;
-        let run = item("now", "立即同步全部已启用任务")?;
-        let pause = item("pause", "暂停全部")?;
+        let run = item("now", "立即同步全部已启用双向任务")?;
+        let pause = item("pause", "暂停全部双向任务")?;
         let quit = item("quit", "安全退出")?;
         let menu = Menu::with_items(app, &[&open, &run, &pause, &quit])?;
         TrayIconBuilder::new()
@@ -252,8 +143,12 @@ mod gui {
             .icon(app.default_window_icon().ok_or("缺少应用图标")?.clone())
             .on_menu_event(|app, event| match event.id.as_ref() {
                 "open" => show_main(app),
-                "quit" => app.state::<Mutex<Tasks>>().lock().unwrap().shutdown(),
-                action @ ("now" | "pause") => app.state::<Mutex<Tasks>>().lock().unwrap().all(action),
+                "quit" => app.state::<Mutex<AppState>>().lock().unwrap().quitting = true,
+                action @ ("now" | "pause") => {
+                    if let Ok(mut remote) = app.state::<Mutex<RemoteTasks>>().lock() {
+                        remote.all(action);
+                    }
+                }
                 _ => (),
             })
             .build(app)?;
@@ -264,19 +159,18 @@ mod gui {
             let mut last = None;
             let mut rows = Vec::new();
             loop {
-                let (counts, labels, quitting) = {
-                    let tasks = handle.state::<Mutex<Tasks>>();
-                    let tasks = tasks.lock().unwrap();
-                    (tasks.counts(), tasks.tray_rows(), tasks.quitting)
-                };
+                let quitting = handle.state::<Mutex<AppState>>().lock().unwrap().quitting;
                 if quitting {
                     handle.state::<Mutex<RemoteTasks>>().lock().unwrap().shutdown();
-                    let session = handle.state::<Session>();
-                    let _operation = session.operation.lock().unwrap();
                     window_state::save_main(&handle);
                     handle.exit(0);
                     return;
                 }
+                let statuses = handle.state::<Mutex<RemoteTasks>>().lock().unwrap().list().unwrap_or_default();
+                let counts = (
+                    statuses.iter().filter(|s| s.enabled).count(),
+                    statuses.iter().filter(|s| s.busy).count(),
+                );
                 if last != Some(counts) {
                     let _ = open.set_text(format!(
                         "打开多端同步 · 已启用 {} · 处理中 {}",
@@ -284,19 +178,15 @@ mod gui {
                     ));
                     last = Some(counts);
                 }
-                if let Err(err) = update_rows(&menu, &mut rows, labels) {
+                let task_labels = statuses.iter().filter(|s| s.busy || s.auto_running).map(|s| {
+                    let phase = s.message.split('\n').next().unwrap_or_default();
+                    format!("{phase} · {}", s.job.name)
+                }).collect();
+                if let Err(err) = update_rows(&menu, &mut rows, app_state::tray_rows(task_labels)) {
                     eprintln!("刷新托盘任务失败：{err}");
                 }
                 thread::sleep(Duration::from_millis(400));
             }
-        });
-        let handle = app.handle().clone();
-        thread::spawn(move || loop {
-            let session = handle.state::<Session>();
-            if let Ok(_operation) = session.operation.try_lock() {
-                tasks::tick(&handle.state::<Mutex<Tasks>>());
-            }
-            thread::sleep(Duration::from_millis(300));
         });
         Ok(())
     }
@@ -314,7 +204,6 @@ mod gui {
         let builder = crate::smoke::attach(builder);
         builder
             .plugin(tauri_plugin_dialog::init())
-            .manage(Session::default())
             .setup(setup)
             .on_window_event(|window, event| {
                 window_state::handle_event(window, event);
@@ -327,12 +216,6 @@ mod gui {
                 folder,
                 set_theme,
                 sync_log,
-                preview,
-                transfer,
-                device_name,
-                save_task,
-                task_action,
-                list_tasks,
                 list_server_tasks,
                 save_server_task,
                 server_task_action,

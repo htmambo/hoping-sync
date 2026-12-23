@@ -1,6 +1,6 @@
 # hoping-sync 服务端同步协议与实现现状
 
-本文描述自研引擎（`hoping-sync-client` ↔ `hoping-sync-server`）的协议契约、代码实际行为与当前边界。旧 rsync / NAS Agent 引擎（`agent/` 与 `src/bidirectional/`）独立演进，本文不适用于旧双向任务，除非明确提及迁移关系。
+本文描述内置双向同步引擎（`hoping-sync-client` ↔ `hoping-sync-server`）的协议契约、代码实际行为与当前边界。桌面界面中的「双向同步」模式即本文引擎（原界面名「服务器同步」），代码内部表名与类型名保留 `server_` 前缀。
 
 ## 1. 命名、包结构与数据文件
 
@@ -13,18 +13,17 @@
 | 共享协议 | `hoping-sync-proto` | `crates/proto`，Protobuf 消息、帧编解码、版本协商、能力位与错误码 |
 | 核心算法与存储 | `hoping-sync-core` | `crates/core`，BLAKE3 哈希、区间集合、路径与过滤规则、三方合并、SQLite 存储 |
 | 网络传输 | `hoping-sync-net` | `crates/net`，TLS 1.3 配置、证书生成与 `FramedStream`、停机信号 |
-| 旧 NAS 监听 Agent | `hoping-sync-agent` | `agent/`，仅服务旧引擎；预编译 `manifest.json` 规则不变 |
 
 数据与配置文件位置：
 
-- **桌面端**：Tauri `identifier` 保持 `local.hoping.sync` 不变。旧任务表 `tasks`、`sync_log` 与新表 `server_tasks`、`server_migrations` 共用系统应用数据目录下的 `tasks.sqlite3`（开启 WAL 和 `busy_timeout=5000`）。每个服务器任务的本机索引位于 `<应用数据目录>/server_tasks/<任务ID>/client_index.sqlite3`，窗口状态位于同目录 `window.json`。无头客户端默认在 `--data-dir` 下使用客户端索引数据库（`db_path_for(data_dir)`）。
+- **桌面端**：Tauri `identifier` 保持 `local.hoping.sync` 不变。当前任务表 `server_tasks` 与日志表 `sync_log` 位于系统应用数据目录下的 `tasks.sqlite3`（WAL、`busy_timeout=5000`）。每个双向任务的本机索引位于 `<应用数据目录>/server_tasks/<任务ID>/client_index.sqlite3`，窗口状态位于同目录 `window.json`。无头客户端默认在 `--data-dir` 下使用客户端索引数据库（`db_path_for(data_dir)`）。从旧版升级的数据库中可能仍存在历史遗留的 `tasks`、`server_migrations` 表或未使用的 `server_tasks.migrated_from` 列，代码不再读写它们，也不主动删除用户数据。
 - **服务端**：数据目录（`--data-dir`，默认系统数据目录或 `/var/lib/hoping-sync-server`）包含 `server.toml`（`listen`、`durability_strict`）、`server.sqlite3`（WAL 元数据库）、`ca.pem` / `ca-key.pem`（私有根 CA，私钥 `0600`）、`server.pem` / `server-key.pem`（服务端证书与私钥）。
 - **Space 目录内的内部项**：`.hoping-sync-stage-srv/<transfer_id>.part`（上传暂存稀疏文件，协议处理中保留，消费后清理）、`.hoping-sync-trash/<batch_id>/<原路径>`（删除回收）、服务端可能生成同名前缀临时项；以 `.hoping-sync-` 开头的名称全部排除在扫描与过滤之外。客户端本机对应目录为 `.hoping-sync-stage/` 和 `.hoping-sync-trash/`。
 - **注册文件（Enrollment Bundle）**：JSON 字段为 `server_addr`、`space_name`、`device_name`、`auth_token`、`ca_pem`、`ca_sha256`，其中 `auth_token` 为明文（`hs1_...`），文件以 `0600` 创建。客户端运行时每次连接按 `bundle_path` 重新读取该文件；移动或删除会让已保存任务无法连接。
 
 ## 2. 协议版本与能力协商
 
-- 协议版本为 `PROTOCOL_MAJOR = 1`、`PROTOCOL_MINOR = 0`，与 Cargo 包版本（`0.4.1`）解耦。
+- 协议版本为 `PROTOCOL_MAJOR = 1`、`PROTOCOL_MINOR = 0`，与 Cargo 包版本（`0.5.1`）解耦。
 - 客户端在 `Hello` 中发送 `min_major`、`max_major`、`max_minor`、`capabilities` 以及期望的 `space_name`、`last_server_rev`、`filter_version`、`device_name`、`client_id`、`auth_token`。服务端回 `Welcome { major, minor, space_id, head_rev, filter_version, max_frame, capabilities, root_identity, filter_json, client_id }`。
 - 版本区间协商取双方主版本交集的最高 `major`（低于任一方 `min_major` 则拒绝，报 `VersionIncompatible`），次版本取 `min(client.max_minor, server.max_minor)`。
 - `crates/proto` 预留了能力位常量 `CAP_QUIC = 1<<0`、`CAP_ZSTD_SMALL = 1<<1`、`CAP_FASTCDC = 1<<2`、`CAP_CAS = 1<<3`，但**当前握手双方实际发送的 `capabilities` 均为 `0`**，线上没有按位切换传输格式；这些位仅作未来兼容位预留。同一 `protocol_major` 内新增字段应使用新 tag 的默认值/可选字段保持向后解码。
@@ -189,25 +188,26 @@
 - **复用指标**：`SyncReport.reused_bytes` 累加 `skip_upload` 免传整文件字节与差分免传未变叶字节（`size - needed`）。桌面卡片摘要格式为 `上传 {} · 下载 {} · 删除保护/回收 {} · 冲突 {} · 实际上传 {} · 下载字节 {} · 版本 {}`，当 `reused_bytes > 0` 时末尾追加 ` · 本地复用省传 {} 字节`。
 - **多流分组原则**：客户端 `transfer_streams` 默认 4、钳制 1–8；上传与下载均按文件大小/剩余字节 LPT 均衡分组、**按文件独占**分配到某一条连接（单个大文件不跨流并行分片），避免多个连接对同一 `transfer_id` 并发 `FinishUploads` 的竞态。
 
-## 11. 桌面集成、迁移与回退
+## 11. 桌面集成、日志与托盘
 
-桌面端服务器任务由 `src/remote_tasks.rs` 的 `RemoteTasks` 管理：每个启用且自动运行的任务有独立 OS 工作线程，内部跑 2 worker 的 multi-thread Tokio runtime 驱动 `ClientEngine`；`on_round` 回调把进度、摘要和日志通过应用状态写回。
+桌面端双向任务由 `src/remote_tasks.rs` 的 `RemoteTasks` 管理：每个启用且自动运行的任务有独立 OS 工作线程，内部跑 2 worker 的 multi-thread Tokio runtime 驱动 `ClientEngine`；工作线程通过 `WorkerEvent` 回传预览或每轮 `SyncReport`，由 `drain()` 合并到内存状态并持久化到 `server_tasks` 与 `sync_log`。
 
-- `server_tasks` 表只存 `bundle_path`（注册文件路径）等配置和状态，**不存 `auth_token`**；前端查询的 `Status` JSON 也不含令牌。令牌在每次 `engine_config` 构造和连接时从 `bundle_path` 读取。
+- `server_tasks` 表只存 `bundle_path`（注册文件路径）等配置和状态，**不存 `auth_token`**；前端查询的 `RemoteTaskStatus` JSON 也不含令牌。令牌在每次 `engine_config` 构造和连接时从 `bundle_path` 读取。
 - 首次创建或修改本机目录后，任务 `initialized = false`，必须先执行只读预览：调用 `ClientEngine::preview_migration`（只连接 `Hello` + `GetSnapshot` + 本地扫描，不调用 `PrepareUploads`、不写暂存、不修改任何本地或服务端文件）。预览把两端同名不同内容计为“冲突保留两份”，与首次同步 `base_kind = 0` 触发服务端冲突副本规则一致。确认预览后执行首次同步，成功才把 `initialized` 置 `true` 并开启自动循环。预览样本明细最多 200 条，统计数量覆盖全部路径。
-- 旧 NAS 双向任务迁移：保存高速任务时在同一个 SQLite 事务内把来源旧任务 `tasks.enabled = 0`、`job.sync_mode = "paused"`，保留 `baseline` 列不动，并在 `server_migrations` 记录新旧任务 ID 与 `prev_message` 后刷新内存中的旧任务。回退时先向高速任务发送停止信号并等待退出，再删除 `server_tasks` 行并恢复旧任务为暂停状态（保留旧配置和基线供重新预览确认）；普通移除服务器任务同样只删高速任务行和本机索引目录记录，不动同步文件。
-- **托盘菜单边界**：`src/main.rs` 中托盘 `"now"`（立即同步全部已启用任务）和 `"pause"`（暂停全部）只调用 `Tasks::all(action)`（旧任务管理器），不操作 `RemoteTasks`；服务器任务需在自己的卡片上暂停/启动。`"quit"`（安全退出）设置旧任务退出标志，托盘监控线程检测到 `quitting` 后先调用 `RemoteTasks.shutdown()` 停止全部服务器任务线程，再保存窗口状态并退出进程。
+- 本机目录不能与任何其他已保存双向任务的本机目录相同或互相包含；保存时拒绝文件系统根目录。普通「移除任务」只删除 `server_tasks` 行与本机索引目录，不修改两端同步文件。
+- **文件事件明细与删除计数**：`SyncReport.items` 记录 `up`（上传提交成功）、`down`（下载完成）、`del_up`（本机删除返回 `outcome="deleted"`）与 `del_down`（远端删除在本机生效）。`report.deleted_files` 统计 `del_up` 与 `del_down` 总数，摘要标签为「删除 N」；`protect` 拒绝删除后 `pull_server` 拉回文件计为下载。服务端批次响应中的 `events` 可能包含本批次刚写入的事件，客户端事件循环先推进连续游标 `cursor`，再对 `event.origin_client == session.server_client_id`（取 `Welcome.client_id`，即服务端令牌身份）的事件跳过重复处理，避免同一删除被 ack 与事件计两次。
+- **最近记录与同步日志**：`merge_recent_files` 把每轮 `report.items` 逆序后并入 `recent_files` 头部，截断保留最新 5 条，空闲轮不动它。`report.deleted_files` 参与 `non_idle` 判断，因此纯删除轮会更新卡片摘要并写入 `sync_log`（标签 `双向同步 · <任务名>`）。`insert_log` 把 `report.messages`（含删除与冲突路径，每轮前 50 条）附加到摘要后，按字符边界截断到 1024 字节。`sync_log` 由触发器保留最近 200 条。
+- **托盘菜单**：`src/main.rs` 中托盘 `"now"`（立即同步全部已启用双向任务）和 `"pause"`（暂停全部双向任务）调用 `RemoteTasks::all(action)`。`all("pause")` 对启用或运行中的任务执行 `pause`；`all("now")` 对已初始化且未运行的任务按 `job.auto` 执行 `start` 或 `once`（已运行中的任务不重复启动）。托盘线程每 400ms 读取任务状态更新「已启用 N · 处理中 M」与最多 5 条活动任务标签。托盘 `"quit"` 设置 `AppState.quitting`，监控线程检测到后调用 `RemoteTasks.shutdown()` 停止全部工作线程，再保存窗口状态并退出进程。
 
 ## 12. 当前限制与未实现项汇总（如实清单）
 
 以下能力在当前代码中**未实现**，不要误读前文中的预留常量或字段：
 
-1. 无 `.hoping-sync-versions` 历史版本归档：新引擎覆盖直接原子替换，只保留冲突副本和删除回收目录（旧引擎才写 `.hoping-sync-versions`）。
+1. 无 `.hoping-sync-versions` 历史版本归档：覆盖直接原子替换，只保留冲突副本和删除回收目录。
 2. 无自动垃圾回收：`tombstone_ttl_secs`（默认 30 天，`spaces` 表列）未被任何后台任务读取执行；墓碑行、`changes`、`processed_ops`、服务端/客户端 `.hoping-sync-trash` 持续增长，需手工维护。`file_blocks` 仅在服务端启动时清理孤儿缓存。
 3. 令牌 bundle 明文落盘（依赖文件权限 0600 保管）；无 mTLS 客户端证书；令牌吊销不主动踢掉已建立连接。
 4. 传输仅 TLS 1.3 over TCP，无 QUIC / 多路复用单连接多流；多流靠多条独立 TCP/TLS 连接。
 5. 差分是固定 1 MiB 偏移（非 FastCDC）；单个大文件上传/下载在一条连接内顺序传输（多流只按文件并行）。
 6. 小文件内容无聚合打包压缩（仅 `open_ingest_batch` 把建会话元数据合并为单事务；文件字节仍逐文件按缺失区间发送）。
-7. Space 过滤只能在 `space add --filter-json` 设置，没有事后更新过滤规则的 CLI 子命令（也没有桌面端服务器 Space 过滤编辑 UI）；桌面服务器任务设备名来自 bundle（`--device` 指定），不能单独在桌面表单改 Space 设备名。
-8. 托盘「立即同步全部已启用任务」「暂停全部」只管旧任务，不管服务器任务。
-9. 尚无 failpoint 断电/崩溃注入测试矩阵；CI 已覆盖 x86_64 musl 静态构建与 Docker amd64 镜像 E2E，未覆盖 aarch64 musl 交叉、`--musl-both`、`buildx --push` 多架构推送、ARM64 实机与 Windows 桌面实机。
+7. Space 过滤只能在 `space add --filter-json` 设置，没有事后更新过滤规则的 CLI 子命令（也没有桌面 Space 过滤编辑 UI）；桌面任务设备名来自 bundle（`--device` 指定），不能单独在桌面表单改 Space 设备名。
+8. 尚无 failpoint 断电/崩溃注入测试矩阵；CI 已覆盖 x86_64 musl 静态构建与 Docker amd64 镜像 E2E，未覆盖 aarch64 musl 交叉、`--musl-both`、`buildx --push` 多架构推送、ARM64 实机与 Windows 桌面实机。

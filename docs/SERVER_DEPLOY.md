@@ -13,7 +13,7 @@
 
 ### 构建与打包
 
-脚本 `scripts/package_server.py` 与桌面 Tauri 打包解耦，只编译 `hoping-sync-server`，不需要 GTK/WebKit/rsync/MSYS。
+脚本 `scripts/package_server.py` 与桌面 Tauri 打包解耦，只编译纯 Rust 的 `hoping-sync-server`，不需要 GTK/WebKit 等桌面图形库。
 
 ```sh
 # 1) 只读检查打包模板、bash 语法、TOML 与版本一致性（不编译）
@@ -84,7 +84,7 @@ sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server space add \
 
 sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server client invite \
   --space docs --device office-pc --server-addr 203.0.113.10:8443 --out /tmp/office-pc.json
-# 安全地把 /tmp/office-pc.json 交给该台电脑（0400/0600 权限），在桌面「服务器同步」页导入。
+# 安全地把 /tmp/office-pc.json 交给该台电脑（0400/0600 权限），在桌面端导入注册文件。
 ```
 
 ### 修改已创建 Space 的删除策略（无需重建、无需重启服务）
@@ -113,7 +113,7 @@ docker exec hoping-sync-server /usr/local/bin/hoping-sync-server --data-dir /dat
   - `protect`（保护删除，默认）：客户端 A 删除本地文件并同步时，服务端拒绝该删除（`pull_server`），客户端下一轮把服务端文件拉回本地（本地已删文件相当于恢复）。删除和修改同时发生时修改优先。
   - `propagate`（传播删除）：客户端 A 删除自己未改动的文件时，服务端把该文件原子移入服务端 `.hoping-sync-trash/<批次目录>/<原路径>` 回收目录（**可找回，不是物理抹除**），并写入墓碑删除事件。其他客户端同步时，把自己未改动的本地副本也移入各自本机 `.hoping-sync-trash/`；若另一端在删除前已修改过该文件（内容不同于删除方基线），修改优先，文件保留并恢复给删除方，不会被删掉。
   - 补充边界：`delete_propagation` 裁决的是**客户端通过协议上报的删除请求**。如果管理员直接在服务端根目录（如 NAS SMB）外部物理删除文件，服务端 watcher 会将其视为中心目录的权威变更广播墓碑；各客户端拉取时同样先把本地未改动副本移入本机回收目录而非直接抹掉。
-- **与旧「双向同步」的区别**：旧模式删除策略存在各客户端自己的任务里，各端不一致可能互相恢复已删文件；新模式删除策略由 Space 在服务端统一保存，所有客户端遵循同一份配置，事后改这一处即可全端生效。
+- **策略集中管理**：删除策略由 Space 在服务端统一保存，所有客户端遵循同一份配置，事后改这一处即可全端生效，不存在各端策略不一致互相恢复文件的问题。
 
 ## 3. 方式二：Docker / Docker Compose
 
@@ -166,7 +166,7 @@ durability_strict = false
 - **多客户端并发**：服务端按 Space 短锁串行化提交、按路径 `entry_rev` 乐观并发检查、`processed_ops` 幂等去重，无跨整个网络传输的根目录 `flock`。
 - **备份**：`/data` 目录中的 `server.sqlite3`（含 `-wal`/`-shm`）是活跃 SQLite 库，不要在高频写入时直接 `cp` 单文件。推荐停机后快照，或用 SQLite 在线备份命令（`sqlite3 server.sqlite3 ".backup '/备份路径/server-backup.sqlite3'"`）并同时备份 `server.toml`、`ca.pem`、`ca-key.pem`、`server.pem`、`server-key.pem` 与各 Space 数据目录。只恢复数据库而丢失数据目录密钥/文件会导致哈希或 TLS 信任不一致。
 - **安全边界**：新引擎同步目录要求普通文件，遇到符号链接会报错提示（保护重定向）；路径严格拒绝 `..`、内部 `.hoping-sync-` 前缀、Windows 保留名及大小写/NFC 冲突。令牌目前通过 TLS 加密通道提交而非独立 mTLS 客户端证书（列入后续加固项）。
-- **覆盖历史版本与空间膨胀（重要）**：新引擎**覆盖文件时不写 `.hoping-sync-versions/`**（直接原子 rename 替换，该目录只属于旧双向引擎）。新引擎保留的额外副本只有「冲突副本」（保留两份）和 `.hoping-sync-trash/` 回收目录。此外，**目前没有后台垃圾清理任务**：`spaces.tombstone_ttl_secs`（默认 30 天）只是预留字段，墓碑行、`changes` 版本日志、`processed_ops` 幂等记录以及服务端/客户端的 `.hoping-sync-trash` 都会持续累积；`file_blocks` 叶哈希缓存只在服务端启动时清理孤儿项。请定期监控磁盘空间，并在所有客户端暂停、服务端停机后手工清理过期回收目录；重要数据请另行独立备份，不能只依赖回收目录。
+- **覆盖历史版本与空间膨胀（重要）**：引擎**覆盖文件时不写 `.hoping-sync-versions/`**（直接原子 rename 替换，不保留历史版本副本）。新引擎保留的额外副本只有「冲突副本」（保留两份）和 `.hoping-sync-trash/` 回收目录。此外，**目前没有后台垃圾清理任务**：`spaces.tombstone_ttl_secs`（默认 30 天）只是预留字段，墓碑行、`changes` 版本日志、`processed_ops` 幂等记录以及服务端/客户端的 `.hoping-sync-trash` 都会持续累积；`file_blocks` 叶哈希缓存只在服务端启动时清理孤儿项。请定期监控磁盘空间，并在所有客户端暂停、服务端停机后手工清理过期回收目录；重要数据请另行独立备份，不能只依赖回收目录。
 
 ## 6. 自动化测试
 
@@ -189,7 +189,7 @@ python3 scripts/smoke_server_e2e.py
 
 仓库包含 `.github/workflows/server-ci.yml`（推送到 `main` 或 `feat/**`、PR 到 `main` 或手动触发；纯 `docs/**` 或 `**.md` 改动通过 `paths-ignore` 跳过），包含三个独立 job。最近一次全绿运行：<https://github.com/htmambo/hoping-sync/actions/runs/51266478149>。
 
-- **`rust-tests`（`ubuntu-24.04`）**：安装 Tauri Linux 依赖与 rsync 并先运行 `check_environment.py`（固定 Ubuntu 24.04 是因为其 rsync 为 3.2.7，满足 `--secluded-args` 要求）。依次跑全工作区 `cargo test --all-targets`、双模式严格 clippy（含 `--no-default-features`）、桌面打包 dry-run、`test_package_server.py` 和 `test_check_environment.py`，最后构建无头客户端并运行 `scripts/smoke_server_e2e.py` 真实二进制冒烟（其中也会执行 Linux 专属的 Agent/inotify/本地 rsync 测试分支）。
+- **`rust-tests`（`ubuntu-24.04`）**：安装 Tauri Linux 构建依赖并运行 `check_environment.py` 本机自检。依次跑全工作区 `cargo test --workspace --all-targets`、双模式严格 clippy（含 `--no-default-features`）、桌面打包 dry-run、`test_package_server.py` 和 `test_check_environment.py`，最后构建无头客户端并运行 `scripts/smoke_server_e2e.py` 真实二进制冒烟（覆盖内置引擎的 TLS 传输、断点续传与删除同步）。
 - **`musl-release`（`ubuntu-24.04`）**：安装 `musl-tools` 并设置 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc` 与 `CC_x86_64_unknown_linux_musl`，真实编译 `x86_64-unknown-linux-musl` 静态服务端二进制；用 `readelf -l` 断言无 `INTERP` 动态加载段、直接在本机执行二进制，再用 `package_server.py` 打包并 `--verify`、解包后用 `install.sh --no-systemd` 做沙箱安装，最后上传 7 天有效期的 CI 构建产物。
 - **`docker-e2e`（`ubuntu-24.04`）**：构建无头 Linux 测试客户端，通过 `docker buildx build --load` 实际构建 `packaging/server/Dockerfile` musl 镜像（启用 `CARGO_PROFILE_RELEASE_STRIP=symbols` 裁剪符号）；拷出镜像内二进制用 `readelf` 检查无 `INTERP` 动态加载段且 `file` 匹配 `static-pie linked`/`statically linked`（Alpine 新工具链默认生成静态 PIE，描述文本与旧版非 PIE 略有差异），再运行 `scripts/smoke_server_container.py`：验证容器映射端口供宿主机客户端同步、写入落盘到宿主机 bind mount、宿主机直接改 bind mount 触发容器内 watcher 推送给在线客户端、`docker stop` 后 `State.ExitCode == 0`（PID 1 收到 SIGTERM 优雅退出）以及容器重启后 `/data` 卷 CA/数据库保持不变。
 

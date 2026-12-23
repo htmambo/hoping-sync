@@ -16,7 +16,7 @@
         <path stroke="white" d="M107 54 Q64 126 23 68 M44 68 H23 V89"/>
       </g>
     </svg>
-    <div><h1>多端同步</h1><small>同步文件 · 跨设备文件同步工具</small></div>
+    <div><h1>多端同步</h1><small>自研内置引擎 · 跨设备文件同步</small></div>
     <span class="badge">关闭窗口后驻留托盘</span>
     <label>配色
       <select id="theme">
@@ -27,89 +27,37 @@
     </label>
     <button type="button" id="showLog">同步日志</button>
   </header>
-  <main>
-    <form id="job">
+  <main id="main">
+    <form id="job" hidden>
       <fieldset id="settings">
-        <div class="modes">
-          <label><input type="radio" name="mode" value="upload"><span>本机 → 远端</span></label>
-          <label><input type="radio" name="mode" value="download"><span>远端 → 本机</span></label>
-          <label><input type="radio" name="mode" value="local"><span>本地复制</span></label>
-          <label><input type="radio" name="mode" value="both" checked><span>双向同步</span></label>
-          <label><input type="radio" name="mode" value="server"><span>服务器同步</span></label>
+        <div class="formHeader"><h2 id="formTitle">新建双向任务</h2><small>TLS 1.3 加密 · 断点续传 · 长轮询实时推送</small></div>
+        <div class="serverLine">
+          <label for="srvName">任务名称</label><input id="srvName" maxlength="64" placeholder="如：团队文档同步" required>
         </div>
-        <div id="taskOptions" hidden>
-          <label>任务名 <input id="taskName" maxlength="64" placeholder="如：文档同步"></label>
-          <div class="deviceField">
-            <label>本机设备名 <input id="device" maxlength="32" placeholder="留空使用本机名"></label>
-            <button type="button" id="useDevice" hidden>使用本机名</button>
-          </div>
-          <label>对端 <select id="peer"><option value="nas">NAS · Agent 增量同步</option><option value="local">本地目录</option></select></label>
-          <label><input id="automatic" type="checkbox" checked> 自动同步</label>
-          <label>每 <input id="interval" type="number" min="1" max="1440" value="15"> 分钟</label>
-          <label>完整核对周期 <input id="auditHours" type="number" min="1" max="720" value="24"> 小时</label>
-          <label><input id="watch" type="checkbox"> 监听本机变化</label>
-          <label><input id="propagate" type="checkbox"> 传播删除</label>
-          <label><input id="packSmall" type="checkbox"> 小文件打包传输（实验）</label>
-          <label><input id="chunkLarge" type="checkbox"> 大文件分块并行（实验）</label>
-          <button type="button" id="openFilters">同步过滤</button>
+        <div class="path">
+          <label for="srvBundle">注册文件</label><input id="srvBundle" placeholder="服务端 client invite 生成的 .json 文件" required><button type="button" id="pickSrvBundle">选择…</button>
         </div>
-        <div id="serverOptions" hidden>
-          <div class="serverLine">
-            <label for="srvName">任务名称</label><input id="srvName" maxlength="64" placeholder="如：团队文档高速同步">
-          </div>
-          <div class="path">
-            <label for="srvBundle">注册文件</label><input id="srvBundle" placeholder="服务端 client invite 生成的 .json 文件"><button type="button" id="pickSrvBundle">选择…</button>
-          </div>
-          <small id="srvBundleHint" class="srvHint">由服务端管理员运行 hoping-sync-server client invite --out 生成。令牌只从注册文件读取，不写入本机数据库。</small>
-          <div class="serverFlags">
-            <label><input id="srvAuto" type="checkbox" checked> 确认预览后自动同步</label>
-            <label>长轮询挂起上限 <input id="srvPoll" type="number" min="100" max="15000" step="100" value="2000"> ms</label>
-            <button type="button" id="cancelSrvEdit" hidden>取消编辑</button>
-          </div>
-          <div id="srvMigrationBanner" class="srvBanner" hidden></div>
+        <small id="srvBundleHint" class="srvHint">由服务端管理员运行 hoping-sync-server client invite --out 生成。令牌只从注册文件读取，不写入本机数据库。</small>
+        <div class="serverFlags">
+          <label><input id="srvAuto" type="checkbox" checked> 确认预览后自动同步</label>
+          <label>长轮询挂起上限 <input id="srvPoll" type="number" min="100" max="15000" step="100" value="2000"> ms</label>
         </div>
-        <div id="connection">
-          <label>NAS 地址<input id="host" value="192.168.50.50" required></label>
-          <label>SSH 用户<input id="user" value="hoping" required></label>
-          <label>端口<input id="port" type="number" value="22" min="1" max="65535" required></label>
-        </div>
-        <div class="path" id="localPath"><label id="localLabel" for="local">本机来源</label><input id="local" placeholder="请选择本机文件夹" required><button type="button" id="pickLocal">选择…</button></div>
-        <div class="path" id="otherPath"><label id="otherLabel" for="other">NAS 目标</label><input id="other" placeholder="例如 /vol1/1000/备份" required><button type="button" id="pickOther" hidden>选择…</button></div>
+        <div class="path"><label for="local">本机目录</label><input id="local" placeholder="请选择本机文件夹" required><button type="button" id="pickLocal">选择…</button></div>
         <div class="info">
-          <small id="hint"></small>
-          <button type="button" id="cancelEdit" hidden>取消修改</button>
-          <button id="scan">预览差异</button>
+          <small id="hint">保存后请先「预览差异」核对两端差异，确认无误后再同步。删除策略跟随服务端 Space 设置。</small>
+          <div class="formButtons">
+            <button type="button" id="cancelTaskForm">取消</button>
+            <button id="scan" class="primary">保存任务</button>
+          </div>
         </div>
       </fieldset>
     </form>
-    <section id="taskPanel" hidden>
-      <div class="heading"><h2>双向任务</h2><strong id="taskCount"></strong><small>自动任务首次需预览并确认，同步成功后自动运行。</small></div>
-      <div id="tasks"></div>
-    </section>
-    <section id="serverTaskPanel" hidden>
-      <div class="heading"><h2>服务器高速任务</h2><strong id="srvCount"></strong><small>TLS 1.3 加密 · 断点续传 · 长轮询实时推送 · 冲突保留两份，删除策略跟随服务端 Space</small></div>
+    <section id="serverTaskPanel">
+      <div class="heading"><h2>双向同步任务</h2><strong id="srvCount"></strong><small>冲突保留两份 · 删除策略跟随服务端 Space · 最近记录含上传、下载与删除</small><button type="button" id="newTaskBtn" class="primary">新建任务</button></div>
       <div id="serverTasks"></div>
     </section>
-    <section id="oneWay">
-      <div class="heading"><h2>待复制文件</h2><strong id="stats"></strong><input type="search" id="filter" placeholder="筛选路径" hidden></div>
-      <div id="list"><div id="rows"></div><button type="button" id="more" hidden>显示更多</button><p id="empty">选择目录后，点击「预览差异」查看新增文件。</p></div>
-    </section>
-    <footer><div><p id="status" role="status">不覆盖同名文件，不删除文件。跳过隐藏项、空目录及符号链接。</p><progress id="progress" hidden></progress></div><button class="primary" id="copy" disabled>开始复制</button></footer>
+    <footer><p id="status" role="status">数据安全提示：当前引擎覆盖文件不保留历史版本，删除回收目录请定期清理；重要数据请另做独立备份。</p></footer>
   </main>
-  <dialog id="filters" aria-labelledby="filtersTitle">
-    <h2 id="filtersTitle">同步过滤</h2>
-    <div id="filterFields">
-      <label><input type="checkbox" id="system"> 系统文件与目录 <small>.DS_Store、Thumbs.db、desktop.ini</small></label>
-      <label><input type="checkbox" id="temporary"> 临时文件 <small>Vim 交换文件、Office 锁文件、*.tmp、*~</small></label>
-      <label><input type="checkbox" id="emptyFiles"> 零字节文件</label>
-      <label><input type="checkbox" id="dotFiles"> 点开头的文件 <small>.env、.gitignore</small></label>
-      <label><input type="checkbox" id="dotDirs"> 点开头的文件夹 <small>.config、.git</small></label>
-      <label for="exclude">额外排除的文件或文件夹名称 <small>每行一条，支持 * 和 ?</small></label>
-      <textarea id="exclude" rows="4" placeholder=".git&#10;*.bak&#10;node_modules" spellcheck="false"></textarea>
-      <small>勾选的项目在两端都会跳过。应用的暂存、历史和回收目录始终排除。</small>
-    </div>
-    <form method="dialog"><button id="cancelFilters">取消</button><button class="primary" id="applyFilters" value="apply">应用到表单</button></form>
-  </dialog>
   <dialog id="history" aria-labelledby="historyTitle">
     <div class="heading">
       <h2 id="historyTitle">同步日志</h2>
@@ -120,6 +68,5 @@
     <form method="dialog"><button autofocus>关闭</button></form>
   </dialog>
   <dialog id="taskConfirm"><h2 id="taskTitle"></h2><p id="taskDetails"></p><form method="dialog"><button>取消</button><button class="primary" value="yes">确认</button></form></dialog>
-  <dialog id="confirm"><h2>确认复制</h2><p id="details"></p><small>复制预览清单中各路径的当前内容。若源文件已更改，请取消并重新预览。</small><form method="dialog"><button>取消</button><button class="primary" value="yes">确认复制</button></form></dialog>
 </body>
 </html>

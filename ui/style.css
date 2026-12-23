@@ -36,25 +36,23 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body, h1, h2, p { margin: 0; }
-header, .path, .info, footer, .heading, .row, dialog form { display: flex; align-items: center; gap: 12px; }
+header, .path, .info, .heading, dialog form { display: flex; align-items: center; gap: 12px; }
 header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 14px 4%; }
 header label { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 h1 { font-size: 19px; }
 h2 { font-size: 16px; }
 small { color: var(--muted); font-size: 13px; }
 .badge { color: var(--badge-text); background: var(--badge-bg); border-radius: 20px; padding: 5px 14px; margin-left: auto; }
-main { max-width: 1120px; margin: auto; padding: 18px 4%; display: grid; gap: 16px; height: calc(100vh - 76px); grid-template-rows: auto minmax(114px, 1fr) auto; }
+main { max-width: 1120px; margin: auto; padding: 18px 4%; display: grid; gap: 16px; height: calc(100vh - 76px); grid-template-rows: minmax(205px,1fr) auto; }
+main.form-open { grid-template-rows: auto minmax(205px,1fr) auto; }
 fieldset, section, dialog { min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px; box-shadow: 0 2px 5px #14393905; }
 fieldset { margin: 0; display: grid; gap: 14px; }
-.modes, #connection { display: grid; grid-template-columns: repeat(5,1fr); background: var(--line); padding: 4px; border-radius: 10px; }
-.modes span { display: block; cursor: pointer; text-align: center; padding: 7px; border-radius: 7px; }
-.modes input { position: absolute; opacity: 0; width: 1px; }
-.modes input:checked + span { background: var(--surface); color: var(--accent); font-weight: 650; box-shadow: 0 1px 4px #1f45451c; }
-.modes input:focus-visible + span { outline: 2px solid var(--focus); }
-#connection { grid-template-columns: 5fr 4fr 2fr; gap: 14px; padding: 0; background: none; }
-#connection input { width: 100%; margin-top: 5px; }
-.path label { width: 72px; }
-.path input, footer div { flex: 1; }
+.formHeader, .formButtons { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.formHeader { justify-content: space-between; }
+.formButtons { flex-shrink: 0; }
+.path input { width: 100%; }
+.path label, .serverLine label { width: 72px; flex-shrink: 0; }
+.path input { flex: 1; }
 button, input, select { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--control); border-radius: 8px; padding: 8px 12px; min-width: 0; }
 input:focus, select:focus-visible, button:focus-visible { outline: 2px solid var(--focus); }
 input:disabled, select:disabled { color: var(--muted); -webkit-text-fill-color: currentColor; opacity: 1; }
@@ -63,51 +61,34 @@ button:hover:enabled { background: var(--hover); }
 .primary { color: white; background: #096b61; padding: 10px 24px; border: none; }
 .primary:hover:enabled { background: #084b46; }
 button:disabled { cursor: default; opacity: .46; }
-.info, footer, .row { justify-content: space-between; }
-#hint { flex: 1; }
-section { display: flex; flex-direction: column; padding: 0; overflow: hidden; }
-.heading { padding: 10px 18px; min-height: 52px; border-bottom: 1px solid var(--line); }
-strong { color: var(--accent); font-size: 13px; }
-#filter { margin-left: auto; padding: 5px 10px; }
-#list { overflow: auto; flex: 1; padding: 0 18px; }
-.row { padding: 9px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; white-space: pre-wrap; }
-.row small { white-space: nowrap; }
-#empty { text-align: center; color: var(--muted); padding: 20px 0; }
-#more { margin: 10px auto; display: block; }
-footer, #details { white-space: pre-wrap; overflow-wrap: anywhere; }
-#status { max-height: 90px; overflow: auto; font-size: 13px; }
+.info { justify-content: space-between; }
+#hint { flex: 1; line-height: 1.5; }
+#status { max-height: 90px; overflow: auto; font-size: 13px; white-space: pre-wrap; }
 .error { color: var(--error); }
-progress { width: 100%; accent-color: var(--focus); }
+footer { padding: 12px 18px; border-radius: 14px; }
 dialog { color: var(--text); max-width: 520px; width: 75%; padding: 24px; }
 dialog::backdrop { background: #0c303966; }
-#details { margin: 18px 0; line-height: 1.8; }
 dialog form { margin-top: 20px; justify-content: flex-end; }
+#taskDetails { margin-top: 12px; max-height: 55vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 #history { max-width: 720px; width: 90%; }
 #history .heading { padding: 0 0 12px; }
 #refreshLog { margin-left: auto; }
 #logRows { max-height: 55vh; overflow: auto; padding-right: 8px; }
 #logRows > p { text-align: center; padding: 32px 0; color: var(--muted); }
 #logRows small { float: right; margin-left: 12px; }
-#logRows article { gap: 4px; }
-#taskOptions, .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-#taskName, #device { width: 138px; }
-.deviceField { display: flex; align-items: center; gap: 6px; }
-#useDevice { font-size: 13px; padding: 8px; }
-#interval, #auditHours { width: 80px; }
-#taskOptions label { white-space: nowrap; }
-#taskOptions input[type=checkbox], #filters input { accent-color: var(--focus); }
-#filterFields { display: grid; gap: 12px; margin-top: 18px; }
-#filterFields label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-#exclude { font: inherit; padding: 8px; color: inherit; background: var(--surface); border: 1px solid var(--control); border-radius: 8px; resize: vertical; }
-#tasks, #serverTasks { overflow: auto; padding: 0 18px; }
-#serverOptions { display: grid; gap: 10px; }
+.actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#serverTasks { overflow: auto; padding: 0 18px; }
+section { display: flex; flex-direction: column; padding: 0; overflow: hidden; min-height: 205px; }
+.heading { padding: 10px 18px; min-height: 52px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.heading small { flex: 1; min-width: 180px; }
+#newTaskBtn { margin-left: auto; flex-shrink: 0; }
+strong { color: var(--accent); font-size: 13px; }
+#serverTasks:empty::before { content: '还没有双向同步任务。点击右上角「新建任务」导入注册文件并选择本机目录。'; display: block; padding: 24px; text-align: center; color: var(--muted); }
 .serverLine { display: flex; align-items: center; gap: 12px; }
-.serverLine label { width: 72px; }
 .serverLine input { flex: 1; }
 .serverFlags { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
 #srvPoll { width: 96px; }
 .srvHint { line-height: 1.5; }
-.srvBanner { background: var(--hover); border-radius: 8px; padding: 10px 12px; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
 .srvPreview { font-size: 13px; background: var(--line); border-radius: 8px; padding: 8px 10px; }
 .srvRecent { display: grid; gap: 2px; font-size: 13px; background: var(--line); border-radius: 8px; padding: 6px 12px; }
 .srvRecentItem { display: flex; align-items: center; justify-content: space-between; gap: 12px; line-height: 1.5; }
@@ -115,14 +96,10 @@ dialog form { margin-top: 20px; justify-content: flex-end; }
 .srvRecentMeta { flex-shrink: 0; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
 .srvRecentMeta.up { color: var(--accent); }
 .srvRecentMeta.down { color: var(--muted); }
+.srvRecentMeta.del { color: var(--error); }
 article { padding: 14px 0; display: grid; gap: 7px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 article button { padding: 5px 12px; font-size: 13px; }
-article p, #taskDetails, details div { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
-#taskDetails { margin-top: 12px; max-height: 55vh; overflow: auto; }
+article p, details div { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 summary { cursor: pointer; color: var(--accent); }
 details div { font-size: 13px; padding-top: 6px; }
-#taskPanel, #serverTaskPanel { min-height: 205px; }
-#tasks:empty::before { content: '还没有任务。建议先选两个临时本地目录试用。'; display: block; padding: 24px; text-align: center; color: var(--muted); }
-#serverTasks:empty::before { content: '还没有服务器高速任务。请先导入服务端签发的注册文件并选择本机目录。'; display: block; padding: 24px; text-align: center; color: var(--muted); }
-main:has(#taskPanel:not([hidden])), main:has(#serverTaskPanel:not([hidden])) { grid-template-rows: auto minmax(205px,1fr) auto; }
 @media (max-height: 680px) { fieldset { gap: 9px; padding: 12px; } main { padding-block: 10px; gap: 10px; } }

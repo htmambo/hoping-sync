@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`check_environment.py --server` 模式测试。"""
+"""`check_environment.py` 模式测试。"""
 
 import socket
 import subprocess
@@ -21,7 +21,13 @@ def run_script(*args):
     )
 
 
-class CheckEnvironmentServerTests(unittest.TestCase):
+class CheckEnvironmentTests(unittest.TestCase):
+    def test_local_builtin_check_passes_without_server_arg(self):
+        result = run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[提示] 内置双向同步", result.stdout)
+        self.assertIn("0 项失败", result.stdout)
+
     def test_reachable_server_port_passes(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -30,7 +36,7 @@ class CheckEnvironmentServerTests(unittest.TestCase):
             port = sock.getsockname()[1]
             result = run_script("--server", f"127.0.0.1:{port}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("[通过] 服务器高速同步 TCP 连通", result.stdout)
+        self.assertIn("[通过] 双向同步服务端 TCP 连通", result.stdout)
         self.assertNotIn("[失败]", result.stdout)
         self.assertIn("0 项失败", result.stdout)
 
@@ -40,11 +46,7 @@ class CheckEnvironmentServerTests(unittest.TestCase):
             port = sock.getsockname()[1]
         result = run_script("--server", f"127.0.0.1:{port}")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("[失败] 服务器高速同步 TCP 连通", result.stdout)
-
-    def test_server_conflicts_with_nas(self):
-        result = run_script("--server", "127.0.0.1:8443", "--nas", "192.168.50.50")
-        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("[失败] 双向同步服务端 TCP 连通", result.stdout)
 
     def test_invalid_server_port_rejected(self):
         result = run_script("--server", "127.0.0.1:70000")

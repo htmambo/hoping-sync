@@ -236,6 +236,7 @@ async fn protected_deletion_restores_local_and_propagated_delete_recycles_remote
     fs::remove_file(root_a.join("keep.txt")).unwrap();
     let rep = a.sync_once().await.unwrap();
     assert_eq!(rep.downloaded_files, 1, "{rep:?}");
+    assert_eq!(rep.deleted_files, 0, "protected delete is restored, not deleted: {rep:?}");
     assert_eq!(fs::read(root_a.join("keep.txt")).unwrap(), b"keep me");
     assert_eq!(fs::read(protected_server.sync_root.join("keep.txt")).unwrap(), b"keep me");
     protected_server.stop().await;
@@ -252,9 +253,13 @@ async fn protected_deletion_restores_local_and_propagated_delete_recycles_remote
     cb.sync_once().await.unwrap();
 
     fs::remove_file(ra.join("drop.txt")).unwrap();
-    ca.sync_once().await.unwrap();
+    let rca = ca.sync_once().await.unwrap();
+    assert_eq!(rca.deleted_files, 1, "{rca:?}");
+    assert!(rca.items.iter().any(|i| i.path == "drop.txt" && i.direction == "del_up"), "{rca:?}");
     assert!(!del_server.sync_root.join("drop.txt").exists());
     let rcb = cb.sync_once().await.unwrap();
+    assert_eq!(rcb.deleted_files, 1, "{rcb:?}");
+    assert!(rcb.items.iter().any(|i| i.path == "drop.txt" && i.direction == "del_down"), "{rcb:?}");
     assert!(!rb.join("drop.txt").exists(), "remote propagated delete must remove clean local file; report={rcb:?}");
     assert!(!tree_files(&rb).contains_key("drop.txt"));
     assert!(fs::read_dir(rb.join(".hoping-sync-trash")).unwrap().count() >= 1, "client keeps deleted file in local trash");

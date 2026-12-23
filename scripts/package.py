@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""在本机为多端同步打包，客户端内置两种 Linux NAS Agent。"""
+"""在本机为多端同步打包桌面客户端。"""
 
 import argparse
-import hashlib
 import json
 import os
 import platform
@@ -13,7 +12,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PREBUILT = ROOT / "agent/prebuilt"
 FORMATS = {
     "Linux": ("appimage", "deb", "pacman", "rpm"),
     "Darwin": ("dmg", "app"),
@@ -55,21 +53,6 @@ def rust_host(system):
     return host
 
 
-def agent_environment(version):
-    manifest = json.loads((PREBUILT / "manifest.json").read_text(encoding="utf-8"))
-    source = (ROOT / "agent/src/lib.rs").read_text(encoding="utf-8")
-    protocol = re.search(r'pub const PROTOCOL: &str = "([0-9]+)";', source)
-    if manifest["version"] != version or not protocol or manifest["protocol"] != protocol[1]:
-        raise ValueError("预编译 NAS Agent 的版本或协议与源码不匹配，请更新 agent/prebuilt")
-    agents = {}
-    for arch in ("x86_64", "aarch64"):
-        path = PREBUILT / f"hoping-sync-agent-{arch}"
-        if hashlib.sha256(path.read_bytes()).hexdigest() != manifest["sha256"][arch]:
-            raise ValueError(f"NAS Agent SHA-256 校验失败，文件为 {path}")
-        agents[f"HOPING_SYNC_AGENT_{arch.upper()}"] = str(path)
-    return agents
-
-
 def tauri_cli():
     if shutil.which("cargo-tauri"):
         return ["cargo", "tauri"]
@@ -97,7 +80,7 @@ def main():
         sys.exit("打包需要 Python 3.10 或更高版本")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--format", help="指定格式，支持 deb、pacman、rpm、appimage、app、dmg、nsis、msi")
-    parser.add_argument("--dry-run", action="store_true", help="仅检查目标和内置 Agent")
+    parser.add_argument("--dry-run", action="store_true", help="仅检查目标与版本")
     args = parser.parse_args()
     system = platform.system()
     release = {}
@@ -112,12 +95,10 @@ def main():
     metadata = json.loads(subprocess.check_output(command, cwd=ROOT))
     version = json.loads((ROOT / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
     versions = {p["name"]: p["version"] for p in metadata["packages"]}
-    if any(versions[name] != version for name in ("hoping-sync-client", "hoping-sync-server", "hoping-sync-agent")):
+    if any(versions[name] != version for name in ("hoping-sync-client", "hoping-sync-server")):
         raise ValueError("请统一 Cargo 工作区和 tauri.conf.json 的版本")
-    agents = agent_environment(version)
     output = Path(metadata["target_directory"]) / host / "release/bundle"
     print(f"{release.get('PRETTY_NAME', system)} · {host} · {fmt} · {version}")
-    print("NAS Agent 校验通过 · Linux x86_64 + aarch64")
     print(f"输出目录  {output}", flush=True)
     if args.dry_run:
         return
@@ -144,7 +125,6 @@ def main():
         [*cli, "build", "--ci", "--target", host, "--bundles", fmt,
          "--config", override.relative_to(ROOT), "--", "--locked"],
         cwd=ROOT,
-        env={**os.environ, **agents},
         check=True,
     )
     if fmt == "pacman":

@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "多端同步",
   "identifier": "local.hoping.sync",
-  "version": "0.4.1",
+  "version": "0.5.1",
   "build": { "frontendDist": "ui" },
   "app": {
     "windows": [{ "title": "多端同步", "width": 1200, "height": 860, "minWidth": 780, "minHeight": 610 }],
@@ -13,23 +13,20 @@
     "active": false,
     "category": "Utility",
     "shortDescription": "多端同步",
-    "longDescription": "本地目录和 NAS 之间的文件补传与双向同步。",
+    "longDescription": "经自研服务端进行多设备文件同步，或在本地与 NAS 之间单向补传文件。",
     "publisher": "hoping-sync",
     "icon": ["icons/icon.png", "icons/icon.icns"],
     "macOS": { "signingIdentity": "-" },
     "linux": {
       "deb": {
-        "desktopTemplate": "scripts/hoping-sync.desktop",
-        "depends": ["rsync", "openssh-client"]
+        "desktopTemplate": "scripts/hoping-sync.desktop"
       },
       "rpm": {
-        "desktopTemplate": "scripts/hoping-sync.desktop",
-        "depends": ["rsync", "openssh-clients"]
+        "desktopTemplate": "scripts/hoping-sync.desktop"
       },
       "pacman": {
         "pkgname": "hoping-sync-client",
-        "desktopTemplate": "scripts/hoping-sync.desktop",
-        "depends": ["rsync", "openssh"]
+        "desktopTemplate": "scripts/hoping-sync.desktop"
       }
     }
   }

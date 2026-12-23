@@ -57,8 +57,9 @@ class PackageServerTests(unittest.TestCase):
             label = "x86_64-unknown-linux-musl"
             for out in (out1, out2):
                 run([sys.executable, str(PACKAGER), "--bin", str(fake_bin), "--targets", label, "--out-dir", str(out)])
-            a1 = out1 / f"hoping-sync-server-0.4.1-{label}.tar.gz"
-            a2 = out2 / f"hoping-sync-server-0.4.1-{label}.tar.gz"
+            version = json.loads((Path(__file__).resolve().parents[1] / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
+            a1 = out1 / f"hoping-sync-server-{version}-{label}.tar.gz"
+            a2 = out2 / f"hoping-sync-server-{version}-{label}.tar.gz"
             self.assertTrue(a1.is_file())
             self.assertEqual(hashlib.sha256(a1.read_bytes()).hexdigest(), hashlib.sha256(a2.read_bytes()).hexdigest())
             with tarfile.open(a1, "r:gz") as tf:
