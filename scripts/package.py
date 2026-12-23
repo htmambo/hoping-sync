@@ -112,7 +112,7 @@ def main():
     metadata = json.loads(subprocess.check_output(command, cwd=ROOT))
     version = json.loads((ROOT / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
     versions = {p["name"]: p["version"] for p in metadata["packages"]}
-    if versions["hoping-sync"] != version or versions["hoping-sync-agent"] != version:
+    if any(versions[name] != version for name in ("hoping-sync-client", "hoping-sync-server", "hoping-sync-agent")):
         raise ValueError("请统一 Cargo 工作区和 tauri.conf.json 的版本")
     agents = agent_environment(version)
     output = Path(metadata["target_directory"]) / host / "release/bundle"
@@ -130,7 +130,7 @@ def main():
     override.parent.mkdir(exist_ok=True)
     if system == "Linux":
         # DEB 和 RPM 需要 ASCII 包名，中文菜单名由 desktop 模板提供。
-        config["productName"] = "hoping-sync"
+        config["productName"] = "hoping-sync-client"
     else:
         icons = Path("target/package-icons")
         subprocess.run([*cli, "icon", "icons/bridge.svg", "-o", icons], cwd=ROOT, check=True)

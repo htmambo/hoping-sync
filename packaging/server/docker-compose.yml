@@ -1,0 +1,16 @@
+services:
+  hoping-sync-server:
+    build:
+      context: ../..
+      dockerfile: packaging/server/Dockerfile
+    image: hoping-sync-server:latest
+    container_name: hoping-sync-server
+    restart: unless-stopped
+    environment:
+      HOPING_SYNC_LISTEN: 0.0.0.0:8443
+    ports:
+      - "8443:8443/tcp"
+    volumes:
+      - ./data:/data
+      # 把 NAS/VPS 上的实际同步目录映射到容器内（示例为 /srv/sync；可在 init 后用 CLI 指定容器内路径）。
+      - ./sync:/srv/sync

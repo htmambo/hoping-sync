@@ -1,0 +1,454 @@
+use crate::hash::{digest_from_slice, Digest};
+use crate::store::{EntryRecord, EntryValue};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const CLIENT_SCHEMA_VERSION: i32 = 1;
+
+const CLIENT_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS client_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS spaces_state (
+    space_id TEXT PRIMARY KEY,
+    last_server_rev INTEGER NOT NULL DEFAULT 0,
+    filter_version INTEGER NOT NULL DEFAULT 1,
+    root_identity TEXT NOT NULL DEFAULT '',
+    base_initialized INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS local_entries (
+    space_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    stamp TEXT NOT NULL,
+    content_hash BLOB,
+    dirty INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (space_id, path)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS base_entries (
+    space_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    content_hash BLOB,
+    PRIMARY KEY (space_id, path)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    op_id TEXT NOT NULL UNIQUE,
+    space_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (space_id, path)
+);
+CREATE TABLE IF NOT EXISTS pending_applies (
+    op_id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    temp_path TEXT NOT NULL,
+    state INTEGER NOT NULL
+);
+"#;
+
+fn now_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+fn blob_opt(hash: Option<Digest>) -> Option<Vec<u8>> {
+    hash.map(|h| h.to_vec())
+}
+
+fn digest_opt(value: Option<Vec<u8>>) -> Result<Option<Digest>, String> {
+    value.map(|v| digest_from_slice(&v)).transpose()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalOutboxOp {
+    pub op_id: String,
+    pub space_id: String,
+    pub path: String,
+    pub kind: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub hash_hex: String,
+    pub base_kind: u32,
+    pub base_size: u64,
+    pub base_hash_hex: String,
+    pub transfer_id: String,
+}
+
+impl LocalOutboxOp {
+    /// Two outbox entries represent the same user intent when target and base content match.
+    /// mtime-only touches refresh payload metadata without creating a new operation id.
+    pub fn same_intent(&self, other: &Self) -> bool {
+        self.space_id == other.space_id
+            && self.path == other.path
+            && self.kind == other.kind
+            && self.size == other.size
+            && self.hash_hex == other.hash_hex
+            && self.base_kind == other.base_kind
+            && self.base_size == other.base_size
+            && self.base_hash_hex == other.base_hash_hex
+            && self.transfer_id == other.transfer_id
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientSpaceState {
+    pub space_id: String,
+    pub last_server_rev: i64,
+    pub filter_version: i64,
+    pub root_identity: String,
+    pub base_initialized: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BaseEntryUpdate {
+    pub path: String,
+    pub delete: bool,
+    pub value: Option<EntryValue>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalEntryRecord {
+    pub path: String,
+    pub kind: i32,
+    pub size: i64,
+    pub mtime_ns: i64,
+    pub stamp: String,
+    pub content_hash: Option<Digest>,
+    pub dirty: bool,
+}
+
+pub struct ClientStore {
+    conn: Connection,
+}
+
+impl ClientStore {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        Self::init(Connection::open(path).map_err(|err| err.to_string())?)
+    }
+
+    pub fn open_memory() -> Result<Self, String> {
+        Self::init(Connection::open_in_memory().map_err(|err| err.to_string())?)
+    }
+
+    fn init(conn: Connection) -> Result<Self, String> {
+        conn.execute_batch("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=FULL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;")
+            .map_err(|err| err.to_string())?;
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(|err| err.to_string())?;
+        if version > CLIENT_SCHEMA_VERSION {
+            return Err(format!("客户端数据库版本 {version} 高于程序支持版本 {CLIENT_SCHEMA_VERSION}"));
+        }
+        conn.execute_batch(CLIENT_SCHEMA_SQL).map_err(|err| err.to_string())?;
+        let existing: Option<String> = conn
+            .query_row("SELECT value FROM client_meta WHERE key='client_id'", [], |row| row.get(0))
+            .optional()
+            .map_err(|err| err.to_string())?;
+        if existing.is_none() {
+            conn.execute("INSERT INTO client_meta(key,value) VALUES('client_id',?1)", params![uuid::Uuid::new_v4().to_string()])
+                .map_err(|err| err.to_string())?;
+        }
+        conn.execute_batch(&format!("PRAGMA user_version={CLIENT_SCHEMA_VERSION};")).map_err(|err| err.to_string())?;
+        Ok(Self { conn })
+    }
+
+    pub fn client_id(&self) -> Result<String, String> {
+        self.conn.query_row("SELECT value FROM client_meta WHERE key='client_id'", [], |row| row.get(0)).map_err(|err| err.to_string())
+    }
+
+    pub fn ensure_space(&self, space_id: &str, filter_version: i64, root_identity: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT INTO spaces_state(space_id,filter_version,root_identity) VALUES(?1,?2,?3) ON CONFLICT(space_id) DO NOTHING",
+                params![space_id, filter_version, root_identity],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    pub fn space_state(&self, space_id: &str) -> Result<Option<ClientSpaceState>, String> {
+        self.conn
+            .query_row(
+                "SELECT space_id,last_server_rev,filter_version,root_identity,base_initialized FROM spaces_state WHERE space_id=?1",
+                params![space_id],
+                |row| {
+                    Ok(ClientSpaceState {
+                        space_id: row.get(0)?,
+                        last_server_rev: row.get(1)?,
+                        filter_version: row.get(2)?,
+                        root_identity: row.get(3)?,
+                        base_initialized: row.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn replace_base_snapshot(
+        &mut self,
+        space_id: &str,
+        snapshot_rev: i64,
+        filter_version: i64,
+        root_identity: &str,
+        entries: &[EntryRecord],
+    ) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        tx.execute("DELETE FROM base_entries WHERE space_id=?1", params![space_id]).map_err(|err| err.to_string())?;
+        for entry in entries {
+            tx.execute(
+                "INSERT INTO base_entries(space_id,path,kind,size,mtime_ns,content_hash) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![space_id, entry.path, entry.kind, entry.size, entry.mtime_ns, blob_opt(entry.content_hash)],
+            )
+            .map_err(|err| err.to_string())?;
+        }
+        tx.execute(
+            "INSERT INTO spaces_state(space_id,last_server_rev,filter_version,root_identity,base_initialized) VALUES(?1,?2,?3,?4,1)
+             ON CONFLICT(space_id) DO UPDATE SET last_server_rev=excluded.last_server_rev, filter_version=excluded.filter_version, root_identity=excluded.root_identity, base_initialized=1",
+            params![space_id, snapshot_rev, filter_version, root_identity],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn commit_applied_events(
+        &mut self,
+        space_id: &str,
+        expected_prev_rev: i64,
+        new_rev: i64,
+        base_changes: &[BaseEntryUpdate],
+        local_changes: &[(String, Option<LocalEntryRecord>)],
+    ) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let current: i64 = tx.query_row("SELECT last_server_rev FROM spaces_state WHERE space_id=?1", params![space_id], |row| row.get(0)).map_err(|err| err.to_string())?;
+        if current != expected_prev_rev || new_rev < expected_prev_rev {
+            return Err(format!("本地基线游标已变化（当前 {current}，期望 {expected_prev_rev}）"));
+        }
+        for update in base_changes {
+            if update.delete {
+                tx.execute("DELETE FROM base_entries WHERE space_id=?1 AND path=?2", params![space_id, update.path]).map_err(|err| err.to_string())?;
+            } else if let Some(value) = &update.value {
+                tx.execute(
+                    "INSERT INTO base_entries(space_id,path,kind,size,mtime_ns,content_hash) VALUES(?1,?2,?3,?4,?5,?6)
+                     ON CONFLICT(space_id,path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime_ns=excluded.mtime_ns,content_hash=excluded.content_hash",
+                    params![space_id, update.path, value.kind, value.size as i64, value.mtime_ns, blob_opt(value.hash)],
+                )
+                .map_err(|err| err.to_string())?;
+            }
+        }
+        for (path, record) in local_changes {
+            match record {
+                Some(rec) => {
+                    tx.execute(
+                        "INSERT INTO local_entries(space_id,path,kind,size,mtime_ns,stamp,content_hash,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                         ON CONFLICT(space_id,path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime_ns=excluded.mtime_ns,stamp=excluded.stamp,content_hash=excluded.content_hash,dirty=excluded.dirty",
+                        params![space_id, path, rec.kind, rec.size, rec.mtime_ns, rec.stamp, blob_opt(rec.content_hash), rec.dirty],
+                    )
+                    .map_err(|err| err.to_string())?;
+                }
+                None => {
+                    tx.execute("DELETE FROM local_entries WHERE space_id=?1 AND path=?2", params![space_id, path]).map_err(|err| err.to_string())?;
+                }
+            }
+        }
+        tx.execute("UPDATE spaces_state SET last_server_rev=?2 WHERE space_id=?1", params![space_id, new_rev]).map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn replace_local_cache(&mut self, space_id: &str, records: &[LocalEntryRecord]) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        tx.execute("DELETE FROM local_entries WHERE space_id=?1", params![space_id]).map_err(|err| err.to_string())?;
+        for rec in records {
+            tx.execute(
+                "INSERT INTO local_entries(space_id,path,kind,size,mtime_ns,stamp,content_hash,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![space_id, rec.path, rec.kind, rec.size, rec.mtime_ns, rec.stamp, blob_opt(rec.content_hash), rec.dirty],
+            )
+            .map_err(|err| err.to_string())?;
+        }
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn all_local_entries(&self, space_id: &str) -> Result<Vec<LocalEntryRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path,kind,size,mtime_ns,stamp,content_hash,dirty FROM local_entries WHERE space_id=?1")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![space_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
+                    row.get::<_, bool>(6)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        rows.map(|row| {
+            let (path, kind, size, mtime_ns, stamp, hash, dirty) = row.map_err(|err| err.to_string())?;
+            Ok(LocalEntryRecord { path, kind, size, mtime_ns, stamp, content_hash: digest_opt(hash)?, dirty })
+        })
+        .collect()
+    }
+
+    pub fn all_base_entries(&self, space_id: &str) -> Result<Vec<EntryRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path,kind,size,mtime_ns,content_hash FROM base_entries WHERE space_id=?1")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![space_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        rows.map(|row| {
+            let (path, kind, size, mtime_ns, hash) = row.map_err(|err| err.to_string())?;
+            Ok(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev: 0 })
+        })
+        .collect()
+    }
+
+    pub fn base_count(&self) -> Result<i64, String> {
+        self.conn.query_row("SELECT count(*) FROM base_entries", [], |row| row.get(0)).map_err(|err| err.to_string())
+    }
+
+    pub fn enqueue_outbox(&mut self, op: &LocalOutboxOp) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let existing: Option<String> = tx
+            .query_row("SELECT payload_json FROM outbox WHERE space_id=?1 AND path=?2", params![op.space_id, op.path], |row| row.get(0))
+            .optional()
+            .map_err(|err| err.to_string())?;
+        let mut chosen = op.clone();
+        let mut keep = false;
+        if let Some(json) = existing {
+            if let Ok(prev) = serde_json::from_str::<LocalOutboxOp>(&json) {
+                if prev.same_intent(op) {
+                    chosen.op_id = prev.op_id;
+                    keep = true;
+                }
+            }
+        }
+        if !keep {
+            chosen.op_id = format!("op-{}", uuid::Uuid::new_v4().simple());
+        }
+        let payload = serde_json::to_string(&chosen).map_err(|err| err.to_string())?;
+        tx.execute(
+            "INSERT INTO outbox(op_id,space_id,path,payload_json,created_at) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(space_id,path) DO UPDATE SET op_id=excluded.op_id, payload_json=excluded.payload_json, created_at=excluded.created_at",
+            params![chosen.op_id, chosen.space_id, chosen.path, payload, now_secs()],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn outbox_batch(&self, limit: usize) -> Result<Vec<LocalOutboxOp>, String> {
+        let mut stmt = self.conn.prepare("SELECT payload_json FROM outbox ORDER BY seq LIMIT ?1").map_err(|err| err.to_string())?;
+        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0)).map_err(|err| err.to_string())?;
+        rows.map(|row| {
+            let text = row.map_err(|err| err.to_string())?;
+            serde_json::from_str(&text).map_err(|err| err.to_string())
+        })
+        .collect()
+    }
+
+    pub fn outbox_all(&self) -> Result<Vec<LocalOutboxOp>, String> {
+        self.outbox_batch(1_000_000)
+    }
+
+    pub fn ack_outbox(&mut self, op_ids: &[String]) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        for id in op_ids {
+            tx.execute("DELETE FROM outbox WHERE op_id=?1", params![id]).map_err(|err| err.to_string())?;
+        }
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn outbox_count(&self) -> Result<i64, String> {
+        self.conn.query_row("SELECT count(*) FROM outbox", [], |row| row.get(0)).map_err(|err| err.to_string())
+    }
+
+    pub fn space_count(&self) -> Result<i64, String> {
+        self.conn.query_row("SELECT count(*) FROM spaces_state", [], |row| row.get(0)).map_err(|err| err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::KIND_FILE;
+    use tempfile::tempdir;
+
+    #[test]
+    fn identity_outbox_supersede_and_restart_persistence() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("index.sqlite3");
+        let mut store = ClientStore::open(&db).unwrap();
+        let id1 = store.client_id().unwrap();
+        let op1 = LocalOutboxOp { op_id: "template1".into(), space_id: "s".into(), path: "a.txt".into(), kind: "put".into(), size: 3, mtime_ns: 5, hash_hex: "aa".into(), base_kind: 0, base_size: 0, base_hash_hex: String::new(), transfer_id: "t1".into() };
+        store.enqueue_outbox(&op1).unwrap();
+        let assigned1 = store.outbox_batch(10).unwrap()[0].op_id.clone();
+
+        // Same intent re-enqueued by periodic scan keeps the SAME op_id for idempotent server retries.
+        let mut retry = op1.clone();
+        retry.mtime_ns = 99;
+        store.enqueue_outbox(&retry).unwrap();
+        let kept = store.outbox_batch(10).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].op_id, assigned1);
+
+        // Changed content is a NEW intent and supersedes old op_id; stale ack of old op_id does not delete it.
+        let mut op2 = op1.clone();
+        op2.hash_hex = "bb".into();
+        store.enqueue_outbox(&op2).unwrap();
+        let assigned2 = store.outbox_batch(10).unwrap()[0].op_id.clone();
+        assert_ne!(assigned2, assigned1);
+        store.ack_outbox(&[assigned1]).unwrap();
+        assert_eq!(store.outbox_count().unwrap(), 1, "stale ack must not delete superseding outbox op");
+        drop(store);
+
+        let mut reopened = ClientStore::open(&db).unwrap();
+        assert_eq!(reopened.client_id().unwrap(), id1);
+        assert_eq!(reopened.outbox_batch(10).unwrap()[0].op_id, assigned2);
+        reopened.ack_outbox(std::slice::from_ref(&assigned2)).unwrap();
+        assert_eq!(reopened.outbox_count().unwrap(), 0);
+
+        // A genuinely new user action after ack (identical content deleted again) gets a FRESH op_id.
+        reopened.enqueue_outbox(&op2).unwrap();
+        let assigned3 = reopened.outbox_batch(10).unwrap()[0].op_id.clone();
+        assert_ne!(assigned3, assigned2);
+    }
+
+    #[test]
+    fn snapshot_and_applied_cursor_cas_are_atomic() {
+        let mut store = ClientStore::open_memory().unwrap();
+        store.ensure_space("s1", 1, "1:2").unwrap();
+        let snapshot = vec![EntryRecord { path: "a".into(), kind: KIND_FILE, size: 10, mtime_ns: 99, content_hash: Some([1; 32]), entry_rev: 3 }];
+        store.replace_base_snapshot("s1", 3, 1, "1:2", &snapshot).unwrap();
+        assert_eq!(store.space_state("s1").unwrap().unwrap().last_server_rev, 3);
+        assert!(store.space_state("s1").unwrap().unwrap().base_initialized);
+
+        let changes = vec![BaseEntryUpdate { path: "a".into(), delete: true, value: None }];
+        assert!(store.commit_applied_events("s1", 2, 4, &changes, &[]).is_err());
+        store.commit_applied_events("s1", 3, 4, &changes, &[]).unwrap();
+        assert_eq!(store.base_count().unwrap(), 0);
+    }
+}

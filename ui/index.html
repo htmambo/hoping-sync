@@ -16,7 +16,7 @@
         <path stroke="white" d="M107 54 Q64 126 23 68 M44 68 H23 V89"/>
       </g>
     </svg>
-    <div><h1>多端同步</h1><small>NAS 文件同步 · 非官方客户端</small></div>
+    <div><h1>多端同步</h1><small>同步文件 · 跨设备文件同步工具</small></div>
     <span class="badge">关闭窗口后驻留托盘</span>
     <label>配色
       <select id="theme">
@@ -31,10 +31,11 @@
     <form id="job">
       <fieldset id="settings">
         <div class="modes">
-          <label><input type="radio" name="mode" value="upload"><span>本机 → NAS</span></label>
-          <label><input type="radio" name="mode" value="download"><span>NAS → 本机</span></label>
+          <label><input type="radio" name="mode" value="upload"><span>本机 → 远端</span></label>
+          <label><input type="radio" name="mode" value="download"><span>远端 → 本机</span></label>
           <label><input type="radio" name="mode" value="local"><span>本地复制</span></label>
           <label><input type="radio" name="mode" value="both" checked><span>双向同步</span></label>
+          <label><input type="radio" name="mode" value="server"><span>服务器同步</span></label>
         </div>
         <div id="taskOptions" hidden>
           <label>任务名 <input id="taskName" maxlength="64" placeholder="如：文档同步"></label>
@@ -52,13 +53,28 @@
           <label><input id="chunkLarge" type="checkbox"> 大文件分块并行（实验）</label>
           <button type="button" id="openFilters">同步过滤</button>
         </div>
+        <div id="serverOptions" hidden>
+          <div class="serverLine">
+            <label for="srvName">任务名称</label><input id="srvName" maxlength="64" placeholder="如：团队文档高速同步">
+          </div>
+          <div class="path">
+            <label for="srvBundle">注册文件</label><input id="srvBundle" placeholder="服务端 client invite 生成的 .json 文件"><button type="button" id="pickSrvBundle">选择…</button>
+          </div>
+          <small id="srvBundleHint" class="srvHint">由服务端管理员运行 hoping-sync-server client invite --out 生成。令牌只从注册文件读取，不写入本机数据库。</small>
+          <div class="serverFlags">
+            <label><input id="srvAuto" type="checkbox" checked> 确认预览后自动同步</label>
+            <label>长轮询挂起上限 <input id="srvPoll" type="number" min="100" max="15000" step="100" value="2000"> ms</label>
+            <button type="button" id="cancelSrvEdit" hidden>取消编辑</button>
+          </div>
+          <div id="srvMigrationBanner" class="srvBanner" hidden></div>
+        </div>
         <div id="connection">
           <label>NAS 地址<input id="host" value="192.168.50.50" required></label>
           <label>SSH 用户<input id="user" value="hoping" required></label>
           <label>端口<input id="port" type="number" value="22" min="1" max="65535" required></label>
         </div>
-        <div class="path"><label id="localLabel" for="local">本机来源</label><input id="local" placeholder="请选择本机文件夹" required><button type="button" id="pickLocal">选择…</button></div>
-        <div class="path"><label id="otherLabel" for="other">NAS 目标</label><input id="other" placeholder="例如 /vol1/1000/备份" required><button type="button" id="pickOther" hidden>选择…</button></div>
+        <div class="path" id="localPath"><label id="localLabel" for="local">本机来源</label><input id="local" placeholder="请选择本机文件夹" required><button type="button" id="pickLocal">选择…</button></div>
+        <div class="path" id="otherPath"><label id="otherLabel" for="other">NAS 目标</label><input id="other" placeholder="例如 /vol1/1000/备份" required><button type="button" id="pickOther" hidden>选择…</button></div>
         <div class="info">
           <small id="hint"></small>
           <button type="button" id="cancelEdit" hidden>取消修改</button>
@@ -69,6 +85,10 @@
     <section id="taskPanel" hidden>
       <div class="heading"><h2>双向任务</h2><strong id="taskCount"></strong><small>自动任务首次需预览并确认，同步成功后自动运行。</small></div>
       <div id="tasks"></div>
+    </section>
+    <section id="serverTaskPanel" hidden>
+      <div class="heading"><h2>服务器高速任务</h2><strong id="srvCount"></strong><small>TLS 1.3 加密 · 断点续传 · 长轮询实时推送 · 冲突保留两份，删除策略跟随服务端 Space</small></div>
+      <div id="serverTasks"></div>
     </section>
     <section id="oneWay">
       <div class="heading"><h2>待复制文件</h2><strong id="stats"></strong><input type="search" id="filter" placeholder="筛选路径" hidden></div>

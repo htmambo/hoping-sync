@@ -1,0 +1,7 @@
+# hoping-sync-server 示例配置
+# 保存为数据目录下的 server.toml（init 已自动生成默认配置）。
+# data_dir 由命令行 --data-dir 指定；无需在此重复写死。
+
+listen = "0.0.0.0:8443"
+# FULL 在每个事务额外 fsync；NORMAL 在 WAL 模式下兼顾崩溃恢复与更高写入吞吐。
+durability_strict = false

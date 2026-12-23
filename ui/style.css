@@ -46,7 +46,7 @@ small { color: var(--muted); font-size: 13px; }
 main { max-width: 1120px; margin: auto; padding: 18px 4%; display: grid; gap: 16px; height: calc(100vh - 76px); grid-template-rows: auto minmax(114px, 1fr) auto; }
 fieldset, section, dialog { min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px; box-shadow: 0 2px 5px #14393905; }
 fieldset { margin: 0; display: grid; gap: 14px; }
-.modes, #connection { display: grid; grid-template-columns: repeat(4,1fr); background: var(--line); padding: 4px; border-radius: 10px; }
+.modes, #connection { display: grid; grid-template-columns: repeat(5,1fr); background: var(--line); padding: 4px; border-radius: 10px; }
 .modes span { display: block; cursor: pointer; text-align: center; padding: 7px; border-radius: 7px; }
 .modes input { position: absolute; opacity: 0; width: 1px; }
 .modes input:checked + span { background: var(--surface); color: var(--accent); font-weight: 650; box-shadow: 0 1px 4px #1f45451c; }
@@ -99,14 +99,24 @@ dialog form { margin-top: 20px; justify-content: flex-end; }
 #filterFields { display: grid; gap: 12px; margin-top: 18px; }
 #filterFields label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 #exclude { font: inherit; padding: 8px; color: inherit; background: var(--surface); border: 1px solid var(--control); border-radius: 8px; resize: vertical; }
-#tasks { overflow: auto; padding: 0 18px; }
+#tasks, #serverTasks { overflow: auto; padding: 0 18px; }
+#serverOptions { display: grid; gap: 10px; }
+.serverLine { display: flex; align-items: center; gap: 12px; }
+.serverLine label { width: 72px; }
+.serverLine input { flex: 1; }
+.serverFlags { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+#srvPoll { width: 96px; }
+.srvHint { line-height: 1.5; }
+.srvBanner { background: var(--hover); border-radius: 8px; padding: 10px 12px; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
+.srvPreview { font-size: 13px; background: var(--line); border-radius: 8px; padding: 8px 10px; }
 article { padding: 14px 0; display: grid; gap: 7px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 article button { padding: 5px 12px; font-size: 13px; }
 article p, #taskDetails, details div { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 #taskDetails { margin-top: 12px; max-height: 55vh; overflow: auto; }
 summary { cursor: pointer; color: var(--accent); }
 details div { font-size: 13px; padding-top: 6px; }
-#taskPanel { min-height: 205px; }
+#taskPanel, #serverTaskPanel { min-height: 205px; }
 #tasks:empty::before { content: '还没有任务。建议先选两个临时本地目录试用。'; display: block; padding: 24px; text-align: center; color: var(--muted); }
-main:has(#taskPanel:not([hidden])) { grid-template-rows: auto minmax(205px,1fr) auto; }
+#serverTasks:empty::before { content: '还没有服务器高速任务。请先导入服务端签发的注册文件并选择本机目录。'; display: block; padding: 24px; text-align: center; color: var(--muted); }
+main:has(#taskPanel:not([hidden])), main:has(#serverTaskPanel:not([hidden])) { grid-template-rows: auto minmax(205px,1fr) auto; }
 @media (max-height: 680px) { fieldset { gap: 9px; padding: 12px; } main { padding-block: 10px; gap: 10px; } }

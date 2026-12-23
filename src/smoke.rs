@@ -23,12 +23,60 @@ pub fn check_tray(menu: &tauri::menu::Menu<Wry>) -> tauri::Result<()> {
 }
 
 pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
+    use hoping_sync_core::rules::FilterRules;
+    use hoping_sync_server::engine::{serve_tcp, ServerRuntime};
+    use hoping_sync_server::{init_data_dir, inspect_root, open_store};
+
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
     let target = root.path().join("target");
     let peer = root.path().join("peer");
     fs::create_dir(&peer).unwrap();
     fs::write(peer.join("对端.txt"), "other").unwrap();
+
+    // Start a real TLS sync server for the new desktop server-task smoke flow.
+    let srv_data = root.path().join("srv-data");
+    let srv_root = root.path().join("srv-root");
+    let srv_local = root.path().join("srv-local");
+    fs::create_dir_all(&srv_root).unwrap();
+    fs::create_dir(&srv_local).unwrap();
+    fs::write(srv_root.join("from-server.txt"), "server smoke data").unwrap();
+    init_data_dir(&srv_data, Some("127.0.0.1:0")).unwrap();
+    let (_, mut store) = open_store(&srv_data).unwrap();
+    let (canonical_srv, dev, ino) = inspect_root(&srv_root).unwrap();
+    store.create_space("docs", &canonical_srv.to_string_lossy(), dev, ino, &serde_json::to_string(&FilterRules::default()).unwrap(), true).unwrap();
+    drop(store);
+    let runtime = ServerRuntime::open(&srv_data).unwrap();
+    let token = runtime.issue_token("docs", "smoke-pc").unwrap();
+    for _ in 0..200 {
+        if runtime.store().entries_for_space(1, false).unwrap().iter().any(|e| e.path == "from-server.txt") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    let bundle_path = root.path().join("bundle.json");
+    let ca_pem = fs::read_to_string(srv_data.join("ca.pem")).unwrap();
+    fs::write(&bundle_path, serde_json::json!({
+        "server_addr": addr.to_string(),
+        "space_name": "docs",
+        "device_name": "smoke-pc",
+        "auth_token": token,
+        "ca_pem": ca_pem,
+    }).to_string()).unwrap();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let _ = serve_tcp(runtime, listener, rx).await;
+        });
+    });
+
+    let bundle_str = bundle_path.to_str().unwrap().to_string();
+    let srv_local_str = srv_local.to_str().unwrap().to_string();
     fs::create_dir(&source).unwrap();
     fs::create_dir(&target).unwrap();
     fs::write(source.join("样例.txt"), "example").unwrap();
@@ -36,17 +84,21 @@ pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
         if event.event() != PageLoadEvent::Finished {
             return;
         }
-        let script = include_str!("smoke.js").replace(
-            "__ROOT__",
-            &root
-                .path()
-                .to_str()
-                .unwrap()
-                .replace('\\', "/")
-                .replace('\'', "\\'"),
-        );
+        let script = include_str!("smoke.js")
+            .replace(
+                "__ROOT__",
+                &root
+                    .path()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/")
+                    .replace('\'', "\\'"),
+            )
+            .replace("__SRV_BUNDLE__", &bundle_str.replace('\'', "\\'"))
+            .replace("__SRV_LOCAL__", &srv_local_str.replace('\'', "\\'"));
         view.eval(script).unwrap();
         let view = view.clone();
+        let srv_expected = srv_local.join("from-server.txt");
         let file = target.join("样例.txt");
         let incoming = source.join("对端.txt");
         let outgoing = peer.join("样例.txt");
@@ -55,12 +107,17 @@ pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
                 std::thread::sleep(Duration::from_millis(100));
                 let result = fs::read_to_string(&file).is_ok_and(|text| text == "example")
                     && fs::read_to_string(&incoming).is_ok_and(|text| text == "other")
-                    && fs::read_to_string(&outgoing).is_ok_and(|text| text == "example");
+                    && fs::read_to_string(&outgoing).is_ok_and(|text| text == "example")
+                    && fs::read_to_string(&srv_expected).is_ok_and(|text| text == "server smoke data");
                 let handle = view.app_handle().clone();
                 view.eval_with_callback(
                     "document.getElementById('status')?.textContent",
                     move |message| {
-                        if result && message.contains("单向和双向同步完成") {
+                        if message.contains("SMOKE-ERR") {
+                        eprintln!("UI smoke JS error: {message}");
+                        handle.exit(3);
+                    }
+                    if result && message.contains("单向和双向同步完成") {
                             println!("UI smoke OK: {message}");
                             handle.exit(0);
                         }
@@ -69,6 +126,9 @@ pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
                 .unwrap();
             }
             eprintln!("UI smoke timeout");
+            view.eval_with_callback("document.getElementById('status')?.textContent", |m| {
+                eprintln!("UI smoke last status: {m}");
+            }).unwrap();
             view.app_handle().exit(1);
         });
     })

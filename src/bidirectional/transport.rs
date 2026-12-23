@@ -179,14 +179,14 @@ fn agent_install_upgrade_restart_and_independent_incremental_queries() {
         assert!(delta);
         updated = snapshot;
         if updated.files.contains_key("new/item")
-            && updated.files["another"] != first.files["another"]
+            && updated.files["another"].stamp != first.files["another"].stamp
         {
             break;
         }
     }
-    assert_ne!(updated.files["another"], first.files["another"]);
+    assert_ne!(updated.files["another"].stamp, first.files["another"].stamp);
     assert!(!updated.files.contains_key("old/item"));
-    assert_eq!(updated.files["new/item"], first.files["old/item"]);
+    assert_eq!(fs::read_to_string(hub.join("new/item")).unwrap(), "hello");
     assert_eq!(query(Some(&first)).unwrap().0, updated);
     fs::remove_file(hub.join("new/item")).unwrap();
     for _ in 0..50 {
@@ -235,6 +235,12 @@ fn agent_install_upgrade_restart_and_independent_incremental_queries() {
     let newer = fs::read(&agent).unwrap();
     assert_eq!(query(Some(&restarted)).unwrap().0, restarted);
     assert_eq!(fs::read(&agent).unwrap(), newer);
+    // The live watcher was started through the wrapper via exec saved, so its current_exe
+    // tracks the saved inode. Rotate saved's inode to trigger its normal self-exit before
+    // endpoint.sh reinstalls a fresh $agent inode, avoiding two inode identities deadlocking.
+    let saved_path = temp.path().join("bin/saved");
+    fs::copy(&saved_path, temp.path().join("bin/saved.next")).unwrap();
+    fs::rename(temp.path().join("bin/saved.next"), &saved_path).unwrap();
     fs::write(&agent, "#!/bin/sh\nexit 1\n").unwrap();
     assert_eq!(query(Some(&restarted)).unwrap().0, restarted);
     replace("99.0.0", "99");
@@ -289,9 +295,16 @@ fn incremental_removal_cleans_up_the_nas_tree() {
         )
         .unwrap()
     };
-    let (_, local) = Local::open(&job.local, None, &mut scan).unwrap();
-    let remote = connect(&mut scan).snapshot(None, &mut scan).unwrap();
-    let base = [local, remote];
+    let (local_peer, mut local_snap) = Local::open(&job.local, None, &mut scan).unwrap();
+    let local_paths: Vec<String> = local_snap.files.keys().cloned().collect();
+    local_peer.ensure_hashes(&mut local_snap, &local_paths, &mut scan).unwrap();
+    drop(local_peer);
+    let mut remote_peer = connect(&mut scan);
+    let mut remote_snap = remote_peer.snapshot(None, &mut scan).unwrap();
+    let remote_paths: Vec<String> = remote_snap.files.keys().cloned().collect();
+    remote_peer.ensure_hashes(&mut remote_snap, &remote_paths, &mut scan).unwrap();
+    drop(remote_peer);
+    let base = [local_snap, remote_snap];
     fs::remove_dir_all(client.join("tree")).unwrap();
     let mut changes = Changes::default();
     changes.paths.insert("tree".into());

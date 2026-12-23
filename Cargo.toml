@@ -1,29 +1,70 @@
 [workspace]
-members = ["agent"]
-default-members = ["."]
+members = [".", "agent", "crates/proto", "crates/core", "crates/net", "crates/server", "crates/client-engine"]
+default-members = [".", "crates/server"]
 resolver = "2"
 
 [workspace.package]
 version = "0.4.1"
+edition = "2021"
+
+[workspace.dependencies]
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+glob = "0.3"
+notify = "8"
+prost = "0.13"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+sha2 = "0.11"
+walkdir = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+toml = "0.8"
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4"] }
 
 [package]
-name = "hoping-sync"
+name = "hoping-sync-client"
 version.workspace = true
+default-run = "hoping-sync-client"
 edition = "2021"
 build = "build.rs"
 
 [features]
-default = ["tauri/custom-protocol"]
-ui-smoke = []
+default = ["gui"]
+gui = [
+    "dep:tauri",
+    "dep:tauri-plugin-single-instance",
+    "dep:tauri-plugin-dialog",
+    "tauri/custom-protocol",
+]
+ui-smoke = ["gui", "dep:hoping-sync-server"]
+
+[[bin]]
+name = "hoping-sync-client"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 hoping-sync-agent = { path = "agent" }
-serde = { version = "1", features = ["derive"] }
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-single-instance = "2"
+hoping-sync-core = { path = "crates/core" }
+hoping-sync-proto = { path = "crates/proto" }
+hoping-sync-net = { path = "crates/net" }
+hoping-sync-client-engine = { path = "crates/client-engine" }
+hoping-sync-server = { path = "crates/server", optional = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+clap = { workspace = true }
+tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri-plugin-single-instance = { version = "2", optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
 rusqlite = { version = "0.38", features = ["bundled"] }
 sha2 = "0.11"
 walkdir = "2"
@@ -32,8 +73,10 @@ dunce = "1"
 unicode-normalization = "0.1"
 serde_json = "1"
 notify = "8"
-tauri-plugin-dialog = "2"
 tempfile = "3"
+
+[dev-dependencies]
+hoping-sync-server = { path = "crates/server" }
 
 [profile.dev]
 debug = 0

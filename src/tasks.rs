@@ -388,6 +388,7 @@ impl Tasks {
         std::fs::create_dir_all(&data).map_err(error)?;
         let data = dunce::canonicalize(data).map_err(error)?;
         let db = Connection::open(data.join("tasks.sqlite3")).map_err(error)?;
+        db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;").map_err(error)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS tasks(
             id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
             created INTEGER NOT NULL, updated INTEGER NOT NULL, baseline TEXT, report TEXT,
@@ -784,6 +785,50 @@ impl Tasks {
                 }
             }
         }
+    }
+
+    pub fn local_root_pairs(&self) -> Vec<(i64, String)> {
+        self.items.values().map(|item| (item.status.id, item.status.job.local.clone())).collect()
+    }
+
+    pub fn migration_info(&self, id: i64) -> Result<(SyncJob, bool)> {
+        let task = self.items.get(&id).ok_or("未找到旧任务")?;
+        let busy = task.status.busy || task.started.is_some();
+        Ok((task.status.job.clone(), busy))
+    }
+
+    pub fn refresh_from_db(&mut self, id: i64) -> Result<()> {
+        if let Some(task) = self.items.get(&id) {
+            if task.status.busy || task.started.is_some() {
+                return Err("旧任务正在运行，无法刷新状态".into());
+            }
+        }
+        let status = self.db.query_row(
+            "SELECT id,job,enabled,updated,report,message,baseline IS NOT NULL FROM tasks WHERE id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, bool>(6)?,
+                ))
+            },
+        ).map_err(error)?;
+        let (id, raw_job, enabled, updated, report, message, initialized) = status;
+        let job: SyncJob = serde_json::from_str(&raw_job).map_err(error)?;
+        let report = report.as_deref().map(serde_json::from_str).transpose().map_err(error)?;
+        let mut task = Task::new(Status {
+            id, job, enabled, updated, message, report, busy: false, previewed: false, initialized,
+        });
+        if task.status.enabled {
+            task.listen().map_err(|err| format!("恢复监听失败：{err}"))?;
+        }
+        self.items.insert(id, task);
+        Ok(())
     }
 
     pub fn counts(&self) -> (usize, usize) {

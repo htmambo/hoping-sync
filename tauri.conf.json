@@ -27,7 +27,7 @@
         "depends": ["rsync", "openssh-clients"]
       },
       "pacman": {
-        "pkgname": "hoping-sync",
+        "pkgname": "hoping-sync-client",
         "desktopTemplate": "scripts/hoping-sync.desktop",
         "depends": ["rsync", "openssh"]
       }

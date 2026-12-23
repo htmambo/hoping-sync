@@ -45,6 +45,10 @@ fn embed_agents() {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_GUI");
+    if env::var_os("CARGO_FEATURE_GUI").is_none() {
+        return;
+    }
     embed_agents();
     let mut attributes = tauri_build::Attributes::new();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

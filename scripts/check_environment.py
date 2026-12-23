@@ -7,6 +7,7 @@ import platform
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import unicodedata
@@ -96,7 +97,32 @@ def check_rsync(report, command, runner, label):
     )
 
 
+def parse_server_addr(value):
+    if value.startswith("["):
+        match = re.fullmatch(r"\[([0-9A-Fa-f:]+)\](?::(\d+))?", value)
+        if not match:
+            return None
+        host, port_text = match.group(1), match.group(2)
+    else:
+        if value.count(":") > 1:
+            return None
+        if ":" in value:
+            host, port_text = value.rsplit(":", 1)
+        else:
+            host, port_text = value, None
+        if not host or not re.fullmatch(r"[A-Za-z0-9._-]+", host):
+            return None
+    port = int(port_text) if port_text else 8443
+    if not 1 <= port <= 65535:
+        return None
+    return host, port
+
+
 def validate_args(parser, args):
+    if args.server and args.nas:
+        parser.error("--server 与 --nas 不能同时使用")
+    if args.server and parse_server_addr(args.server) is None:
+        parser.error("--server 必须是 HOST:PORT（端口 1–65535），IPv6 使用 [地址]:端口")
     if args.path and not args.nas:
         parser.error("--path 需要同时使用 --nas")
     if not 1 <= args.port <= 65535:
@@ -120,6 +146,7 @@ def main():
     parser.add_argument("--user", default=getpass.getuser(), help="SSH 用户，默认当前本机用户")
     parser.add_argument("--port", type=int, default=22, help="SSH 端口，默认 22")
     parser.add_argument("--path", help="可选：检查 NAS 同步目录的读、写和进入权限")
+    parser.add_argument("--server", help="服务器高速同步模式：检查服务端 TCP 地址（HOST:PORT，默认端口 8443）")
     args = parser.parse_args()
     validate_args(parser, args)
 
@@ -128,6 +155,18 @@ def main():
         sys.exit(f"暂不支持 {system}")
     report = Report()
     print(f"本机系统  {system} · {platform.machine()}")
+
+    if args.server:
+        host, port = parse_server_addr(args.server)
+        report.note("服务器高速同步模式", "客户端使用内置 Rust TLS 引擎，不需要本机 rsync、OpenSSH 或 MSYS2")
+        try:
+            with socket.create_connection((host, port), timeout=5):
+                pass
+            report.check(True, "服务器高速同步 TCP 连通", f"{host}:{port}")
+        except OSError as error:
+            report.check(False, "服务器高速同步 TCP 连通", f"{host}:{port}（{error}）")
+        report.note("检查范围", "仅测试 TCP 端口连通；TLS CA 与令牌由客户端同步时校验，磁盘与回收目录在服务端侧检查")
+        return report.failures
 
     rsync = local_rsync(system)
     if rsync:
