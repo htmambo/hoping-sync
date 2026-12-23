@@ -240,7 +240,7 @@ fn reconcile(runtime: &Arc<ServerRuntime>, space_id: i64, root: &Path, filters: 
         changed
     };
     if changed > 0 {
-        runtime.signal_commit();
+        runtime.signal_commit_for(space_id);
     }
     Ok(retry_paths)
 }

@@ -6,7 +6,8 @@ use hoping_sync_core::rules::{
     checked_join, ensure_parent_dirs, system_time_from_nanos, system_time_to_nanos, validate_relative_path,
 };
 use hoping_sync_core::store::{
-    ClientChangeInput, CommitOutcome, EntryRecord, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf, ServerStore,
+    ClientChangeInput, CommitOutcome, EntryRecord, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf,
+    ServerStore, ServerStoreReader,
     KIND_DELETED, KIND_DIR, KIND_FILE,
 };
 use hoping_sync_net::tls::{accept_tls, server_acceptor};
@@ -36,21 +37,25 @@ pub struct ServerRuntime {
     pub store: Arc<Mutex<ServerStore>>,
     space_locks: std::sync::Mutex<HashMap<i64, Arc<Mutex<()>>>>,
     pub self_expected: Arc<Mutex<SelfExpectMap>>,
-    commit_signal: tokio::sync::watch::Sender<u64>,
+    space_signals: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::watch::Sender<u64>>>>,
     watcher_stops: std::sync::Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    /// Query-only reader that opens fresh connections, bypassing the store mutex.
+    /// `None` for in-memory stores (tests).
+    reader: Option<Arc<ServerStoreReader>>,
 }
 
 impl ServerRuntime {
     pub fn open(data_dir: &Path) -> Result<Arc<Self>, String> {
         let (_, store) = open_store(data_dir)?;
-        let (commit_signal, _) = tokio::sync::watch::channel(0u64);
+        let reader = store.reader().map(Arc::new);
         let runtime = Arc::new(Self {
             data_dir: data_dir.to_path_buf(),
             store: Arc::new(Mutex::new(store)),
             space_locks: std::sync::Mutex::new(HashMap::new()),
             self_expected: Arc::new(Mutex::new(SelfExpectMap::default())),
-            commit_signal,
+            space_signals: std::sync::Mutex::new(HashMap::new()),
             watcher_stops: std::sync::Mutex::new(HashMap::new()),
+            reader,
         });
         runtime.recover_pending_batches(None)?;
         runtime.store().prune_file_blocks()?;
@@ -63,6 +68,12 @@ impl ServerRuntime {
 
     pub fn store(&self) -> std::sync::MutexGuard<'_, ServerStore> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Query-only accessor that bypasses the store write mutex.
+    /// Returns `None` for in-memory stores; callers must fall back to `store()`.
+    pub fn reader(&self) -> Option<Arc<ServerStoreReader>> {
+        self.reader.clone()
     }
 
     pub(crate) fn lock_space_for_watcher(&self, space_id: i64) -> Arc<Mutex<()>> {
@@ -79,12 +90,21 @@ impl ServerRuntime {
         watcher::spawn_space_watcher(Arc::downgrade(self), space_id, stop);
     }
 
-    pub(crate) fn signal_commit(&self) {
-        self.commit_signal.send_modify(|v| *v = v.wrapping_add(1));
+    pub(crate) fn signal_commit_for(&self, space_id: i64) {
+        let mut map = self.space_signals.lock().unwrap_or_else(|e| e.into_inner());
+        let sender = map
+            .entry(space_id)
+            .or_insert_with(|| Arc::new(tokio::sync::watch::channel(0u64).0))
+            .clone();
+        drop(map);
+        sender.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    pub(crate) fn subscribe_commits(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.commit_signal.subscribe()
+    pub(crate) fn subscribe_space_commits(&self, space_id: i64) -> tokio::sync::watch::Receiver<u64> {
+        let mut map = self.space_signals.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(space_id)
+            .or_insert_with(|| Arc::new(tokio::sync::watch::channel(0u64).0))
+            .subscribe()
     }
 
     fn space_lock(&self, space_id: i64) -> Arc<Mutex<()>> {
@@ -120,7 +140,10 @@ impl ServerRuntime {
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let root = self.space_root_checked(batch.space_id)?;
             let ids: Vec<String> = batch.planned.iter().map(|p| p.op_id.clone()).collect();
-            let done = self.store().processed_results(&batch.client_id, &ids)?;
+            let done = match self.reader() {
+                Some(r) => r.processed_results(&batch.client_id, &ids)?,
+                None => self.store().processed_results(&batch.client_id, &ids)?,
+            };
             let keep: Vec<usize> = (0..batch.planned.len()).filter(|&i| !done.contains_key(&batch.planned[i].op_id)).collect();
             let fs_batch = RecoveryBatch {
                 space_id: batch.space_id,
@@ -139,13 +162,16 @@ impl ServerRuntime {
             }
             store.delete_pending_op(&journal_id)?;
             drop(store);
-            self.signal_commit();
+            self.signal_commit_for(batch.space_id);
         }
         Ok(())
     }
 
     pub(crate) fn space_root_checked(&self, space_id: i64) -> Result<PathBuf, String> {
-        let space = self.store().space_by_id(space_id)?.ok_or("Space 不存在")?;
+        let space = match self.reader() {
+            Some(r) => r.space_by_id(space_id)?,
+            None => self.store().space_by_id(space_id)?,
+        }.ok_or("Space 不存在")?;
         verify_root_identity(Path::new(&space.root_path), space.root_dev, space.root_ino)
     }
 }
@@ -287,6 +313,10 @@ async fn send_msg(framed: &mut SyncFramed, env: &ServerEnvelope) -> Result<(), S
     framed.send(env).await.map_err(|err| err.to_string())
 }
 
+async fn send_msg_no_flush(framed: &mut SyncFramed, env: &ServerEnvelope) -> Result<(), String> {
+    framed.send_no_flush(env).await.map_err(|err| err.to_string())
+}
+
 async fn recv_msg(framed: &mut SyncFramed) -> Result<Option<ClientEnvelope>, String> {
     framed.recv().await.map_err(|err| err.to_string())
 }
@@ -320,7 +350,10 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
             return Ok(());
         }
     };
-    let Some(identity) = runtime.store().authenticate_token(&hello.auth_token, space.id)? else {
+    let Some(identity) = (match runtime.reader() {
+        Some(r) => r.authenticate_token(&hello.auth_token, space.id)?,
+        None => runtime.store().authenticate_token(&hello.auth_token, space.id)?,
+    }) else {
         send_msg(&mut framed, &err_envelope(ErrorCode::AuthFailed, "令牌无效、已被吊销或不属于该 Space")).await?;
         return Ok(());
     };
@@ -375,8 +408,14 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
                 }
             }
             ClientPayload::GetSnapshot(_) => {
-                let (head_rev, entries) = runtime.store().snapshot_entries(space.id)?;
-                let space_now = runtime.store().space_by_id(space.id)?.ok_or("Space 不存在")?;
+                let (head_rev, entries) = match runtime.reader() {
+                    Some(r) => r.snapshot_entries(space.id)?,
+                    None => runtime.store().snapshot_entries(space.id)?,
+                };
+                let space_now = match runtime.reader() {
+                    Some(r) => r.space_by_id(space.id)?,
+                    None => runtime.store().space_by_id(space.id)?,
+                }.ok_or("Space 不存在")?;
                 if entries.is_empty() {
                     send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(SnapshotPage {
                         entries: Vec::new(), done: true, head_rev, filter_version: space_now.filter_version, filter_json: space_now.filter_json,
@@ -547,11 +586,17 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
     for (&slot, spec) in spec_slots.iter().zip(&specs) {
         let item = &req.items[slot];
         let hash = spec.expected_hash;
-        let fresh = runtime.store().ingest_info(&item.transfer_id)?.is_some_and(|info| info.received_bytes == 0);
+        let fresh = match runtime.reader() {
+            Some(r) => r.ingest_info(&item.transfer_id)?,
+            None => runtime.store().ingest_info(&item.transfer_id)?,
+        }.is_some_and(|info| info.received_bytes == 0);
 
         // 1) Whole-file cross-path dedup ("instant upload"): server already stores identical content elsewhere.
         if item.size > 0 {
-            let other = runtime.store().find_live_file_by_hash(space_id, item.size, hash)?;
+            let other = match runtime.reader() {
+                Some(r) => r.find_live_file_by_hash(space_id, item.size, hash)?,
+                None => runtime.store().find_live_file_by_hash(space_id, item.size, hash)?,
+            };
             if let Some(other) = other {
                 if other.path != item.path {
                     let basis_abs = checked_join(root, &other.path)?;
@@ -593,7 +638,10 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
                                 if !indices.is_empty() {
                                     if let Ok(records) = verified_copy_leaves(&basis_abs, &PathBuf::from(&spec.temp_path), item.size, &new_leaves, &indices) {
                                         runtime.store().prefill_ingest_leaves(&item.transfer_id, &records)?;
-                                        let missing = runtime.store().missing_ingest_ranges(&item.transfer_id)?;
+                                        let missing = match runtime.reader() {
+                                            Some(r) => r.missing_ingest_ranges(&item.transfer_id)?,
+                                            None => runtime.store().missing_ingest_ranges(&item.transfer_id)?,
+                                        };
                                         out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: flatten_ranges(missing), skip_upload: false });
                                         continue;
                                     }
@@ -605,7 +653,10 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
             }
         }
 
-        let missing = runtime.store().missing_ingest_ranges(&item.transfer_id)?;
+        let missing = match runtime.reader() {
+            Some(r) => r.missing_ingest_ranges(&item.transfer_id)?,
+            None => runtime.store().missing_ingest_ranges(&item.transfer_id)?,
+        };
         out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: flatten_ranges(missing), skip_upload: false });
     }
 
@@ -613,26 +664,56 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
 }
 
 async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, space_id: i64) -> Result<UploadsFinished, String> {
+    const FLUSH_BYTES: u64 = 8 * 1024 * 1024;
+    // Per-transfer pending leaf records: (offset, size, leaf_hash).
+    // Data bytes are discarded after hash + file write; only compact records are kept.
+    let mut pending: std::collections::HashMap<String, Vec<(u64, u64, Digest)>> = std::collections::HashMap::new();
+    let mut pending_bytes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+
     loop {
         let env = recv_msg(framed).await?.ok_or("上传流中途断开")?;
         match env.payload {
             Some(ClientPayload::UploadChunk(chunk)) => {
-                let info = runtime.store().ingest_info(&chunk.transfer_id)?.ok_or("上传会话不存在")?;
+                let info = match runtime.reader() {
+                    Some(r) => r.ingest_info(&chunk.transfer_id)?,
+                    None => runtime.store().ingest_info(&chunk.transfer_id)?,
+                }.ok_or("上传会话不存在")?;
                 if info.space_id != space_id {
                     return Err("上传会话不属于当前 Space".into());
                 }
+                // Write to file first (invariant: file write precedes SQLite commit).
                 let mut file = OpenOptions::new().read(true).write(true).open(&info.temp_path).map_err(|err| err.to_string())?;
                 file.seek(SeekFrom::Start(chunk.offset)).map_err(|err| err.to_string())?;
                 file.write_all(&chunk.data).map_err(|err| err.to_string())?;
-                runtime.store().record_ingest_leaf(&chunk.transfer_id, chunk.offset, &chunk.data)?;
+                // Compute leaf hash while data is in memory, then accumulate.
+                let lhash = leaf_hash(&chunk.data);
+                let chunk_size = chunk.data.len() as u64;
+                let tid = chunk.transfer_id.clone();
+                pending.entry(tid.clone()).or_default().push((chunk.offset, chunk_size, lhash));
+                let total = pending_bytes.entry(tid.clone()).or_insert(0);
+                *total += chunk_size;
+                // Flush this transfer's batch when threshold is reached.
+                if *total >= FLUSH_BYTES {
+                    let batch = pending.remove(&tid).unwrap_or_default();
+                    runtime.store().record_ingest_leaf_batch(&tid, &batch)?;
+                    pending_bytes.remove(&tid);
+                }
             }
             Some(ClientPayload::FinishUploads(req)) => {
+                // Flush all remaining pending records before finishing.
+                for (tid, batch) in pending.drain() {
+                    runtime.store().record_ingest_leaf_batch(&tid, &batch)?;
+                }
+                pending_bytes.clear();
                 let mut results = Vec::with_capacity(req.transfer_ids.len());
                 for tid in req.transfer_ids {
                     match finish_one_upload(runtime, space_id, &tid) {
                         Ok(()) => results.push(UploadResult { transfer_id: tid, ok: true, error: String::new() }),
                         Err(err) => {
-                            if let Ok(Some(info)) = runtime.store().ingest_info(&tid) {
+                            if let Ok(Some(info)) = match runtime.reader() {
+                                Some(r) => r.ingest_info(&tid),
+                                None => runtime.store().ingest_info(&tid),
+                            } {
                                 let _ = fs::remove_file(&info.temp_path);
                             }
                             let _ = runtime.store().cleanup_ingest(&tid);
@@ -648,11 +729,17 @@ async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, sp
 }
 
 fn finish_one_upload(runtime: &ServerRuntime, space_id: i64, tid: &str) -> Result<(), String> {
-    let info = runtime.store().ingest_info(tid)?.ok_or("上传会话不存在")?;
+    let info = match runtime.reader() {
+        Some(r) => r.ingest_info(tid)?,
+        None => runtime.store().ingest_info(tid)?,
+    }.ok_or("上传会话不存在")?;
     if info.space_id != space_id {
         return Err("上传会话不属于当前 Space".into());
     }
-    if !runtime.store().missing_ingest_ranges(tid)?.is_empty() {
+    if !(match runtime.reader() {
+        Some(r) => r.missing_ingest_ranges(tid)?,
+        None => runtime.store().missing_ingest_ranges(tid)?,
+    }).is_empty() {
         return Err("仍有未上传的字节区间".into());
     }
     let path = Path::new(&info.temp_path);
@@ -685,15 +772,17 @@ async fn handle_client_batch(
         return Err("单批操作数超过上限".into());
     }
     if batch.wait_ms > 0 && batch.ops.is_empty() {
-        let mut rx = runtime.subscribe_commits();
+        let mut rx = runtime.subscribe_space_commits(session_space_id);
         let head_now = runtime.store().space_by_id(session_space_id)?.map_or(0, |s| s.head_rev);
         if head_now <= batch.client_cursor {
             let wait = std::time::Duration::from_millis(u64::from(batch.wait_ms.min(25_000)));
             let client_closed = tokio::select! {
                 _ = tokio::time::timeout(wait, rx.changed()) => false,
                 incoming = framed.recv::<ClientEnvelope>() => {
-                    let _ = incoming;
-                    true
+                    match incoming {
+                        Ok(None) | Err(_) => true,
+                        Ok(Some(_)) => false,
+                    }
                 }
             };
             if client_closed {
@@ -802,7 +891,7 @@ async fn handle_client_batch(
         }
         store.delete_pending_op(&batch_id)?;
         drop(store);
-        runtime.signal_commit();
+        runtime.signal_commit_for(space_id);
         committed
     } else {
         let head_rev = runtime.store().space_by_id(space_id)?.map_or(0, |s| s.head_rev);
@@ -883,7 +972,7 @@ async fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: Downlo
     for (index, (item, mut file, meta)) in sources.into_iter().enumerate() {
         let index = index as u32;
         let mtime_ns = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);
-        send_msg(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileStart(DownloadFileStart {
+        send_msg_no_flush(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileStart(DownloadFileStart {
             index, path: item.path.clone(), size: meta.len(), mtime_ns, content_hash: item.expected_hash.clone(),
         })) }).await?;
         let mut offset = 0u64;
@@ -893,11 +982,12 @@ async fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: Downlo
             if count == 0 {
                 break;
             }
-            send_msg(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk {
+            send_msg_no_flush(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk {
                 index, offset, data: buf[..count].to_vec(),
             })) }).await?;
             offset += count as u64;
         }
+        // DownloadFileEnd flushes the whole file's buffered frames to the wire.
         send_msg(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd {
             index, content_hash: item.expected_hash.clone(),
         })) }).await?;

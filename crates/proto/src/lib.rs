@@ -3,7 +3,7 @@ pub mod frame;
 pub mod messages;
 
 pub use error::{ErrorCode, ProtocolError};
-pub use frame::{read_frame, read_proto, write_frame, write_proto};
+pub use frame::{read_frame, read_proto, write_frame, write_frame_no_flush, write_proto};
 pub use messages::*;
 
 pub const PROTOCOL_MAJOR: u32 = 1;

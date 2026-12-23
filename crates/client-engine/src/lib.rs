@@ -99,6 +99,9 @@ pub struct ClientEngine {
 struct LocalFile {
     record: LocalEntryRecord,
     hash: Digest,
+    /// Leaf hashes computed during scan for large files (size >= CLIENT_DELTA_MIN_SIZE).
+    /// Avoids a second full-file read when building PrepareUploads block_hashes.
+    leaves: Option<Vec<Digest>>,
 }
 
 #[derive(Clone, Debug)]
@@ -483,6 +486,33 @@ fn hash_file(path: &Path, size: u64) -> Result<Digest, String> {
     hasher.finalize()
 }
 
+/// Single-pass variant of [`hash_file`] that also returns per-leaf hashes.
+/// Reads the file once in LEAF_SIZE chunks and derives the content hash from
+/// the collected leaves, so large files are hashed exactly one time per round.
+fn hash_file_full(path: &Path, size: u64) -> Result<(Digest, Vec<Digest>), String> {
+    let mut file = File::open(path).map_err(|err| err.to_string())?;
+    let before = file.metadata().map_err(|err| err.to_string())?;
+    let before_mtime = system_time_to_nanos(before.modified().map_err(|err| err.to_string())?);
+    let mut leaves = Vec::new();
+    let mut buf = vec![0u8; LEAF_SIZE as usize];
+    let mut left = size;
+    while left > 0 {
+        let want = left.min(LEAF_SIZE) as usize;
+        file.read_exact(&mut buf[..want]).map_err(|err| err.to_string())?;
+        leaves.push(leaf_hash(&buf[..want]));
+        left -= want as u64;
+    }
+    if size == 0 {
+        leaves.push(leaf_hash(&[]));
+    }
+    let after = file.metadata().map_err(|err| err.to_string())?;
+    if after.len() != size || system_time_to_nanos(after.modified().map_err(|err| err.to_string())?) != before_mtime {
+        return Err(format!("文件在计算哈希期间发生变化：{}", path.display()));
+    }
+    let hash = content_hash_from_leaves(size, &leaves)?;
+    Ok((hash, leaves))
+}
+
 fn file_stamp(meta: &fs::Metadata, mtime_ns: i64) -> String {
     #[cfg(unix)]
     {
@@ -537,18 +567,18 @@ fn scan_local(root: &Path, rules: &CompiledFilters, cached: &[LocalEntryRecord],
         }
         let mtime_ns = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);
         let stamp = file_stamp(&meta, mtime_ns);
-        let hash = if let Some(old) = cache_map.get(rel.as_str()).copied() {
-            if old.stamp == stamp {
-                if let Some(h) = old.content_hash {
-                    h
-                } else {
-                    hash_file(entry.path(), meta.len())?
-                }
+        let (hash, leaves): (Digest, Option<Vec<Digest>>) = {
+            let cached_hash = cache_map.get(rel.as_str()).and_then(|old| {
+                if old.stamp == stamp { old.content_hash } else { None }
+            });
+            if let Some(h) = cached_hash {
+                (h, None)
+            } else if meta.len() >= CLIENT_DELTA_MIN_SIZE {
+                let (h, lv) = hash_file_full(entry.path(), meta.len())?;
+                (h, Some(lv))
             } else {
-                hash_file(entry.path(), meta.len())?
+                (hash_file(entry.path(), meta.len())?, None)
             }
-        } else {
-            hash_file(entry.path(), meta.len())?
         };
         let rec = LocalEntryRecord {
             path: rel.clone(),
@@ -560,7 +590,7 @@ fn scan_local(root: &Path, rules: &CompiledFilters, cached: &[LocalEntryRecord],
             dirty: false,
         };
         records.push(rec.clone());
-        map.insert(rel, LocalFile { record: rec, hash });
+        map.insert(rel, LocalFile { record: rec, hash, leaves });
     }
     Ok((map, records))
 }
@@ -683,6 +713,12 @@ fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity
 
 fn send_req(framed: &mut TlsFramed, payload: ClientPayload, rt: &Handle) -> Result<(), String> {
     rt.block_on(framed.send(&ClientEnvelope { payload: Some(payload) })).map_err(|err| err.to_string())
+}
+
+/// Like [`send_req`] but skips the flush. Use for UploadChunk bursts; call
+/// `rt.block_on(framed.flush())` explicitly after the last chunk in a group.
+fn send_chunk_no_flush(framed: &mut TlsFramed, payload: ClientPayload, rt: &Handle) -> Result<(), String> {
+    rt.block_on(framed.send_no_flush(&ClientEnvelope { payload: Some(payload) })).map_err(|err| err.to_string())
 }
 
 fn recv_res(framed: &mut TlsFramed, rt: &Handle) -> Result<ServerPayload, String> {
@@ -884,7 +920,7 @@ fn upload_group(framed: &mut TlsFramed, root: &Path, items: &[UploadWork], rt: &
                 file.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
                 file.read_exact(data).map_err(|err| err.to_string())?;
                 bytes_uploaded += len as u64;
-                send_req(framed, ClientPayload::UploadChunk(UploadChunk {
+                send_chunk_no_flush(framed, ClientPayload::UploadChunk(UploadChunk {
                     transfer_id: w.transfer_id.clone(), offset, data: data.to_vec(),
                 }), rt)?;
                 offset += len as u64;
@@ -895,6 +931,8 @@ fn upload_group(framed: &mut TlsFramed, root: &Path, items: &[UploadWork], rt: &
             return Err(format!("文件在上传读取期间发生变化：{}", w.path));
         }
     }
+    // Flush all buffered UploadChunk frames before signalling completion.
+    rt.block_on(framed.flush()).map_err(|err| err.to_string())?;
     send_req(framed, ClientPayload::FinishUploads(FinishUploadsRequest { transfer_ids: finish_ids }), rt)?;
     match recv_res(framed, rt)? {
         ServerPayload::UploadsFinished(fin) => {
@@ -1205,7 +1243,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         for (path, rec) in &local_updates {
             match rec {
                 Some(r) if r.content_hash.is_some() => {
-                    local_map.insert(path.clone(), LocalFile { record: r.clone(), hash: r.content_hash.unwrap() });
+                    local_map.insert(path.clone(), LocalFile { record: r.clone(), hash: r.content_hash.unwrap(), leaves: None });
                 }
                 _ => {
                     local_map.remove(path);
@@ -1268,9 +1306,16 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             let expected_hash = digest_from_slice(&content_bytes).unwrap_or_default();
             let mut block_hashes = Vec::new();
             if op.size >= CLIENT_DELTA_MIN_SIZE {
-                if let Ok(leaves) = hash_file_leaves(&root.join(&op.path), op.size) {
-                    if content_hash_from_leaves(op.size, &leaves).ok() == Some(expected_hash) {
-                        block_hashes = pack_hashes(&leaves);
+                let leaves_res: Result<Vec<Digest>, String> = match local_map
+                    .get(&op.path)
+                    .and_then(|lf| lf.leaves.clone())
+                {
+                    Some(lv) => Ok(lv),
+                    None => hash_file_leaves(&root.join(&op.path), op.size),
+                };
+                if let Ok(lv) = leaves_res {
+                    if content_hash_from_leaves(op.size, &lv).ok() == Some(expected_hash) {
+                        block_hashes = pack_hashes(&lv);
                     }
                 }
             }

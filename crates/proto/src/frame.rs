@@ -58,6 +58,23 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
+/// Like [`write_frame`] but skips the final flush. Use when writing a burst of
+/// frames and issuing a single explicit flush at the end for efficiency.
+pub async fn write_frame_no_flush<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    max_len: usize,
+) -> io::Result<()> {
+    if payload.len() > max_len || payload.len() > u32::MAX as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("帧长度 {} 超过上限 {}", payload.len(), max_len),
+        ));
+    }
+    writer.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+    writer.write_all(payload).await
+}
+
 pub async fn write_proto<W: AsyncWrite + Unpin, M: Message>(
     writer: &mut W,
     message: &M,

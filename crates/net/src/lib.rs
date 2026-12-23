@@ -16,7 +16,7 @@ pub async fn shutdown_signal() {
 }
 
 use bytes::Bytes;
-use hoping_sync_proto::{read_frame, write_frame, MAX_CONTROL_FRAME};
+use hoping_sync_proto::{read_frame, write_frame, write_frame_no_flush, MAX_CONTROL_FRAME};
 use prost::Message;
 use std::io;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -45,6 +45,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FramedStream<S> {
     pub async fn send<M: Message>(&mut self, message: &M) -> io::Result<()> {
         let encoded = message.encode_to_vec();
         write_frame(&mut self.io, &encoded, self.max_frame).await
+    }
+
+    /// Like [`send`] but skips the flush. Call [`flush`] once after the last
+    /// frame in a burst for efficiency (e.g. UploadChunk streams).
+    pub async fn send_no_flush<M: Message>(&mut self, message: &M) -> io::Result<()> {
+        let encoded = message.encode_to_vec();
+        write_frame_no_flush(&mut self.io, &encoded, self.max_frame).await
+    }
+
+    /// Flush the underlying write buffer.
+    pub async fn flush(&mut self) -> io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        self.io.flush().await
     }
 
     pub async fn recv<M: Message + Default>(&mut self) -> io::Result<Option<M>> {
