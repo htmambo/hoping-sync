@@ -99,10 +99,14 @@ fn overlaps(a: &str, b: &str) -> bool {
 }
 
 fn summarize(r: &SyncReport) -> String {
-    format!(
-        "上传 {} · 下载 {} · 删除保护/回收 {} · 冲突 {} · 上传字节 {} · 下载字节 {} · 版本 {}",
+    let mut text = format!(
+        "上传 {} · 下载 {} · 删除保护/回收 {} · 冲突 {} · 实际上传 {} · 下载字节 {} · 版本 {}",
         r.uploaded_files, r.downloaded_files, r.deleted_files, r.conflicts, r.bytes_uploaded, r.bytes_downloaded, r.last_server_rev
-    )
+    );
+    if r.reused_bytes > 0 {
+        text.push_str(&format!(" · 本地复用省传 {} 字节", r.reused_bytes));
+    }
+    text
 }
 
 struct WorkerHandle {

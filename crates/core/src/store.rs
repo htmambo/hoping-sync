@@ -127,6 +127,13 @@ CREATE TABLE IF NOT EXISTS client_tokens (
     device_name TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS file_blocks (
+    content_hash BLOB NOT NULL,
+    block_index INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    leaf_hash BLOB NOT NULL,
+    PRIMARY KEY (content_hash, block_index)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS processed_ops (
     client_id TEXT NOT NULL,
     op_id TEXT NOT NULL,
@@ -726,8 +733,16 @@ impl ServerStore {
     }
 
     pub fn open_ingest(&mut self, spec: &IngestSpec) -> Result<(), String> {
-        self.conn
-            .execute(
+        self.open_ingest_batch(std::slice::from_ref(spec))
+    }
+
+    pub fn open_ingest_batch(&mut self, specs: &[IngestSpec]) -> Result<(), String> {
+        if specs.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        for spec in specs {
+            tx.execute(
                 "INSERT INTO ingest_sessions(transfer_id,space_id,target_path,expected_size,expected_hash,mtime_ns,temp_path,updated_at)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                  ON CONFLICT(transfer_id) DO NOTHING",
@@ -743,18 +758,18 @@ impl ServerStore {
                 ],
             )
             .map_err(|err| err.to_string())?;
-        let (size, hash): (i64, Vec<u8>) = self
-            .conn
-            .query_row(
-                "SELECT expected_size, expected_hash FROM ingest_sessions WHERE transfer_id=?1",
-                params![spec.transfer_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|err| err.to_string())?;
-        if from_i64(size)? != spec.expected_size || digest_from_slice(&hash)? != spec.expected_hash {
-            return Err("同一 transfer_id 对应了不同的文件大小或摘要".into());
+            let (size, hash): (i64, Vec<u8>) = tx
+                .query_row(
+                    "SELECT expected_size, expected_hash FROM ingest_sessions WHERE transfer_id=?1",
+                    params![spec.transfer_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|err| err.to_string())?;
+            if from_i64(size)? != spec.expected_size || digest_from_slice(&hash)? != spec.expected_hash {
+                return Err("同一 transfer_id 对应了不同的文件大小或摘要".into());
+            }
         }
-        Ok(())
+        tx.commit().map_err(|err| err.to_string())
     }
 
     pub fn record_ingest_range(&mut self, transfer_id: &str, start: u64, end: u64) -> Result<(), String> {
@@ -903,6 +918,7 @@ pub struct IngestInfo {
     pub mtime_ns: i64,
     pub temp_path: String,
     pub state: i32,
+    pub received_bytes: u64,
 }
 
 fn token_hash(token: &str) -> Digest {
@@ -985,7 +1001,7 @@ impl ServerStore {
     pub fn ingest_info(&self, transfer_id: &str) -> Result<Option<IngestInfo>, String> {
         self.conn
             .query_row(
-                "SELECT transfer_id,space_id,target_path,expected_size,expected_hash,mtime_ns,temp_path,state FROM ingest_sessions WHERE transfer_id=?1",
+                "SELECT transfer_id,space_id,target_path,expected_size,expected_hash,mtime_ns,temp_path,state,received_bytes FROM ingest_sessions WHERE transfer_id=?1",
                 params![transfer_id],
                 |row| {
                     Ok((
@@ -997,12 +1013,13 @@ impl ServerStore {
                         row.get::<_, i64>(5)?,
                         row.get::<_, String>(6)?,
                         row.get::<_, i32>(7)?,
+                        row.get::<_, i64>(8)?,
                     ))
                 },
             )
             .optional()
             .map_err(|err| err.to_string())?
-            .map(|(transfer_id, space_id, target_path, size, hash, mtime_ns, temp_path, state)| {
+            .map(|(transfer_id, space_id, target_path, size, hash, mtime_ns, temp_path, state, received)| {
                 Ok(IngestInfo {
                     transfer_id,
                     space_id,
@@ -1012,6 +1029,7 @@ impl ServerStore {
                     mtime_ns,
                     temp_path,
                     state,
+                    received_bytes: from_i64(received)?,
                 })
             })
             .transpose()
@@ -1291,6 +1309,118 @@ impl ServerStore {
     }
 }
 
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefillLeaf {
+    pub offset: u64,
+    pub len: u64,
+    pub hash: Digest,
+}
+
+impl ServerStore {
+    /// Prefills server-materialized unchanged leaves into a fresh ingest session.
+    /// Fails if the session already has recorded byte ranges, so partial network
+    /// progress can never be clobbered by basis copying.
+    pub fn prefill_ingest_leaves(&mut self, transfer_id: &str, leaves: &[PrefillLeaf]) -> Result<(), String> {
+        let info = self.ingest_info(transfer_id)?.ok_or("上传会话不存在")?;
+        use crate::hash::LEAF_SIZE;
+        let merged = crate::range::RangeSet::from_ranges(leaves.iter().map(|l| (l.offset, l.offset + l.len))).ranges().to_vec();
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let existing: i64 = tx.query_row("SELECT count(*) FROM ingest_ranges WHERE transfer_id=?1", params![transfer_id], |row| row.get(0)).map_err(|err| err.to_string())?;
+        if existing != 0 || info.received_bytes != 0 {
+            return Err("上传会话已有进度，拒绝预填覆盖".into());
+        }
+        {
+            let mut insert_range = tx.prepare("INSERT INTO ingest_ranges(transfer_id,start,end) VALUES(?1,?2,?3)").map_err(|err| err.to_string())?;
+            for (s, e) in &merged {
+                insert_range.execute(params![transfer_id, to_i64(*s)?, to_i64(*e)?]).map_err(|err| err.to_string())?;
+            }
+            let mut insert_chunk = tx
+                .prepare("INSERT INTO ingest_chunks(transfer_id,idx,offset,size,leaf_hash) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(transfer_id,idx) DO UPDATE SET offset=excluded.offset,size=excluded.size,leaf_hash=excluded.leaf_hash")
+                .map_err(|err| err.to_string())?;
+            for leaf in leaves {
+                if !leaf.offset.is_multiple_of(LEAF_SIZE) || leaf.len == 0 || leaf.offset + leaf.len > info.expected_size {
+                    return Err("预填叶块偏移或长度非法".into());
+                }
+                let idx = leaf.offset / LEAF_SIZE;
+                insert_chunk.execute(params![transfer_id, to_i64(idx)?, to_i64(leaf.offset)?, to_i64(leaf.len)?, leaf.hash.as_slice()]).map_err(|err| err.to_string())?;
+            }
+        }
+        tx.execute(
+            "UPDATE ingest_sessions SET received_bytes=(SELECT coalesce(sum(end-start),0) FROM ingest_ranges WHERE transfer_id=?1), updated_at=?2 WHERE transfer_id=?1",
+            params![transfer_id, now_secs()],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn cached_block_hashes(&self, content_hash: Digest, expected_size: u64) -> Result<Option<Vec<Digest>>, String> {
+        use crate::hash::expected_leaves;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT block_index, size, leaf_hash FROM file_blocks WHERE content_hash=?1 ORDER BY block_index")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt.query_map(params![content_hash.as_slice()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?))
+        }).map_err(|err| err.to_string())?;
+        let mut out = Vec::new();
+        for (pos, row) in rows.enumerate() {
+            let (idx, size, blob) = row.map_err(|err| err.to_string())?;
+            if idx as u64 != pos as u64 || from_i64(size)? != expected_size {
+                return Ok(None);
+            }
+            out.push(digest_from_slice(&blob)?);
+        }
+        if out.len() as u64 != expected_leaves(expected_size) {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    pub fn save_block_hashes(&mut self, content_hash: Digest, size: u64, hashes: &[Digest]) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("INSERT OR REPLACE INTO file_blocks(content_hash,block_index,size,leaf_hash) VALUES(?1,?2,?3,?4)")
+                .map_err(|err| err.to_string())?;
+            for (idx, h) in hashes.iter().enumerate() {
+                stmt.execute(params![content_hash.as_slice(), to_i64(idx as u64)?, to_i64(size)?, h.as_slice()]).map_err(|err| err.to_string())?;
+            }
+        }
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    pub fn prune_file_blocks(&self) -> Result<usize, String> {
+        self.conn
+            .execute("DELETE FROM file_blocks WHERE content_hash NOT IN (SELECT content_hash FROM entries WHERE kind=1 AND content_hash IS NOT NULL)", [])
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn find_live_file_by_hash(&self, space_id: i64, size: u64, hash: Digest) -> Result<Option<EntryRecord>, String> {
+        self.conn
+            .query_row(
+                "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind=1 AND size=?2 AND content_hash=?3 ORDER BY entry_rev DESC LIMIT 1",
+                params![space_id, to_i64(size)?, hash.as_slice()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i32>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<Vec<u8>>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| err.to_string())?
+            .map(|(path, kind, size, mtime_ns, h, entry_rev)| {
+                Ok(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(h)?, entry_rev })
+            })
+            .transpose()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1380,6 +1510,39 @@ mod tests {
         assert_eq!(store.missing_ingest_ranges("t1").unwrap(), vec![(300, 500), (700, 1000)]);
         store.cleanup_ingest("t1").unwrap();
         assert!(store.missing_ingest_ranges("t1").is_err());
+    }
+
+    #[test]
+    fn prefilled_blocks_compose_with_resume_ranges_and_forbid_clobber() {
+        use crate::hash::{content_hash_from_leaves, leaf_hash, LEAF_SIZE};
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("s", "/tmp/s", 1, 2, "{}", true).unwrap();
+        let total = 10 * LEAF_SIZE;
+        let data: Vec<u8> = (0..total).map(|i| ((i / LEAF_SIZE) * 13 % 251) as u8).collect();
+        let leaves: Vec<_> = data.chunks(LEAF_SIZE as usize).map(leaf_hash).collect();
+        let content_hash = content_hash_from_leaves(total, &leaves).unwrap();
+        let tid = "prefill-1";
+        store.open_ingest(&IngestSpec {
+            transfer_id: tid.into(), space_id, target_path: "big.bin".into(), expected_size: total,
+            expected_hash: content_hash, mtime_ns: 10, temp_path: "/tmp/big-prefill.part".into(),
+        }).unwrap();
+        // Server pre-fills all leaves except indices 2 and 7.
+        let pre: Vec<PrefillLeaf> = (0..10).filter(|i| *i != 2 && *i != 7).map(|i| {
+            let s = i * LEAF_SIZE;
+            PrefillLeaf { offset: s, len: LEAF_SIZE, hash: leaves[i as usize] }
+        }).collect();
+        store.prefill_ingest_leaves(tid, &pre).unwrap();
+        assert_eq!(store.missing_ingest_ranges(tid).unwrap(), vec![(2 * LEAF_SIZE, 3 * LEAF_SIZE), (7 * LEAF_SIZE, 8 * LEAF_SIZE)]);
+        // Partial network upload of leaf 2 merges into ranges.
+        store.record_ingest_leaf(tid, 2 * LEAF_SIZE, &data[2 * LEAF_SIZE as usize..3 * LEAF_SIZE as usize]).unwrap();
+        assert_eq!(store.missing_ingest_ranges(tid).unwrap(), vec![(7 * LEAF_SIZE, 8 * LEAF_SIZE)]);
+        assert_eq!(store.ingest_info(tid).unwrap().unwrap().received_bytes, 9 * LEAF_SIZE);
+        // Second prefill must refuse clobbering non-empty progress.
+        assert!(store.prefill_ingest_leaves(tid, &pre).is_err());
+        store.record_ingest_leaf(tid, 7 * LEAF_SIZE, &data[7 * LEAF_SIZE as usize..8 * LEAF_SIZE as usize]).unwrap();
+        assert!(store.missing_ingest_ranges(tid).unwrap().is_empty());
+        assert_eq!(store.complete_ingest_hash(tid).unwrap(), content_hash);
+        assert_eq!(store.ingest_info(tid).unwrap().unwrap().received_bytes, total);
     }
 
     #[test]

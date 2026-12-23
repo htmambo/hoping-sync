@@ -1,12 +1,12 @@
 use crate::{open_store, verify_root_identity};
 use crate::watcher::{self, SelfExpectMap};
-use hoping_sync_core::hash::{digest_from_slice, hex_digest, Digest, LEAF_SIZE};
+use hoping_sync_core::hash::{content_hash_from_leaves, digest_from_slice, expected_leaves, hex_digest, leaf_hash, Digest, LEAF_SIZE};
 use hoping_sync_core::merge::{ClientIntent, FileMeta};
 use hoping_sync_core::rules::{
     checked_join, ensure_parent_dirs, system_time_from_nanos, system_time_to_nanos, validate_relative_path,
 };
 use hoping_sync_core::store::{
-    ClientChangeInput, CommitOutcome, EntryRecord, IngestSpec, PlannedKind, PlannedOp, ServerStore,
+    ClientChangeInput, CommitOutcome, EntryRecord, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf, ServerStore,
     KIND_DELETED, KIND_DIR, KIND_FILE,
 };
 use hoping_sync_net::tls::{accept_tls, server_acceptor};
@@ -53,6 +53,7 @@ impl ServerRuntime {
             watcher_stops: std::sync::Mutex::new(HashMap::new()),
         });
         runtime.recover_pending_batches(None)?;
+        runtime.store().prune_file_blocks()?;
         let space_ids: Vec<i64> = runtime.store().list_spaces()?.into_iter().map(|s| s.id).collect();
         for id in space_ids {
             runtime.ensure_space_watcher(id);
@@ -394,21 +395,118 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
     Ok(())
 }
 
+const DELTA_MIN_SIZE: u64 = 4 * 1024 * 1024;
+
+fn parse_leaf_hashes(bytes: &[u8], size: u64) -> Result<Vec<Digest>, String> {
+    if !bytes.len().is_multiple_of(32) || bytes.len() / 32 != expected_leaves(size) as usize {
+        return Err("上传块哈希清单长度与文件大小不符".into());
+    }
+    bytes.chunks_exact(32).map(digest_from_slice).collect()
+}
+
+fn load_basis_blocks(runtime: &ServerRuntime, basis_path: &Path, size: u64, expected_hash: Digest) -> Result<Option<Vec<Digest>>, String> {
+    let cached_blocks = runtime.store().cached_block_hashes(expected_hash, size)?;
+    if let Some(cached) = cached_blocks {
+        if content_hash_from_leaves(size, &cached)? == expected_hash {
+            return Ok(Some(cached));
+        }
+    }
+    let mut file = File::open(basis_path).map_err(|err| err.to_string())?;
+    let before = file.metadata().map_err(|err| err.to_string())?;
+    if before.len() != size || !before.is_file() {
+        return Ok(None);
+    }
+    let before_mtime = system_time_to_nanos(before.modified().map_err(|err| err.to_string())?);
+    let mut leaves = Vec::with_capacity(expected_leaves(size) as usize);
+    let mut buf = vec![0u8; LEAF_SIZE as usize];
+    let mut left = size;
+    while left > 0 {
+        let want = left.min(LEAF_SIZE) as usize;
+        file.read_exact(&mut buf[..want]).map_err(|err| err.to_string())?;
+        leaves.push(leaf_hash(&buf[..want]));
+        left -= want as u64;
+    }
+    if size == 0 {
+        leaves.push(leaf_hash(&[]));
+    }
+    let after = file.metadata().map_err(|err| err.to_string())?;
+    let after_mtime = system_time_to_nanos(after.modified().map_err(|err| err.to_string())?);
+    if after.len() != size || after_mtime != before_mtime {
+        return Ok(None);
+    }
+    if content_hash_from_leaves(size, &leaves)? != expected_hash {
+        return Ok(None);
+    }
+    runtime.store().save_block_hashes(expected_hash, size, &leaves)?;
+    Ok(Some(leaves))
+}
+
+/// Copies selected block indices from one basis file handle to the sparse staging
+/// file, hashing the actual bytes written so prefilled DB leaf hashes can never
+/// diverge from staged content. Offsets are identical in basis and target files.
+fn verified_copy_leaves(
+    basis_path: &Path,
+    temp_path: &Path,
+    target_size: u64,
+    expected_leaves: &[Digest],
+    indices: &[u64],
+) -> Result<Vec<PrefillLeaf>, String> {
+    if indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut src = File::open(basis_path).map_err(|err| err.to_string())?;
+    let mut dst = OpenOptions::new().read(true).write(true).open(temp_path).map_err(|err| err.to_string())?;
+    dst.set_len(target_size).map_err(|err| err.to_string())?;
+    let mut records = Vec::with_capacity(indices.len());
+    let mut buf = vec![0u8; LEAF_SIZE as usize];
+    for &idx in indices {
+        let offset = idx * LEAF_SIZE;
+        let len = LEAF_SIZE.min(target_size.saturating_sub(offset));
+        if len == 0 {
+            continue;
+        }
+        src.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
+        src.read_exact(&mut buf[..len as usize]).map_err(|err| err.to_string())?;
+        let actual = leaf_hash(&buf[..len as usize]);
+        let expected = expected_leaves.get(idx as usize).copied();
+        if expected != Some(actual) {
+            return Err("基础文件在准备期间发生变化".into());
+        }
+        dst.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
+        dst.write_all(&buf[..len as usize]).map_err(|err| err.to_string())?;
+        records.push(PrefillLeaf { offset, len, hash: actual });
+    }
+    Ok(records)
+}
+
+fn flatten_ranges(ranges: Vec<(u64, u64)>) -> Vec<u64> {
+    let mut flat = Vec::with_capacity(ranges.len() * 2);
+    for (s, e) in ranges {
+        flat.push(s);
+        flat.push(e);
+    }
+    flat
+}
+
 fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, req: PrepareUploadsRequest) -> Result<PreparedUploads, String> {
     if req.items.len() > MAX_BATCH_OPS {
         return Err("单批准备上传文件数超过上限".into());
     }
     let staging = stage_dir(root)?;
-    let mut items = Vec::with_capacity(req.items.len());
-    for item in req.items {
+    let mut out: Vec<Option<PreparedItem>> = vec![None; req.items.len()];
+    let mut specs = Vec::new();
+    let mut spec_slots = Vec::new();
+
+    for (slot, item) in req.items.iter().enumerate() {
         validate_relative_path(&item.path)?;
         let hash = digest_from_slice(&item.content_hash)?;
         if item.transfer_id.is_empty() || item.transfer_id.len() > 128 || !item.transfer_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             return Err("transfer_id 格式非法".into());
         }
-        if let Some(live) = runtime.store().entry_at(space_id, &item.path)? {
+        let live_entry = runtime.store().entry_at(space_id, &item.path)?;
+        if let Some(live) = live_entry {
             if live.kind == KIND_FILE && live.size >= 0 && live.size as u64 == item.size && live.content_hash == Some(hash) {
-                items.push(PreparedItem { transfer_id: item.transfer_id, missing_ranges: Vec::new(), skip_upload: true });
+                out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: true });
                 continue;
             }
         }
@@ -419,24 +517,87 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
                 file.set_len(item.size).map_err(|err| err.to_string())?;
             }
         }
-        runtime.store().open_ingest(&IngestSpec {
+        specs.push(IngestSpec {
             transfer_id: item.transfer_id.clone(),
             space_id,
-            target_path: item.path,
+            target_path: item.path.clone(),
             expected_size: item.size,
             expected_hash: hash,
             mtime_ns: item.mtime_ns,
             temp_path: temp_path.to_string_lossy().into_owned(),
-        })?;
-        let missing = runtime.store().missing_ingest_ranges(&item.transfer_id)?;
-        let mut flat = Vec::with_capacity(missing.len() * 2);
-        for (s, e) in missing {
-            flat.push(s);
-            flat.push(e);
-        }
-        items.push(PreparedItem { transfer_id: item.transfer_id, missing_ranges: flat, skip_upload: false });
+        });
+        spec_slots.push(slot);
     }
-    Ok(PreparedUploads { items })
+
+    // Single transaction creates all ingest sessions instead of one per file.
+    runtime.store().open_ingest_batch(&specs)?;
+
+    for (&slot, spec) in spec_slots.iter().zip(&specs) {
+        let item = &req.items[slot];
+        let hash = spec.expected_hash;
+        let fresh = runtime.store().ingest_info(&item.transfer_id)?.is_some_and(|info| info.received_bytes == 0);
+
+        // 1) Whole-file cross-path dedup ("instant upload"): server already stores identical content elsewhere.
+        if item.size > 0 {
+            let other = runtime.store().find_live_file_by_hash(space_id, item.size, hash)?;
+            if let Some(other) = other {
+                if other.path != item.path {
+                    let basis_abs = checked_join(root, &other.path)?;
+                    if basis_abs.is_file() {
+                        let blocks = if !item.block_hashes.is_empty() {
+                            parse_leaf_hashes(&item.block_hashes, item.size).ok().filter(|l| content_hash_from_leaves(item.size, l).ok() == Some(hash))
+                        } else {
+                            load_basis_blocks(runtime, &basis_abs, item.size, hash)?
+                        };
+                        if let Some(leaves) = blocks {
+                            let all_indices: Vec<u64> = (0..expected_leaves(item.size)).collect();
+                            if let Ok(records) = verified_copy_leaves(&basis_abs, &PathBuf::from(&spec.temp_path), item.size, &leaves, &all_indices) {
+                                runtime.store().prefill_ingest_leaves(&item.transfer_id, &records)?;
+                                out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: false });
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Same-offset 1 MiB block delta for large files against current target file on server.
+        if fresh && item.size >= DELTA_MIN_SIZE && !item.block_hashes.is_empty() {
+            let new_leaves = parse_leaf_hashes(&item.block_hashes, item.size)?;
+            if content_hash_from_leaves(item.size, &new_leaves)? != hash {
+                return Err("块哈希清单与文件总摘要不一致".into());
+            }
+            let basis_entry = runtime.store().entry_at(space_id, &item.path)?;
+            if let Some(basis) = basis_entry {
+                if basis.kind == KIND_FILE && basis.size > 0 {
+                    if let Some(basis_hash) = basis.content_hash {
+                        let basis_abs = checked_join(root, &item.path)?;
+                        if basis_abs.is_file() {
+                            let basis_blocks = load_basis_blocks(runtime, &basis_abs, basis.size as u64, basis_hash)?;
+                            if let Some(basis_blocks) = basis_blocks {
+                                let shared = basis_blocks.len().min(new_leaves.len());
+                                let indices: Vec<u64> = (0..shared).filter(|&i| basis_blocks[i] == new_leaves[i]).map(|i| i as u64).collect();
+                                if !indices.is_empty() {
+                                    if let Ok(records) = verified_copy_leaves(&basis_abs, &PathBuf::from(&spec.temp_path), item.size, &new_leaves, &indices) {
+                                        runtime.store().prefill_ingest_leaves(&item.transfer_id, &records)?;
+                                        let missing = runtime.store().missing_ingest_ranges(&item.transfer_id)?;
+                                        out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: flatten_ranges(missing), skip_upload: false });
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let missing = runtime.store().missing_ingest_ranges(&item.transfer_id)?;
+        out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: flatten_ranges(missing), skip_upload: false });
+    }
+
+    Ok(PreparedUploads { items: out.into_iter().flatten().collect() })
 }
 
 async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, space_id: i64) -> Result<UploadsFinished, String> {

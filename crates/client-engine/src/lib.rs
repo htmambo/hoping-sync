@@ -1,7 +1,7 @@
 use hoping_sync_core::client_store::{
     BaseEntryUpdate, ClientStore, LocalEntryRecord, LocalOutboxOp,
 };
-use hoping_sync_core::hash::{digest_from_hex, digest_from_slice, hex_digest, ContentHasher, Digest};
+use hoping_sync_core::hash::{content_hash_from_leaves, digest_from_hex, digest_from_slice, hex_digest, leaf_hash, ContentHasher, Digest, LEAF_SIZE};
 use hoping_sync_core::rules::{
     ensure_parent_dirs, system_time_from_nanos, system_time_to_nanos, validate_relative_path, CompiledFilters, FilterRules,
 };
@@ -66,6 +66,7 @@ pub struct SyncReport {
     pub conflicts: usize,
     pub bytes_uploaded: u64,
     pub bytes_downloaded: u64,
+    pub reused_bytes: u64,
     pub last_server_rev: i64,
     pub messages: Vec<String>,
 }
@@ -284,6 +285,40 @@ impl ClientEngine {
         }
         Ok(preview)
     }
+}
+
+
+const CLIENT_DELTA_MIN_SIZE: u64 = 4 * 1024 * 1024;
+
+fn hash_file_leaves(path: &Path, size: u64) -> Result<Vec<Digest>, String> {
+    let mut file = File::open(path).map_err(|err| err.to_string())?;
+    let before = file.metadata().map_err(|err| err.to_string())?;
+    let before_mtime = system_time_to_nanos(before.modified().map_err(|err| err.to_string())?);
+    let mut leaves = Vec::new();
+    let mut buf = vec![0u8; LEAF_SIZE as usize];
+    let mut left = size;
+    while left > 0 {
+        let want = left.min(LEAF_SIZE) as usize;
+        file.read_exact(&mut buf[..want]).map_err(|err| err.to_string())?;
+        leaves.push(leaf_hash(&buf[..want]));
+        left -= want as u64;
+    }
+    if size == 0 {
+        leaves.push(leaf_hash(&[]));
+    }
+    let after = file.metadata().map_err(|err| err.to_string())?;
+    if after.len() != size || system_time_to_nanos(after.modified().map_err(|err| err.to_string())?) != before_mtime {
+        return Err(format!("文件在计算块哈希期间发生变化：{}", path.display()));
+    }
+    Ok(leaves)
+}
+
+fn pack_hashes(leaves: &[Digest]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(leaves.len() * 32);
+    for leaf in leaves {
+        out.extend_from_slice(leaf);
+    }
+    out
 }
 
 fn hash_file(path: &Path, size: u64) -> Result<Digest, String> {
@@ -864,13 +899,27 @@ fn run_round(
 
     let puts: Vec<&LocalOutboxOp> = outbox.iter().filter(|op| op.kind == "put").collect();
     if !puts.is_empty() {
-        let prep_items: Vec<PrepareItem> = puts.iter().map(|op| PrepareItem {
-            transfer_id: op.transfer_id.clone(),
-            path: op.path.clone(),
-            size: op.size,
-            mtime_ns: op.mtime_ns,
-            content_hash: op_digest_from_hex(&op.hash_hex).unwrap_or_default(),
-        }).collect();
+        let mut prep_items = Vec::with_capacity(puts.len());
+        for op in &puts {
+            let content_bytes = op_digest_from_hex(&op.hash_hex).unwrap_or_default();
+            let expected_hash = digest_from_slice(&content_bytes).unwrap_or_default();
+            let mut block_hashes = Vec::new();
+            if op.size >= CLIENT_DELTA_MIN_SIZE {
+                if let Ok(leaves) = hash_file_leaves(&root.join(&op.path), op.size) {
+                    if content_hash_from_leaves(op.size, &leaves).ok() == Some(expected_hash) {
+                        block_hashes = pack_hashes(&leaves);
+                    }
+                }
+            }
+            prep_items.push(PrepareItem {
+                transfer_id: op.transfer_id.clone(),
+                path: op.path.clone(),
+                size: op.size,
+                mtime_ns: op.mtime_ns,
+                content_hash: content_bytes,
+                block_hashes,
+            });
+        }
         send_req(&mut session.framed, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: prep_items }), rt)?;
         let prepared = match recv_res(&mut session.framed, rt)? {
             ServerPayload::PreparedUploads(p) => p,
@@ -879,8 +928,16 @@ fn run_round(
         let mut finish_ids = Vec::new();
         for item in prepared.items {
             if item.skip_upload {
+                if let Some(op) = puts.iter().find(|op| op.transfer_id == item.transfer_id) {
+                    report.reused_bytes += op.size;
+                }
                 skip_upload_ids.insert(item.transfer_id.clone());
                 continue;
+            }
+            let mut needed: u64 = item.missing_ranges.chunks_exact(2).map(|p| p[1].saturating_sub(p[0])).sum();
+            if let Some(op) = puts.iter().find(|op| op.transfer_id == item.transfer_id) {
+                needed = needed.min(op.size);
+                report.reused_bytes += op.size - needed;
             }
             finish_ids.push(item.transfer_id.clone());
             if item.missing_ranges.is_empty() {

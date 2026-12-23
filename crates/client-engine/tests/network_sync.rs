@@ -437,3 +437,67 @@ async fn external_smb_changes_push_via_long_poll_to_online_client() {
     let _ = client.sync_once().await;
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_file_block_delta_and_cross_path_instant_upload() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("pc-a");
+    let mut client = make_client(&temp, "pc-a", &server, &token);
+    let root = temp.path().join("pc-a-root");
+
+    let leaf_count = 20u64;
+    let total = leaf_count * LEAF_SIZE;
+    let mut data = vec![0u8; total as usize];
+    for i in 0..leaf_count {
+        let start = (i * LEAF_SIZE) as usize;
+        let byte = (i * 37 % 240 + 5) as u8;
+        for b in &mut data[start..start + LEAF_SIZE as usize] {
+            *b = byte;
+        }
+    }
+    let big_path = root.join("big.bin");
+    fs::write(&big_path, &data).unwrap();
+
+    let first = client.sync_once().await.unwrap();
+    assert_eq!(first.uploaded_files, 1);
+    assert_eq!(first.bytes_uploaded, total, "initial upload without basis sends all bytes");
+    assert_eq!(first.reused_bytes, 0);
+
+    // Modify exactly two 1 MiB leaves on client A.
+    let l2 = (2 * LEAF_SIZE) as usize;
+    let l10 = (10 * LEAF_SIZE) as usize;
+    for b in &mut data[l2..l2 + LEAF_SIZE as usize] { *b = 231; }
+    for b in &mut data[l10..l10 + LEAF_SIZE as usize] { *b = 217; }
+    fs::write(&big_path, &data).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(10);
+    fs::File::open(&big_path).unwrap().set_times(std::fs::FileTimes::new().set_modified(later)).unwrap();
+
+    let delta = client.sync_once().await.unwrap();
+    assert_eq!(delta.uploaded_files, 1, "{delta:?}");
+    assert_eq!(delta.bytes_uploaded, 2 * LEAF_SIZE, "only two changed 1 MiB blocks should cross network: {delta:?}");
+    assert_eq!(delta.reused_bytes, total - 2 * LEAF_SIZE);
+    assert_eq!(fs::read(server.sync_root.join("big.bin")).unwrap(), data, "server file must have verified merged blocks");
+
+    // Put identical content at another path: whole-file dedup ("instant upload") sends zero network bytes.
+    fs::create_dir_all(root.join("copies")).unwrap();
+    fs::write(root.join("copies/big-copy.bin"), &data).unwrap();
+    let instant = client.sync_once().await.unwrap();
+    assert_eq!(instant.uploaded_files, 1, "{instant:?}");
+    assert_eq!(instant.bytes_uploaded, 0, "identical content already on server must need zero network bytes: {instant:?}");
+    assert_eq!(instant.reused_bytes, total);
+    assert_eq!(fs::read(server.sync_root.join("copies/big-copy.bin")).unwrap(), data);
+
+    // Same content at another path on second client also instant-uploads with zero network bytes.
+    let token_b = server.issue_token("pc-b");
+    let mut b = make_client(&temp, "pc-b", &server, &token_b);
+    b.sync_once().await.unwrap();
+    let b_root = temp.path().join("pc-b-root");
+    fs::create_dir_all(b_root.join("copy2")).unwrap();
+    fs::write(b_root.join("copy2/from-b.bin"), &data).unwrap();
+    let cross_client = b.sync_once().await.unwrap();
+    assert_eq!(cross_client.bytes_uploaded, 0, "{cross_client:?}");
+    assert_eq!(fs::read(server.sync_root.join("copy2/from-b.bin")).unwrap(), data);
+
+    server.stop().await;
+}

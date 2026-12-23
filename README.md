@@ -9,6 +9,7 @@
 - **项目 / 仓库**：`hoping-sync`。桌面应用 Tauri `identifier` 仍为 `local.hoping.sync`，已有任务数据库和窗口状态目录不变。
 - **客户端**：`hoping-sync-client`。默认构建 Tauri 桌面版（二进制 `target/debug/hoping-sync-client`）；加 `--no-default-features` 构建不含 WebKit/Tauri 的无头客户端（同样名为 `hoping-sync-client`）。支持 `init`、`status`、`protocol-version` 以及新网络引擎的 `sync-once` / `run` 子命令（桌面 GUI 二进制带这些子命令时也会直接走无头执行不弹窗）。协议规范与实现进度见 [服务端同步协议](docs/SERVER_PROTOCOL.md)。
 - **服务端**：`hoping-sync-server`（`crates/server`）。支持 `init`、`space add/list`、`client invite/revoke`、`serve`、`status` 和 `protocol-version`，实现 TLS 1.3 加密同步、令牌授权、原子落盘、上传断点续传、冲突保留与删除回收、服务端目录外部修改监听（SMB/直写自动同步给在线客户端）与长轮询即时推送。
+- **高速性能优化**：大文件（≥4 MiB）按 1 MiB 叶块做同偏移差分，未变化块由服务端本地校验复制到稀疏暂存，客户端只传变化字节区间（支持断点续传叠加）；相同内容换路径或跨客户端上传直接由服务端本地复用实现“秒传”（0 网络字节）；小文件批量上传会话在单事务创建。任务摘要显示「本地复用省传」字节数。
 - **共享库**：`hoping-sync-proto`（协议帧与消息）、`hoping-sync-core`（BLAKE3 哈希、区间续传、路径与合并规则、SQLite 存储）、`hoping-sync-net`（帧流传输）。
 - 桌面端已接入“服务器同步”标签页：导入注册文件、选择本机目录后保存任务，先做**只读预览**（核对上传/下载/保留两份数量，不改动两端文件），再确认手动或自动同步；支持暂停、启动、立即同步一次、修改配置与移除。
 - 旧 NAS 双向任务卡片（非运行/已暂停状态）提供「迁移到服务器」入口：填写新任务并保存后，旧任务在单事务内自动暂停且**原 `baseline` 原样保留**，任务记录保存在 `server_migrations`；新任务卡片可随时「回退迁移」，移除或回退都会恢复旧任务为暂停状态供重新核对，绝不同时让两套引擎写同一目录。

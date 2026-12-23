@@ -125,7 +125,20 @@
 
 
 
-## 10. 当前分支实现进度与后续里程碑
+## 10. 块级差分与整文件秒传（已实现）
+
+在不改变文件 `content_hash`（固定 1 MiB 叶哈希列表外层 BLAKE3）规范的前提下，上传准备阶段支持服务端本地块复用：
+
+- **`PrepareItem.block_hashes`**（tag 6）：客户端对 ≥ 4 MiB 的上传文件发送按 1 MiB 切分的叶 BLAKE3 哈希（每叶 32 字节紧凑拼接）。服务端校验数量等于 `expected_leaves(size)` 且叶列表外层哈希等于 `content_hash`。
+- **批量建会话**：服务端 `PrepareUploads` 用 `open_ingest_batch` 在**单个 SQLite 事务**里创建/核对本批所有 `ingest_sessions`（替代原先每文件一个事务），小文件大批量上传时消除大量 SQLite 事务开销。
+- **跨路径 / 跨客户端整文件秒传**：若 `entries` 中已有同 `size` 且同 `content_hash` 的其他活文件，服务端从该基准文件**同一个打开的文件句柄**逐叶读取字节、在内存计算 `leaf_hash` 并核对与期望叶哈希一致后才写入稀疏暂存文件（`verified_copy_leaves`），再一次性写入 `ingest_chunks` 与 `ingest_ranges`。客户端收到的 `missing_ranges` 为空，**网络传输 0 字节**即完成 `FinishUploads` 与原子落盘。
+- **大文件固定叶块差分**：当客户端发送了 `block_hashes` 且目标路径在服务端已有旧版本文件时，服务端把旧文件的 1 MiB 叶哈希缓存在 `file_blocks` 表（以基准文件 `content_hash` 为键，首次读取时校验基准文件在读取前后 `size/mtime_ns` 不变且总哈希与索引一致；服务端启动时清理 `file_blocks` 孤儿缓存）。比较新旧叶哈希找出相同下标的未变块，通过 `verified_copy_leaves` 按同一基准句柄读取并经内存逐叶验哈希后写入稀疏暂存（未变区间在 `ingest_ranges` 与 `ingest_chunks` 记录），客户端只收到变化块的 `missing_ranges` 并仅上传这些字节。
+  - **自写哈希不信任缓存**：预填进数据库的叶哈希一律来自写入暂存文件时实际校验过的内存字节哈希，绝不直接采用客户端或缓存声称的哈希；`FinishUploads` 再由已验证叶哈希集合计算 `content_hash` 核对，零额外整文件回读。
+  - **与断点续传互斥且可组合**：`prefill_ingest_leaves` 仅允许写入尚未有任何区间记录的全新会话（否则报错拒绝覆盖）；预填完成后基准块已记入 `ingest_ranges`，后续中断重连的 `PrepareUploads` 即使跳过再次预填，缺失区间仍只包含尚未上传的变化块。任何基准文件变动/复制异常都会在不写入预填记录的前提下自动退回整文件/区间常规上传。
+  - 当前差分基于固定 1 MiB 偏移叶块（对同偏移未变内容收益最大）；跨块位移敏感的可变长内容定义分块（FastCDC）列为后续增强。
+- **复用指标**：`SyncReport.reused_bytes` 表示本轮通过 `skip_upload`、跨路径秒传或块级差分而免除了网络传输的字节数；桌面任务卡片摘要显示「本地复用省传 N 字节」。
+
+## 11. 当前分支实现进度与后续里程碑
 
 已完成并验证：
 
@@ -143,4 +156,4 @@
 - 新建或迁移任务首次必须只读预览（`ClientEngine::preview_migration`：仅 `GetSnapshot` + 本地扫描，不调用 `PrepareUploads`、不写暂存、不改本地文件）。预览中同名不同内容记为“冲突保留两份”，与首次同步时 `base_kind=0` 触发服务端冲突副本规则一致。
 - 迁移不删除旧 `tasks` 行也不改写 `baseline` 列：单事务将旧任务 `enabled=0` 且 `job.sync_mode="paused"`，记录 `server_migrations.prev_message` 后刷新旧内存任务。回退发送停止信号后删除高速任务行并恢复旧任务为暂停态（旧任务原配置完整保留）。旧任务和高速任务共享 `tasks.sqlite3`（开启 WAL 和 `busy_timeout`），旧调度 `tick` 与高速任务工作线程互斥隔离。
 
-尚未实现（后续里程碑）：mTLS 证书认证替换令牌、QUIC 与 TCP 端口自适应多路复用、多客户端数据流并行下载（当前单连接内文件顺序流式下发）、本地客户端文件系统事件触发即时上报（当前本地变更最迟在一个长轮询挂起上限内上报）、FastCDC 块级差分与 CAS 秒传、小文件聚合压缩、failpoint 断电级故障注入矩阵。旧 GUI 既有 rsync 任务仍走旧引擎，需经显式迁移切换。
+尚未实现（后续里程碑）：mTLS 证书认证替换令牌、QUIC 与 TCP 端口自适应多路复用、多客户端数据流并行下载（当前单连接内文件顺序流式下发）、本地客户端文件系统事件触发即时上报（当前本地变更最迟在一个长轮询挂起上限内上报）、可变长 FastCDC 分块（当前为固定 1 MiB 偏移叶块差分）、跨客户端即时并行下载加速、小文件聚合压缩、failpoint 断电级故障注入矩阵。旧 GUI 既有 rsync 任务仍走旧引擎，需经显式迁移切换。

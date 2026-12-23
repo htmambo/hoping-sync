@@ -256,6 +256,9 @@ pub struct PrepareItem {
     pub mtime_ns: i64,
     #[prost(bytes = "vec", tag = "5")]
     pub content_hash: Vec<u8>,
+    /// Packed 32-byte BLAKE3 hashes of each 1 MiB leaf; enables block delta for large files.
+    #[prost(bytes = "vec", tag = "6")]
+    pub block_hashes: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
