@@ -1527,7 +1527,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hoping-sync-client"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "hoping-sync-client-engine",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "hoping-sync-client-engine"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "blake3",
  "hoping-sync-core",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "hoping-sync-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "blake3",
  "glob",
@@ -1581,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "hoping-sync-net"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "hoping-sync-proto",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "hoping-sync-proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "prost",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "hoping-sync-server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "blake3",
  "clap",

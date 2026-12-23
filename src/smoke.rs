@@ -85,10 +85,30 @@ pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
         let delete_path = srv_local.join("from-server.txt");
         let server_file = srv_root.join("from-server.txt");
         let requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seed_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seed_root = srv_local.clone();
         std::thread::spawn(move || {
             let mut removed_for_delete_test = false;
-            for _attempt in 0..200 {
+            let mut seeded = false;
+            for _attempt in 0..400 {
                 std::thread::sleep(Duration::from_millis(100));
+                let seed_flag = std::sync::Arc::clone(&seed_requested);
+                view.eval_with_callback("document.body.dataset.smokeSeedReady || ''", move |value| {
+                    if value.contains("1") {
+                        seed_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }).unwrap();
+                if seed_requested.load(std::sync::atomic::Ordering::Relaxed) && !seeded {
+                    for i in 0..24 {
+                        fs::write(seed_root.join(format!("batch-{i}.txt")), b"x").unwrap();
+                    }
+                    let long_dir = format!("nested-{}-{}", "a".repeat(60), "b".repeat(60));
+                    let long_name = format!("{}.txt", "长文件名".repeat(16));
+                    fs::create_dir_all(seed_root.join(&long_dir)).unwrap();
+                    fs::write(seed_root.join(&long_dir).join(&long_name), b"deep").unwrap();
+                    seeded = true;
+                    view.eval("document.body.dataset.smokeSeeded = '1'").unwrap();
+                }
                 let flag = std::sync::Arc::clone(&requested);
                 view.eval_with_callback("document.body.dataset.smokeDeleteReady || ''", move |value| {
                     if value.contains("1") {

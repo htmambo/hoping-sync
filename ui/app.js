@@ -3,6 +3,8 @@ const byId = id => document.getElementById(id);
 let busy = false;
 let srvEditingId = null;
 let lastSrvSerialized = '';
+const recentViewState = new Map();
+const RECENT_PAGE_SIZE = 20;
 
 function describe(bytes) {
   const index = Math.min(4, Math.floor(Math.log(Math.max(bytes, 1)) / Math.log(1024)));
@@ -206,21 +208,89 @@ function formatRecentTime(sec) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function recentCommitText(item) {
-  const parts = [];
-  const time = formatRecentTime(item.time);
-  if (time) parts.push(time);
-  if (Number(item.rev) > 0) parts.push(`rev ${item.rev}`);
-  if (item.source) parts.push(item.source);
-  return parts.join(' · ');
+function recentAction(item) {
+  if (item.direction === 'del_up') return { text: '删除 ↑', cls: 'del', title: '本机删除已同步到服务器' };
+  if (item.direction === 'del_down') return { text: '删除 ↓', cls: 'del', title: '远端删除已在本机生效，本地副本移入回收目录' };
+  if (item.direction === 'down') return { text: '下载 ↓', cls: 'down', title: '从服务器下载' };
+  return { text: '上传 ↑', cls: 'up', title: '上传到服务器' };
 }
 
-function srvRecentMeta(item) {
-  const size = describe(Number(item.size) || 0);
-  if (item.direction === 'del_up') return { text: `${size} · 删除↑`, cls: 'del', title: '本机删除已同步到服务器' };
-  if (item.direction === 'del_down') return { text: `${size} · 删除↓`, cls: 'del', title: '远端删除已在本机生效，本地副本移入回收目录' };
-  if (item.direction === 'down') return { text: `${size} ↓`, cls: 'down', title: '从服务器下载' };
-  return { text: `${size} ↑`, cls: 'up', title: '上传到服务器' };
+function buildRecentBox(task, view) {
+  const all = Array.isArray(task.recent_files) ? task.recent_files : [];
+  const box = document.createElement('div');
+  box.className = 'srvRecent';
+  const table = document.createElement('table');
+  table.className = 'srvRecentTable';
+  const thead = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  for (const [label, cls] of [['文件路径', 'rtPath'], ['时间', 'rtTime'], ['版本', 'rtRev'], ['来源', 'rtSource'], ['大小', 'rtSize'], ['操作', 'rtActHead']]) {
+    const th = node('th', label);
+    th.className = cls;
+    th.scope = 'col';
+    headRow.append(th);
+  }
+  thead.append(headRow);
+  const tbody = document.createElement('tbody');
+
+  const renderRows = () => {
+    const slice = all.slice(0, view.count);
+    const rows = slice.map(item => {
+      const tr = document.createElement('tr');
+      const nameTd = node('td', item.name);
+      nameTd.className = 'rtPath';
+      const timeText = formatRecentTime(item.time);
+      const revText = Number(item.rev) > 0 ? `rev ${item.rev}` : '—';
+      nameTd.title = `${item.name}\n时间：${timeText || '—'} · 版本：${revText} · 来源：${item.source || '—'}`;
+      const action = recentAction(item);
+      const actTd = node('td', action.text);
+      actTd.className = `rtAct ${action.cls}`;
+      actTd.title = action.title;
+      const sizeTd = node('td', describe(Number(item.size) || 0));
+      sizeTd.className = 'rtSize';
+      tr.append(nameTd, node('td', timeText || '—'), node('td', revText), node('td', item.source || '—'), sizeTd, actTd);
+      return tr;
+    });
+    if (slice.length < all.length) {
+      const moreRow = document.createElement('tr');
+      moreRow.className = 'srvRecentMore';
+      const td = node('td', `向下滚动加载更多（已加载 ${slice.length} / ${all.length} 条）`);
+      td.colSpan = 6;
+      moreRow.append(td);
+      rows.push(moreRow);
+    }
+    tbody.replaceChildren(...rows);
+  };
+
+  renderRows();
+  table.append(thead, tbody);
+  box.append(table);
+  let loadingMore = false;
+  box.addEventListener('scroll', () => {
+    view.scrollTop = box.scrollTop;
+    view.scrollLeft = box.scrollLeft;
+    if (!loadingMore && view.count < all.length && box.scrollTop + box.clientHeight >= box.scrollHeight - 48) {
+      loadingMore = true;
+      view.count = Math.min(all.length, view.count + RECENT_PAGE_SIZE);
+      const top = box.scrollTop;
+      const left = box.scrollLeft;
+      renderRows();
+      box.scrollTop = top;
+      box.scrollLeft = left;
+      loadingMore = false;
+    }
+  }, { passive: true });
+  requestAnimationFrame(() => {
+    box.scrollTop = view.scrollTop;
+    box.scrollLeft = view.scrollLeft;
+  });
+  return box;
+}
+
+function recentViewFor(id) {
+  if (!recentViewState.has(id)) {
+    recentViewState.set(id, { count: RECENT_PAGE_SIZE, scrollTop: 0, scrollLeft: 0 });
+  }
+  return recentViewState.get(id);
 }
 
 function srvRow(task) {
@@ -234,32 +304,8 @@ function srvRow(task) {
     node('p', `${new Date(task.updated * 1000).toLocaleString()} · ${task.message}`),
   );
   if (task.summary) row.append(node('strong', task.summary));
-  const recent = Array.isArray(task.recent_files) ? task.recent_files.slice(0, 20) : [];
-  if (recent.length) {
-    const box = document.createElement('div');
-    box.className = 'srvRecent';
-    for (const item of recent) {
-      const line = document.createElement('div');
-      line.className = 'srvRecentItem';
-      const commitText = recentCommitText(item);
-      const name = node('span', item.name);
-      name.className = 'srvRecentName';
-      name.title = commitText ? `${item.name}\n${commitText}` : item.name;
-      const display = srvRecentMeta(item);
-      const meta = node('span', display.text);
-      meta.className = `srvRecentMeta ${display.cls}`;
-      meta.title = display.title;
-      line.append(name);
-      if (commitText) {
-        const commit = node('span', commitText);
-        commit.className = 'srvRecentCommit';
-        line.append(commit);
-      }
-      line.append(meta);
-      box.append(line);
-    }
-    row.append(box);
-  }
+  const recent = Array.isArray(task.recent_files) ? task.recent_files : [];
+  if (recent.length) row.append(buildRecentBox(task, recentViewFor(task.id)));
   if (task.preview) {
     const box = document.createElement('div');
     box.className = 'srvPreview';
@@ -324,6 +370,8 @@ async function refreshServerTasks() {
     const tasks = await invoke('list_server_tasks');
     const serialized = JSON.stringify(tasks);
     if (serialized !== lastSrvSerialized) {
+      const ids = new Set(tasks.map(task => task.id));
+      for (const id of recentViewState.keys()) if (!ids.has(id)) recentViewState.delete(id);
       byId('serverTasks').replaceChildren(...tasks.map(srvRow));
       byId('srvCount').textContent = `${tasks.length} 项 · 自动运行 ${tasks.filter(t => t.auto_running).length}`;
       lastSrvSerialized = serialized;
@@ -345,4 +393,7 @@ setInterval(() => { if (!byId('settings').disabled) refreshServerTasks(); }, 900
 
 closeTaskForm();
 setupTheme();
+invoke('app_version').then(version => {
+  byId('appDesc').textContent = `自研内置引擎 · 跨设备文件同步 · v${version}`;
+}).catch(() => {});
 refreshServerTasks();

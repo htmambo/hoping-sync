@@ -16,7 +16,7 @@
         <path stroke="white" d="M107 54 Q64 126 23 68 M44 68 H23 V89"/>
       </g>
     </svg>
-    <div><h1>多端同步</h1><small>自研内置引擎 · 跨设备文件同步</small></div>
+    <div><h1>多端同步</h1><small id="appDesc">自研内置引擎 · 跨设备文件同步</small></div>
     <span class="badge">关闭窗口后驻留托盘</span>
     <label>配色
       <select id="theme">
@@ -53,7 +53,7 @@
       </fieldset>
     </form>
     <section id="serverTaskPanel">
-      <div class="heading"><h2>双向同步任务</h2><strong id="srvCount"></strong><small>最近 20 条记录 · 含大小方向、同步时间、服务端版本与来源</small><button type="button" id="newTaskBtn" class="primary">新建任务</button></div>
+      <div class="heading"><h2>双向同步任务</h2><strong id="srvCount"></strong><small>表格化最近记录 · 默认加载 20 条、下拉可继续加载更多 · 支持横向滚动</small><button type="button" id="newTaskBtn" class="primary">新建任务</button></div>
       <div id="serverTasks"></div>
     </section>
     <footer><p id="status" role="status">数据安全提示：当前引擎覆盖文件不保留历史版本，删除回收目录请定期清理；重要数据请另做独立备份。</p></footer>

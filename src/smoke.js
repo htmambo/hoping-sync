@@ -23,6 +23,10 @@ void (async () => {
     throw new Error('配色切换失败');
   }
 
+  const version = await window.__TAURI__.core.invoke('app_version');
+  await until('功能描述后显示版本号', () => element('appDesc').textContent.includes(`v${version}`));
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('客户端版本号格式异常：' + version);
+
   element('newTaskBtn').click();
   if (element('job').hidden || !element('newTaskBtn').hidden) throw new Error('点击新建任务后表单未展开');
   element('srvName').value = '双向自测';
@@ -60,6 +64,36 @@ void (async () => {
 
   await window.__TAURI__.core.invoke('server_task_action', { id: task.id, action: 'pause' });
   await until('暂停后手动按钮出现', () => action('srv-once'));
+
+  document.body.dataset.smokeSeedReady = '1';
+  await until('批量文件已播种', () => document.body.dataset.smokeSeeded === '1');
+  delete document.body.dataset.smokeSeedReady;
+  action('srv-once').click();
+  let bulkSynced = false;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const list = await window.__TAURI__.core.invoke('list_server_tasks');
+    const current = list.find(item => item.id === task.id);
+    if (current && !current.busy && current.recent_files.length >= 25) { bulkSynced = true; break; }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  if (!bulkSynced) throw new Error('批量 25 条同步记录未生成');
+  await until('默认只加载前 20 条', () => {
+    const b = element('serverTasks').querySelector('.srvRecent');
+    return b && b.querySelectorAll('tbody tr:not(.srvRecentMore)').length === 20 && b.querySelector('.srvRecentMore');
+  });
+  const scrollBox = element('serverTasks').querySelector('.srvRecent');
+  scrollBox.scrollTop = scrollBox.scrollHeight;
+  scrollBox.dispatchEvent(new Event('scroll'));
+  await until('上下滚动加载更多记录', () => element('serverTasks').querySelectorAll('.srvRecent tbody tr:not(.srvRecentMore)').length >= 25);
+  await until('长路径触发表格横向滚动', () => {
+    const b = element('serverTasks').querySelector('.srvRecent');
+    return b && b.scrollWidth > b.clientWidth;
+  });
+  const wideBox = element('serverTasks').querySelector('.srvRecent');
+  wideBox.scrollLeft = wideBox.scrollWidth;
+  wideBox.dispatchEvent(new Event('scroll'));
+  await until('横向滚动位置生效', () => element('serverTasks').querySelector('.srvRecent').scrollLeft > 0);
+
   document.body.dataset.smokeDeleteReady = '1';
   await until('本机测试文件删除', () => document.body.dataset.smokeFileDeleted === '1');
   delete document.body.dataset.smokeDeleteReady;
@@ -69,7 +103,11 @@ void (async () => {
     const list = await window.__TAURI__.core.invoke('list_server_tasks');
     const current = list.find(item => item.id === task.id);
     const del = current && current.recent_files.find(f => f.direction === 'del_up' && f.rev > 0 && f.time > 0 && f.source);
-    if (del && element('serverTasks').textContent.includes('删除↑') && element('serverTasks').querySelector('.srvRecentCommit')) break;
+    const table = element('serverTasks').querySelector('.srvRecentTable');
+    if (del && table && table.querySelectorAll('thead th').length === 6 && table.querySelector('tbody tr .rtAct.del') && table.querySelectorAll('tbody tr:first-child td').length === 6) {
+      const box = element('serverTasks').querySelector('.srvRecent');
+      if (box && getComputedStyle(box).overflowX === 'auto') break;
+    }
     await new Promise(resolve => setTimeout(resolve, 100));
     if (attempt === 99) throw new Error('未在最近记录中看到本机删除：' + element('serverTasks').textContent);
   }

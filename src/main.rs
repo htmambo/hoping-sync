@@ -41,6 +41,11 @@ mod gui {
     }
 
     #[tauri::command]
+    fn app_version() -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    #[tauri::command]
     async fn sync_log(state: State<'_, Mutex<AppState>>) -> Result<Vec<LogEntry>, String> {
         state.lock().map_err(|_| "日志锁冲突")?.logs()
     }
@@ -215,6 +220,7 @@ mod gui {
             .invoke_handler(tauri::generate_handler![
                 folder,
                 set_theme,
+                app_version,
                 sync_log,
                 list_server_tasks,
                 save_server_task,

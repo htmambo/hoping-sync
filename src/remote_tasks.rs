@@ -122,7 +122,7 @@ fn summarize(r: &SyncReport) -> String {
     text
 }
 
-const RECENT_FILES_LIMIT: usize = 20;
+const RECENT_FILES_LIMIT: usize = 100;
 
 fn merge_recent_files(existing: &mut Vec<RecentSyncItem>, report: &SyncReport) {
     if report.items.is_empty() {
@@ -705,7 +705,15 @@ impl RemoteTasks {
                     let _ = stop.send(true);
                 }
             }
-            entry.status.enabled = false;
+        }
+        for entry in self.items.values_mut() {
+            if let Some(handle) = entry.handle.take() {
+                let _ = handle.join.join();
+            }
+            entry.status.busy = false;
+            if !entry.status.enabled && entry.status.message == "正在停止…" {
+                entry.status.message = "已暂停".into();
+            }
         }
         let ids: Vec<i64> = self.items.keys().copied().collect();
         for id in ids {
@@ -913,6 +921,50 @@ mod tests {
         assert_eq!(existing.len(), RECENT_FILES_LIMIT);
         assert_eq!(existing[0].name, format!("f{}.dat", RECENT_FILES_LIMIT + 1));
         assert_eq!(existing[RECENT_FILES_LIMIT - 1].name, "f2.dat");
+    }
+
+    #[test]
+    fn auto_enabled_and_paused_states_restore_across_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = start_server(temp.path());
+        let bundle = server.write_bundle(temp.path());
+        let local = temp.path().join("local-restore");
+        fs::create_dir_all(&local).unwrap();
+        let data = temp.path().join("app-data-restore");
+        let id;
+
+        {
+            let mut mgr = RemoteTasks::open(data.clone()).unwrap();
+            id = mgr.save(None, input("自动恢复", &bundle, &local)).unwrap();
+            mgr.action(id, "preview").unwrap();
+            wait_until("restore previewed", || mgr.list().unwrap().iter().any(|s| s.id == id && s.previewed));
+            mgr.action(id, "confirm").unwrap();
+            wait_until("auto running before quit", || {
+                mgr.list().unwrap().into_iter().find(|s| s.id == id).is_some_and(|s| s.initialized && s.auto_running)
+            });
+            mgr.shutdown();
+            let enabled: i64 = mgr.db.query_row("SELECT enabled FROM server_tasks WHERE id=?1", [id], |r| r.get(0)).unwrap();
+            assert_eq!(enabled, 1, "app shutdown must not persist enabled=false for auto tasks");
+        }
+
+        {
+            let mut mgr = RemoteTasks::open(data.clone()).unwrap();
+            let st = mgr.list().unwrap().into_iter().find(|s| s.id == id).unwrap();
+            assert!(st.enabled && st.auto_running, "auto-enabled task must resume after app restart: {st:?}");
+            mgr.action(id, "pause").unwrap();
+            wait_until("paused by user before quit", || {
+                mgr.list().unwrap().into_iter().find(|s| s.id == id).is_some_and(|s| !s.enabled && !s.auto_running && !s.busy)
+            });
+            mgr.shutdown();
+        }
+
+        {
+            let mut mgr = RemoteTasks::open(data.clone()).unwrap();
+            let st = mgr.list().unwrap().into_iter().find(|s| s.id == id).unwrap();
+            assert!(!st.enabled && !st.auto_running, "user-paused task must stay paused after restart: {st:?}");
+            mgr.shutdown();
+        }
+        drop(server);
     }
 
     #[test]

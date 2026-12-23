@@ -23,7 +23,7 @@
 
 ## 2. 协议版本与能力协商
 
-- 协议版本为 `PROTOCOL_MAJOR = 1`、`PROTOCOL_MINOR = 0`，与 Cargo 包版本（`0.6.0`）解耦。
+- 协议版本为 `PROTOCOL_MAJOR = 1`、`PROTOCOL_MINOR = 0`，与 Cargo 包版本（`0.7.0`）解耦。
 - 客户端在 `Hello` 中发送 `min_major`、`max_major`、`max_minor`、`capabilities` 以及期望的 `space_name`、`last_server_rev`、`filter_version`、`device_name`、`client_id`、`auth_token`。服务端回 `Welcome { major, minor, space_id, head_rev, filter_version, max_frame, capabilities, root_identity, filter_json, client_id }`。
 - 版本区间协商取双方主版本交集的最高 `major`（低于任一方 `min_major` 则拒绝，报 `VersionIncompatible`），次版本取 `min(client.max_minor, server.max_minor)`。
 - `crates/proto` 预留了能力位常量 `CAP_QUIC = 1<<0`、`CAP_ZSTD_SMALL = 1<<1`、`CAP_FASTCDC = 1<<2`、`CAP_CAS = 1<<3`，但**当前握手双方实际发送的 `capabilities` 均为 `0`**，线上没有按位切换传输格式；这些位仅作未来兼容位预留。同一 `protocol_major` 内新增字段应使用新 tag 的默认值/可选字段保持向后解码。
@@ -196,7 +196,8 @@
 - 首次创建或修改本机目录后，任务 `initialized = false`，必须先执行只读预览：调用 `ClientEngine::preview_migration`（只连接 `Hello` + `GetSnapshot` + 本地扫描，不调用 `PrepareUploads`、不写暂存、不修改任何本地或服务端文件）。预览把两端同名不同内容计为“冲突保留两份”，与首次同步 `base_kind = 0` 触发服务端冲突副本规则一致。确认预览后执行首次同步，成功才把 `initialized` 置 `true` 并开启自动循环。预览样本明细最多 200 条，统计数量覆盖全部路径。
 - 本机目录不能与任何其他已保存双向任务的本机目录相同或互相包含；保存时拒绝文件系统根目录。普通「移除任务」只删除 `server_tasks` 行与本机索引目录，不修改两端同步文件。
 - **文件事件明细与删除计数**：`SyncReport.items` 记录 `up`（上传提交成功）、`down`（下载完成）、`del_up`（本机删除返回 `outcome="deleted"`）与 `del_down`（远端删除在本机生效）。每项 `SyncFileItem` 含 `path`、`size`、`direction` 以及 `rev`（对应 `entry_rev` 或删除事件 `rev` / 快照版本）和 `source`（来源标签：本机设备名、`其他设备`、`服务端`、`服务端外部写入`、`服务端恢复`、`冲突副本`、`服务端快照`）。`report.deleted_files` 统计 `del_up` 与 `del_down` 总数，摘要标签为「删除 N」；`protect` 拒绝删除后 `pull_server` 拉回文件计为下载。服务端批次响应中的 `events` 可能包含本批次刚写入的事件，客户端事件循环先推进连续游标 `cursor`，再对 `event.origin_client == session.server_client_id`（取 `Welcome.client_id`，即服务端令牌身份）的事件跳过重复处理，避免同一删除被 ack 与事件计两次。
-- **最近记录与同步日志**：`merge_recent_files` 把每轮 `report.items` 逆序后并入 `recent_files` 头部（记录写入时间 `time` 及透传 `rev`、`source`，三个新字段均有 `#[serde(default)]` 兼容旧库 JSON），截断保留最新 20 条（`RECENT_FILES_LIMIT = 20`），空闲轮不动它；前端最多渲染 20 条并在列表容器内滚动。`report.deleted_files` 参与 `non_idle` 判断，因此纯删除轮会更新卡片摘要并写入 `sync_log`（标签 `双向同步 · <任务名>`）。`insert_log` 把 `report.messages`（含删除与冲突路径，每轮前 50 条）附加到摘要后，按字符边界截断到 1024 字节。`sync_log` 由触发器保留最近 200 条。
+- **最近记录与同步日志**：`merge_recent_files` 把每轮 `report.items` 逆序后并入 `recent_files` 头部（记录写入时间 `time` 及透传 `rev`、`source`，三个字段均有 `#[serde(default)]` 兼容旧库 JSON），截断保留最新 100 条（`RECENT_FILES_LIMIT = 100`），空闲轮不动它。前端按 `recentViewState`（每个任务记录 `count`/`scrollTop`/`scrollLeft`）用原生 `<table class="srvRecentTable">` 渲染 6 列（文件路径、时间、版本、来源、大小、操作），表头 `position: sticky` 吸顶；默认 `count = 20`，滚动接近底部（距底 48px 内）时 `count` 每次加 20 直到不超过已保存条数。单元格 `white-space: nowrap` 不做省略截断，容器 `overflow: auto` 同时支持纵向与横向滚动；轮询重建 DOM 后用 `requestAnimationFrame` 恢复滚动位置。`report.deleted_files` 参与 `non_idle` 判断，因此纯删除轮会更新卡片摘要并写入 `sync_log`（标签 `双向同步 · <任务名>`）。`insert_log` 把 `report.messages`（含删除与冲突路径，每轮前 50 条）附加到摘要后，按字符边界截断到 1024 字节。`sync_log` 由触发器保留最近 200 条。
+- **启动恢复与版本号**：`RemoteTasks::shutdown()` 设置 `quitting` 后只发送停止信号并 `join` 所有工作线程、清理运行态 `busy` 与内存消息，**不把 `entry.status.enabled` 置为 `false`**（最后按原 `enabled` 持久化），所以用户主动暂停的任务在数据库中仍是 `enabled=false`，自动任务仍为 `enabled=true`；下次 `RemoteTasks::open()` 对 `enabled=true` 的任务自动调用 `spawn_worker(id, true)` 恢复自动循环。界面标题下的版本号通过 `app_version` Tauri 命令返回 `CARGO_PKG_VERSION` 拼接。
 - **托盘菜单**：`src/main.rs` 中托盘 `"now"`（立即同步全部已启用双向任务）和 `"pause"`（暂停全部双向任务）调用 `RemoteTasks::all(action)`。`all("pause")` 对启用或运行中的任务执行 `pause`；`all("now")` 对已初始化且未运行的任务按 `job.auto` 执行 `start` 或 `once`（已运行中的任务不重复启动）。托盘线程每 400ms 读取任务状态更新「已启用 N · 处理中 M」与最多 5 条活动任务标签。托盘 `"quit"` 设置 `AppState.quitting`，监控线程检测到后调用 `RemoteTasks.shutdown()` 停止全部工作线程，再保存窗口状态并退出进程。
 
 ## 12. 当前限制与未实现项汇总（如实清单）
