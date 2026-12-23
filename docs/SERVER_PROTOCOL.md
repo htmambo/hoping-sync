@@ -1,170 +1,213 @@
-# hoping-sync 服务端同步协议与命名规范
+# hoping-sync 服务端同步协议与实现现状
 
-本文描述新引擎（`hoping-sync-client` ↔ `hoping-sync-server`）的协议契约与当前分支已实现范围。旧 rsync/NAS Agent 协议（`agent/` 与 `endpoint.sh`）继续独立演进，直到旧任务迁移完成。
+本文描述自研引擎（`hoping-sync-client` ↔ `hoping-sync-server`）的协议契约、代码实际行为与当前边界。旧 rsync / NAS Agent 引擎（`agent/` 与 `src/bidirectional/`）独立演进，本文不适用于旧双向任务，除非明确提及迁移关系。
 
-## 1. 产品与包命名
+## 1. 命名、包结构与数据文件
 
 | 角色 | 包名 / 二进制名 | 说明 |
 | --- | --- | --- |
-| 仓库 / 工作区 | `hoping-sync` | 根目录即工作区根，仓库名保持不变 |
-| 客户端 | `hoping-sync-client` | 根 Cargo 包；默认 feature `gui` 产出 Tauri 桌面二进制 `hoping-sync-client`；`--no-default-features` 产出无 GUI/WebKit 依赖的同名无头二进制 |
-| 服务端 | `hoping-sync-server` | 位于 `crates/server`，产出 `hoping-sync-server` 二进制与服务端库 `hoping_sync_server` |
-| 共享协议 | `hoping-sync-proto` | `crates/proto`，Protobuf 消息、帧编解码、版本协商与错误码 |
-| 核心算法与存储 | `hoping-sync-core` | `crates/core`，BLAKE3 哈希、区间集合、路径规则、三方合并与两端 SQLite 存储 |
-| 字节流传输 | `hoping-sync-net` | `crates/net`，跨传输帧流抽象 |
-| 旧 NAS 监听 Agent | `hoping-sync-agent` | 位于 `agent/`，仅服务旧引擎，预编译清单规则不变 |
+| 仓库 / 工作区 | `hoping-sync` | 根目录为 Cargo workspace 与桌面应用根包所在处 |
+| 客户端 | `hoping-sync-client` | 根 Cargo 包；默认 feature `gui` 产出 Tauri 桌面二进制；`--no-default-features` 产出无 GUI/WebKit 链接的同名无头二进制。GUI 二进制带 `init`/`status`/`protocol-version`/`sync-once`/`run` 子命令时也直接无头执行 |
+| 客户端同步引擎 | `hoping-sync-client-engine` | `crates/client-engine`（Rust 库名 `hoping_sync_client_engine`），桌面后台任务与无头 CLI 共用 |
+| 服务端 | `hoping-sync-server` | `crates/server`，产出 `hoping-sync-server` 二进制与服务端库 `hoping_sync_server` |
+| 共享协议 | `hoping-sync-proto` | `crates/proto`，Protobuf 消息、帧编解码、版本协商、能力位与错误码 |
+| 核心算法与存储 | `hoping-sync-core` | `crates/core`，BLAKE3 哈希、区间集合、路径与过滤规则、三方合并、SQLite 存储 |
+| 网络传输 | `hoping-sync-net` | `crates/net`，TLS 1.3 配置、证书生成与 `FramedStream`、停机信号 |
+| 旧 NAS 监听 Agent | `hoping-sync-agent` | `agent/`，仅服务旧引擎；预编译 `manifest.json` 规则不变 |
 
-**数据目录兼容性**：桌面端 Tauri `identifier` 保持 `local.hoping.sync` 不变，已有用户的 `tasks.sqlite3`、`window.json` 与同步日志位置不受影响。新引擎独立使用客户端本地索引文件 `client_index.sqlite3` 和服务端元数据库 `server.sqlite3`，不与旧基线混写。
+数据与配置文件位置：
+
+- **桌面端**：Tauri `identifier` 保持 `local.hoping.sync` 不变。旧任务表 `tasks`、`sync_log` 与新表 `server_tasks`、`server_migrations` 共用系统应用数据目录下的 `tasks.sqlite3`（开启 WAL 和 `busy_timeout=5000`）。每个服务器任务的本机索引位于 `<应用数据目录>/server_tasks/<任务ID>/client_index.sqlite3`，窗口状态位于同目录 `window.json`。无头客户端默认在 `--data-dir` 下使用客户端索引数据库（`db_path_for(data_dir)`）。
+- **服务端**：数据目录（`--data-dir`，默认系统数据目录或 `/var/lib/hoping-sync-server`）包含 `server.toml`（`listen`、`durability_strict`）、`server.sqlite3`（WAL 元数据库）、`ca.pem` / `ca-key.pem`（私有根 CA，私钥 `0600`）、`server.pem` / `server-key.pem`（服务端证书与私钥）。
+- **Space 目录内的内部项**：`.hoping-sync-stage-srv/<transfer_id>.part`（上传暂存稀疏文件，协议处理中保留，消费后清理）、`.hoping-sync-trash/<batch_id>/<原路径>`（删除回收）、服务端可能生成同名前缀临时项；以 `.hoping-sync-` 开头的名称全部排除在扫描与过滤之外。客户端本机对应目录为 `.hoping-sync-stage/` 和 `.hoping-sync-trash/`。
+- **注册文件（Enrollment Bundle）**：JSON 字段为 `server_addr`、`space_name`、`device_name`、`auth_token`、`ca_pem`、`ca_sha256`，其中 `auth_token` 为明文（`hs1_...`），文件以 `0600` 创建。客户端运行时每次连接按 `bundle_path` 重新读取该文件；移动或删除会让已保存任务无法连接。
 
 ## 2. 协议版本与能力协商
 
-- 协议版本由独立的 `PROTOCOL_MAJOR` / `PROTOCOL_MINOR` 表示（当前 `1.0`），与 Cargo 包版本（当前 `0.4.1`）解耦，不要求客户端与服务端 App 小版本完全一致。
-- 握手双方交换 `VersionRange { min_major, max_major, max_minor }`：
-  - 取交集内最高主版本 `major = min(client.max_major, server.max_major)`；若该 `major` 小于任一方 `min_major` 则返回 `VersionIncompatible`。
-  - 次版本取 `min(client.max_minor, server.max_minor)`，通过 `Hello` / `Welcome` 交换 `capabilities` 位图（QUIC、小文件 zstd、FastCDC、CAS 等能力位预留）。
-- 同一 `protocol_major` 内新增字段必须使用新 field tag 的 `optional`/默认值字段，保持向后解码兼容。
+- 协议版本为 `PROTOCOL_MAJOR = 1`、`PROTOCOL_MINOR = 0`，与 Cargo 包版本（`0.4.1`）解耦。
+- 客户端在 `Hello` 中发送 `min_major`、`max_major`、`max_minor`、`capabilities` 以及期望的 `space_name`、`last_server_rev`、`filter_version`、`device_name`、`client_id`、`auth_token`。服务端回 `Welcome { major, minor, space_id, head_rev, filter_version, max_frame, capabilities, root_identity, filter_json, client_id }`。
+- 版本区间协商取双方主版本交集的最高 `major`（低于任一方 `min_major` 则拒绝，报 `VersionIncompatible`），次版本取 `min(client.max_minor, server.max_minor)`。
+- `crates/proto` 预留了能力位常量 `CAP_QUIC = 1<<0`、`CAP_ZSTD_SMALL = 1<<1`、`CAP_FASTCDC = 1<<2`、`CAP_CAS = 1<<3`，但**当前握手双方实际发送的 `capabilities` 均为 `0`**，线上没有按位切换传输格式；这些位仅作未来兼容位预留。同一 `protocol_major` 内新增字段应使用新 tag 的默认值/可选字段保持向后解码。
+- 握手鉴权失败（令牌错误、Space 不存在、客户端已吊销等）通过拒绝握手返回错误，不进入后续帧状态机。
 
-## 3. 字节流帧格式（`crates/proto/src/frame.rs`）
+## 3. 字节流帧格式（`crates/proto/src/frame.rs`、`crates/net`）
 
-适用于 `sync-net` 封装的所有控制与 RPC 流：
+所有控制消息与文件数据在同一条 TLS 流上按请求阶段顺序收发 `FramedStream` 帧：
 
 ```text
-[ u32 大端负载长度 N ][ N 字节负载（Protobuf 编码或原始字节） ]
+[ u32 大端负载长度 N ][ N 字节 Protobuf 编码负载 ]
 ```
 
-- `max_len` 由流类型限定：控制流默认 `MAX_CONTROL_FRAME = 2 MiB`；原始数据负载头不超过 `MAX_DATA_HEADER = 64 KiB`。
-- 允许 `N = 0`（空 Protobuf 消息编码后即为 0 字节）。
-- 干净 EOF（在帧边界 0 字节可读）返回 `Ok(None)`；帧头半包、负载截断返回 `UnexpectedEof`；`N > max_len` 立即返回 `InvalidData` 并停止读取该帧，防止超大分配攻击。
+- 允许 `N = 0`（空消息编码后为 0 字节）。
+- 默认上限 `MAX_CONTROL_FRAME = 2 MiB`（`FramedStream::new` 默认值）；`MAX_DATA_HEADER = 64 KiB` 为常量；线上 `serve` 会话与客户端会话均使用 `FramedStream::with_max_frame(..., MAX_STREAM_FRAME)`，实际帧上限为 **`MAX_STREAM_FRAME = 4 MiB`**，`Welcome.max_frame` 同样回 `4 MiB`。
+- 干净 EOF（帧边界处 0 字节可读）返回 `Ok(None)`；帧头半包或负载截断返回 `UnexpectedEof`；`N > max_len` 立即返回 `InvalidData` 并中止该帧读取，避免超大分配。
 
-## 4. 条目类型、操作类型与事件类型
+## 4. 信封、条目与操作类型（`crates/proto/src/messages.rs`）
 
-- 条目 `kind`：`1 = file`、`2 = dir`、`3 = deleted`（墓碑）。
-- `ClientOp.base_kind`：`0 = 客户端此前不存在`、`1 = file`、`2 = dir`、`3 = 墓碑`。
+- `ClientEnvelope` 的 `oneof payload`：`Hello`（tag 1）、`ClientBatch`（2）、`PrepareUploads`（3）、`UploadChunk`（4）、`FinishUploads`（5）、`DownloadFiles`（6）、`GetSnapshot`（7）。
+- `ServerEnvelope` 的 `oneof payload`：`Welcome`（1）、`PreparedUploads`（2）、`UploadsFinished`（3）、`ClientBatchResult`（4）、`SnapshotPage`（5）、`DownloadFileStart`（6）、`DownloadChunk`（7）、`DownloadFileEnd`（8）、`Error(ErrorReply)`（9，`{ code, message, retry_after_ms }`）。
+- 条目 `kind`：`1 = file`（`KIND_FILE`）、`2 = dir`、`3 = deleted`（墓碑）。
+- `ClientOp` 字段：`op_id`、`path`、`op`、`base_kind`（`0 = 客户端此前不存在/absent`、`1 = file`、`2 = dir`、`3 = 墓碑`）、`base_size`、`base_hash`、`size`、`mtime_ns`、`content_hash`、`transfer_id`。
 - `ClientOp.op`：`1 = PUT`、`2 = MKDIR`、`3 = REMOVE`。
-- 版本日志 `changes.kind`（事件类型）：`1 = UPSERT_FILE`、`2 = UPSERT_DIR`、`3 = DELETE`、`4 = FILTER_RESET`。
+- 版本日志 `changes` 的事件 `kind`：`1 = UPSERT_FILE`、`2 = UPSERT_DIR`、`3 = DELETE`、`4 = FILTER_RESET`。
 
-## 5. 内容哈希规范（`hoping-sync-core::hash`）
+## 5. BLAKE3 内容哈希与扫描缓存 stamp（`hoping-sync-core::hash`）
 
-全引擎统一使用 BLAKE3-256（32 字节原始二进制，协议 `bytes` 与 SQLite `BLOB` 均存原始 32 字节，不存 hex）。
+统一使用 BLAKE3-256（协议 `bytes` 与 SQLite `BLOB` 存原始 32 字节，接口展示或 `transfer_id` 才用 hex）。
 
-- 叶块大小固定 `LEAF_SIZE = 1 MiB = 1,048,576` 字节。叶块 `i` 的哈希：`leaf_hash[i] = BLAKE3(leaf_bytes_i)`；空文件定义为一个空叶块 `BLAKE3("")`。
-- 叶块数量 `L = (size == 0) ? 1 : ceil(size / 1,048,576)`。
-- 文件内容标识 `content_hash`：
+- 叶块大小固定 `LEAF_SIZE = 1,048,576`（1 MiB）。叶 `i` 的哈希为 `leaf_hash[i] = BLAKE3(leaf_bytes_i)`；空文件定义为一个空叶块 `BLAKE3("")`。
+- 叶数 `L = if size == 0 { 1 } else { ceil(size / 1,048,576) }`。
+- 文件内容标识：
   ```text
-  content_hash = BLAKE3( "hoping-sync-file-v1\0" || u64_le(L) || leaf_hash[0] || ... || leaf_hash[L-1] )
+  content_hash = BLAKE3("hoping-sync-file-v1\0" || u64_le(L) || leaf_hash[0] || ... || leaf_hash[L-1])
   ```
-- 该定义允许读取端/写入端按 1 MiB 叶块并行或按流式 1 MiB 缓冲计算（`ContentHasher` 内存上界约 1 MiB），无需在写盘后再回读全文校验。
-- 哈希缓存的快速 stamp 采用 `size + mtime_ns + file_id`（不含 `ctime`），mtime 校正不使已确认内容哈希失效。
+- `ContentHasher` 按 1 MiB 缓冲流式更新叶哈希，内存上界约 1 MiB，无需把文件整体读入内存或落盘后再回读。
+- 客户端本地扫描哈希缓存的 stamp 在 Unix 上为 `"{ino}:{size}:{mtime_ns}"`（不含 `ctime` 与 `dev`）：仅元数据 stamp 不变的文件复用已存叶哈希与总哈希。
 
-## 6. 断点续传区间与确定性 transfer_id
+## 6. 断点续传区间与确定性 `transfer_id`
 
-- 续传按半开字节区间 `[start, end)` 记录，相邻或重叠区间在入库时增量合并（`ingest_ranges`），查询缺失区间返回有序无重叠区间列表。
-- 续传进度按阈值批量落盘（实现目标：每 4~8 MiB 或每 1 秒，断开/完成时强制落盘），禁止逐网络小帧写 SQLite 事务。
-- `transfer_id` 由文件稳定身份确定（`space_id + path_norm + size + content_hash` 的 BLAKE3 hex），客户端重启后再次发起同一文件上传可命中同一 `ingest_sessions` 记录并只补传缺失区间。
+- 续传按半开字节区间 `[start, end)` 记录在 `ingest_ranges`，相邻或重叠区间在入库时合并；已接收叶的哈希单独存 `ingest_chunks(transfer_id, idx, offset, size, leaf_hash)`。`ingest_sessions` 记录 `state`（未完成 / `1` 已校验完成）、`expected_size`、`expected_hash` 等。
+- **`transfer_id` 实际生成公式**（客户端 `make_outbox_put`）：
+  ```text
+  tr_material = space_key.as_bytes() || [0x00] || path.as_bytes() || content_hash(32 字节)
+  transfer_id = "tr-" || lowercase_hex(BLAKE3(tr_material))
+  ```
+  注意它**不包含 `size` 字段本身**（由 `content_hash` 决定内容）也不含随机数：不同路径天然得到不同暂存 `.part` 文件；同一路径同一内容在客户端进程重启后重新生成相同 `transfer_id`，可命中服务端保留的 `ingest_sessions` 与 `ingest_ranges` 只补传缺失区间。
+- **落盘频率（按实际代码，非早期设计目标）**：`PrepareUploads` 批量创建/核对会话使用 `open_ingest_batch` 在**单个 SQLite 事务**中完成；但数据面 `record_ingest_leaf` 是**每收到一个 1 MiB 叶块就在一次 SQLite 事务中写入 `ingest_chunks` 并合并 `ingest_ranges`**（WAL 模式下 `synchronous=NORMAL`，`durability_strict=true` 时为 `FULL`），同时把叶字节写入打开的暂存文件对应 offset。并没有“每 4~8 MiB 或每 1 秒批量落盘”的聚合缓冲器；块越大、并发流越多时该逐叶事务开销在 WAL 下可控，但是未来小写入/慢盘场景的优化点。
+- `UploadChunk` 校验：`offset` 必须是 1 MiB 整数倍、块非空且不超过 1 MiB、末尾不得超出声明 `size`、非最后一个叶块必须满 1 MiB。
+- `FinishUploads` 核对全部叶块已齐（区间覆盖完整文件）后，由 `ingest_chunks` 中按序保存的已验证叶哈希计算外层 `content_hash` 并与 `expected_hash` 比对（不重新回读整个暂存文件），再 `sync_all` 并置 `state = 1`。哈希或尺寸不符的暂存文件被清理。
 
 ## 7. 冲突与删除裁决（`hoping-sync-core::merge`）
 
-客户端本地索引保存 `base_entries`（该路径最近一次与服务端达成一致的共同祖先），上报 `ClientOp` 携带 `base_kind/base_size/base_hash`。服务端按**路径级 CAS**（`entries.entry_rev` 与 `base` 状态）在短事务中裁决，不使用全局 `head_rev` 作为冲突条件（避免其他无关文件变动造成误冲突）。
+客户端本地索引保存 `base_entries`（该路径最近一次与服务端达成一致的共同祖先），上报 `ClientOp` 携带 `base_kind/base_size/base_hash`。服务端在 Space 短提交锁内按**路径级状态与 CAS**（`entries.entry_rev` 与 `base` 状态比较）裁决，不以全局 `head_rev` 作为冲突条件（避免无关文件变动造成误冲突）。
+
+`decide_server_op` 的裁决结果映射为服务端动作与 ack `outcome`（见 `merge.rs`）：
 
 - `PUT`：
-  - 服务端已是相同内容哈希与大小 → `AlreadyConverged`（幂等成功，不分配新版本）。
-  - 服务端自 `base` 以来未变、或服务端无此文件（含墓碑）→ `Apply`（新写入/覆盖，或恢复修改版到原路径）。
-  - 服务端存在同名目录 → `RejectPathTypeConflict`（保持现有“文件与目录同名需先处理”的安全边界）。
-  - 双方都改且内容不同 → 原路径保留服务端版本；传入文件内容写入冲突副本 `<stem>（冲突-<device>-<hash前10位><序号>）<ext>`。`op_id` 幂等表保证重试不会生成重复冲突副本。
+  - 服务端已是相同 `content_hash` 与 `size` 的活文件 → `AlreadyConverged`（幂等成功，不分配新版本）。
+  - 服务端自 `base` 以来未变、或服务端无此活文件（不存在或墓碑）→ `Apply`（写入/覆盖原路径，或把修改版恢复到原路径）。
+  - 服务端当前为同名目录（路径类型冲突）→ `RejectPathTypeConflict`（不覆盖目录）。
+  - 双方都改且内容不同 → 原路径保留服务端版本，上传内容写入冲突副本 `<stem>（冲突-<device>-<hash前10位><序号>）<ext>`；客户端通过 ack 中的 `detail_path` 与 `entry` 同时保留两份并收敛基线。`processed_ops` 幂等表保证同一 `op_id` 重试不会重复生成冲突副本。
 - `REMOVE`：
-  - 服务端已无此文件 → `AlreadyConverged`。
-  - Space `delete_propagation = false`（保护删除默认策略）→ `RejectAndPullServer`（拒绝删除服务端文件，客户端拉回服务端版本）。
-  - `delete_propagation = true` 且服务端文件相对 `base` 未变 → `Apply`（服务端将文件移入回收目录并写入墓碑事件）。
-  - `delete_propagation = true` 但服务端文件已被修改 → `RejectAndPullServer`（修改优先于删除，客户端拉回修改版）。
-- 路径安全：所有路径通过 `validate_relative_path`（拒绝 `..`、反斜杠、冒号、控制字符、`.hoping-sync-` 内部前缀、单组件超 255 字节及 Windows 保留名），并以 `path_norm`（逐路径 NFC + lowercase）部分唯一索引拦截大小写/规范化冲突；冲突时整个批次回滚。
+  - 服务端已无此活文件 → `AlreadyConverged`。
+  - Space `delete_propagation = false`（`protect` 保护删除，默认）→ `RejectAndPullServer`：不删除服务端文件，ack 携带服务端版本让客户端拉回恢复本地误删。
+  - `delete_propagation = true`（`propagate`）且服务端文件相对 `base` 未变 → `Apply`：服务端把文件原子 `rename` 移入 `.hoping-sync-trash/<batch_id>/<原路径>` 并写墓碑事件；客户端应用远端删除事件时同样把本机未改动副本移入本机 `.hoping-sync-trash/` 而非直接物理删除。
+  - `delete_propagation = true` 但服务端文件相对 `base` 已修改 → `RejectAndPullServer`（修改优先于删除，拉回修改版）。
+- Space 删除策略存在 `spaces.delete_propagation`，客户端每次 `ClientBatch` 提交都在锁内读取最新 `spaces` 行，因此 `space set-policy` 改策略下一轮立即生效。
+- **外部中心删除边界**：`delete_propagation` 只约束客户端协议 `REMOVE`。服务端根目录被外部直接删除（SMB/本地 `rm`）时，服务端 watcher 走 `apply_external_changes` 把该路径写成墓碑并广播 `DELETE` 事件；客户端拉取时把本机未改动副本移入本机回收目录，本机有本地未同步修改时不直接抹除。
+- 路径安全：`validate_relative_path` 拒绝 `..`、反斜杠、冒号、控制字符、`.hoping-sync-` 内部前缀、单组件超 255 字节及 Windows 保留名；`path_norm`（NFC + lowercase）唯一约束拦截大小写/规范化冲突。磁盘落盘/读取路径使用 `checked_join` **逐组件 `symlink_metadata` 检查拒绝符号链接与越界**（不是 `openat2`），并对根目录 `dev:ino` 做身份校验。
 
 ### 7.1 操作幂等 `op_id` 与文件系统副作用顺序
 
-- **客户端 `op_id` 表示一次用户变更意图**：首次写入持久 `outbox` 时分配 UUID（`op-<32位hex>`）。只要同一 `(space_id, path)` 在 `outbox` 中还是**同一意图**（目标类型/内容哈希/基准哈希一致），周期扫描重复入队只刷新元数据而**保留原 `op_id`**，断网重连或服务端未确认时的重发因此可被服务端幂等去重。一旦收到 ack 从 `outbox` 移除后再次发生相同内容的新删除/修改（例如保护删除恢复后又改策略再删一次），属于**全新意图**，分配全新的 `op_id`，绝不会命中旧 `processed_ops` 缓存。
-- **服务端先过滤已处理项再碰磁盘**：`handle_client_batch` 在任何 `plan`、`pending_ops` 日志写入和 `apply_batch_fs`（原子 rename、移入回收目录）之前，先批量查询 `processed_ops` 剔除已经提交过的 `op_id`；这些重放项直接返回缓存的 `OpResult` 组装 ack，不产生任何文件系统动作或新版本。崩溃恢复重放 `pending_ops` 时同样跳过已出现在 `processed_ops` 中的项。这样从结构上杜绝“物理文件已移动但 DB 命中旧缓存未更新”的错位。
+- **客户端 `op_id` 表示一次用户变更意图**：首次写入持久 `outbox` 时分配 `op-<UUIDv4 simple hex>`（32 位 hex）。同一 `(space_id, path)` 在 `outbox` 中仍是**同一意图**（`same_intent` 比较 `space_id, path, kind, size, hash_hex, base_kind, base_size, base_hash_hex, transfer_id`，不比较 mtime）时，扫描重复入队保留原 `op_id`，断网重连重发因此可被去重。ack 后从 `outbox` 移除，之后再次发生的修改/删除属于新意图，分配新 `op_id`，不会误命中旧 `processed_ops` 缓存。
+- **服务端先过滤已处理项再碰磁盘**：`handle_client_batch` 在 Space 短锁内先查 `filter_version`，再按 `(client_id, op_id)` 批量查 `processed_ops` 得到 `cached_results`，构造 `inputs` 时跳过已处理 `op_id`，随后才执行 `plan_client_batch`、写 `pending_ops`（kind=`'client_batch'` 的 JSON 恢复批次日志）和 `apply_batch_fs`（暂存 `rename` 落盘、删除项 `rename` 进回收目录）。返回 ack 时，本次新提交的项取 `commit_planned` 结果，已缓存重放项直接取 `cached_results` 组装 `AckItem`（附带当前 `entry` 与 `server_entry`），不产生新 FS 动作或新版本。
+- 崩溃恢复 `recover_pending_batches`（启动时与提交前触发）重放 `pending_ops` 批次日志时同样先过滤已出现在 `processed_ops` 中的 `op_id`，只补做尚未提交的 FS 动作和幂等 DB 提交，再清理日志与已消费 ingest 会话。
 
-## 8. 错误码与重试（`hoping-sync-proto::error`）
+## 8. 错误码与真实重试行为（`crates/proto/src/error.rs`）
 
-协议返回结构化 `ProtocolError { code, message, retry_after_ms }`，不依赖 stderr 文本匹配：
+结构化错误体：
 
-- 可重试：`RetryableNetwork`、`RateLimited`、`SpaceBusyTransient`、`BatchStale`（配合指数退避与随机抖动）。
-- 需重规划/重同步：`FilterMismatch`（重拉 Space 过滤配置与快照）、`CursorTooOld`（拉取一致性快照后从 `snapshot_rev` 重新订阅）、`ConflictReload`（重读 `entries` 后重新规划）。
-- 不可自动重试（直接报告）：`AuthFailed`、`PermissionDenied`、`PathInvalid`、`InsufficientSpace`、`SourceChanged`（源文件读取期间变化，仅重新标脏该文件进入下一轮去抖，不中断整任务）、`VersionIncompatible`、`InvalidFrame`。
+- Rust 内部与返回给调用方的是 `ProtocolError { code: ErrorCode, message: String, retry_after_ms: u64 }`；协议信封错误帧是 `ErrorReply { code: u32, message: String, retry_after_ms: u64 }`（`ServerPayload::Error`）。线上部分内部错误（如文件变化导致整轮失败）也通过断连/错误字符串在客户端 `run_loop` 捕获重试。
 
-## 9. 网络会话与流式消息（M2 已实现）
+`ErrorCode` 枚举值与 `retryable()` 分类：
+
+- `RetryableNetwork=1`、`RateLimited=2`、`SpaceBusyTransient=4`、`BatchStale=13`：`ErrorCode::retryable()` 返回 `true`。
+- 其余码：`AuthFailed=3`、`PermissionDenied=5`、`PathInvalid=6`、`CursorTooOld=7`、`FilterMismatch=8`、`ConflictReload=9`、`InsufficientSpace=10`、`SourceChanged=11`、`VersionIncompatible=12`、`InvalidFrame=14`（未知数值 `from_code` 也映射为 `InvalidFrame`）。
+
+**实际客户端循环行为**（以 `client-engine` 代码为准）：
+
+- `run_loop` 每轮执行 `sync_once_sync()`。若返回 `Err`，把 `backoff_ms` 从 `500` 起翻倍退避（500 → 1000 → 2000 → …，**上限 30,000 ms，没有随机 jitter**，睡眠期间可被 `shutdown` 立即打断），成功后 `backoff_ms` 重置为 500 并重试整轮。部分可重试码若返回给循环同样走这套整轮退避，没有按码细分 `retry_after_ms` 调度器。
+- **SourceChanged 的实际表现**：上传前/上传中或扫描后复核发现源文件 `(size, mtime_ns)` 在读取期间变化时，当前这轮 `sync_once` 返回错误，按上述退避进入下一轮，下一轮全量扫描重新读取最新内容（不会“只标脏单文件且不中断当前轮其余提交”地继续本轮后半段）。
+- **游标与过滤快照恢复**：`ClientBatch` 的 `filter_version` 与服务端 `space.filter_version` 不一致时，服务端直接回 `ClientBatchResult { ack: None, need_snapshot: true, filter_version, filter_json, ... }`（不执行本批操作）。其他情况下，若 `client_cursor > head_rev`、`client_cursor < 0` 或 `head_rev - client_cursor > 50_000`，回 `need_snapshot: true` 且 `events` 为空；否则 `changes_since` 正常返回增量事件（小跨度不做日志裁剪，因为 `changes` 当前不自动清理，所以不会因 TTL 缺日志）。客户端看到 `result.need_snapshot` 或 `filter_version` 不一致时置 `session.need_snapshot = true`，下一轮先 `GetSnapshot` 拉一致性快照重建对齐。
+
+## 9. 网络会话与持久循环
 
 ### 9.1 传输加密与客户端认证
 
-- 网络底层当前为 **TLS 1.3（`rustls` + `ring`）承载的 `FramedStream`**，控制消息与文件数据在同一条持久 TLS 流上按请求阶段顺序收发；`MAX_STREAM_FRAME = 4 MiB`。
-- 服务端首次 `init` 生成私有根 CA（`ca.pem`/`ca-key.pem`）与服务器证书（`server.pem`/`server-key.pem`，SAN 固定为 `hoping-sync-server`）。客户端使用钉住（只信任）该 `ca.pem` 的 `RootCertStore` 和固定域名 `hoping-sync-server` 完成服务端身份认证，不依赖公共 CA 或 IP SAN。
-- 管理员通过 `hoping-sync-server client invite` 为指定 Space 与设备签发高熵令牌（`hs1_...`），数据库只保存令牌 BLAKE3 哈希。令牌在 TLS 加密通道内的 `Hello.auth_token` 中提交；服务端校验哈希、`space_id` 和客户端未吊销状态，得到服务端分配的 `token client_id` 与 `device_name`（客户端不能伪造冲突命名设备名）。令牌认证当前非 mTLS；吊销后新连接立即拒绝。
-- 建议每台客户端设备使用独立签发的令牌：`changes.origin_client` 记录令牌对应的 `client_id`。
+- 线上底层是 **TLS 1.3（`rustls` + `ring`）over TCP**（`serve_tcp` 监听 TCP socket），默认地址 `0.0.0.0:8443`。不是 QUIC，也未接入 mTLS。
+- 服务端 `init` 生成私有根 CA 与服务器证书（SAN 固定为 `hoping-sync-server`）。客户端用 `bundle.ca_pem` 构建只信任该 CA 的 `RootCertStore`，并用固定域名 `hoping-sync-server` 做 TLS ServerName 校验（因此客户端连任意 IP / Tailscale 地址都无需 IP SAN）。bundle 里的 `ca_sha256` 字段只是签发时输出供人工核对的摘要，客户端代码不单独读取校验它，实际信任锚就是钉住的 `ca_pem` 证书本身。
+- 本地索引中的空间键 `space_key` 为 `"{server_addr}#{Welcome.space_id}"`，本机根目录身份 `local_identity`（Unix 为 `dev:ino`）存于客户端 `spaces_state.root_identity`；若同一 `data_dir` 绑定的本机目录被换成另一个挂载/目录，会报「本机同步目录标识已变化」拒绝继续。
+- 管理员用 `client invite` 签发令牌（`hs1_...`），服务端数据库只保存令牌的 BLAKE3 哈希及对应的 `space_id`、`device_name`、`client_id` 和吊销标记。令牌在加密通道内的 `Hello.auth_token` 提交；服务端校验后把该令牌的 `client_id` 作为权威身份返回在 `Welcome.client_id`（覆盖客户端自报 `client_id`），`device_name` 同样以签发记录为准用于冲突副本命名。`changes` 事件记录 `origin_client = client_id`。
+- `client revoke --client-id <id>` 把令牌标记吊销，**新连接握手立即失败**；已建立的持久 TLS 连接不主动断开，直到客户端因网络/空闲策略自行断开重连或服务端重启。
 
-### 9.2 持久连接上的消息状态机（`ClientEnvelope` / `ServerEnvelope`）
+### 9.2 持久连接上的消息状态机
 
-连接建立后客户端发送 `Hello`，服务端回 `Welcome`（含协商版本、`space_id`、`head_rev`、`filter_version`、`filter_json`、服务端分配 `client_id`）。之后一个轮次按固定序列执行：
+连接建立后发送 `Hello` → 收 `Welcome`（握手内完成 TLS、版本协商、令牌鉴权、Space 匹配与 `filter_version` 同步）。随后一轮 `sync_once` 按固定顺序执行：
 
-1. （需要时）`GetSnapshot` → 服务端在单个 SQLite 一致性读事务中取 `(head_rev, entries)` 快照，再按 1,000 条分页连续回 `SnapshotPage`（最后一页 `done=true`）。
-2. `PrepareUploads`（含 `transfer_id, path, size, mtime_ns, content_hash` 列表）→ 服务端回 `PreparedUploads`（每项含展平的缺失 `[start, end)` 区间 `missing_ranges` 和 `skip_upload`）。
-   - 若服务端目标路径已是相同尺寸与哈希的活文件 → `skip_upload=true`，客户端不发字节。
-   - 服务端为其他文件在 Space 内 `.hoping-sync-stage-srv/<transfer_id>.part` 预建稀疏文件并打开 `ingest_sessions`（已存在会话保留已写区间实现跨进程续传）。
-3. 客户端连续发送 `UploadChunk { transfer_id, offset, data }`（无逐块响应，`data` 按 1 MiB 叶块对齐且非末叶满 1 MiB），随后发送 `FinishUploads { transfer_ids }` → 服务端回 `UploadsFinished`。
-   - 服务端收到每个叶块即写入文件 offset 并在同一 SQLite 事务内记录叶哈希与合并区间；完成时对全部叶哈希按序计算 `content_hash` 比对、`sync_all` 后置 `state=1`。
-   - 校验失败的暂存文件被清理，下一轮重传；连接中途断开已记录区间保留，重连后只补传缺失字节。
-4. `ClientBatch`（可为空以纯拉取变更）→ 服务端在**该 Space 的短提交锁**内执行：恢复未完成批次 → 过滤版本检查（不一致回 `need_snapshot`）→ `plan_client_batch` → 写 `pending_ops` 批次恢复日志 → 暂存文件 `rename` 原子落盘、删除项 `rename` 移入 `.hoping-sync-trash/<batch_id>/<原路径>` → 单事务 `commit_planned`（路径 `entry_rev` CAS + `processed_ops` 幂等）→ 清理日志与已消费上传记录 → 释放锁后回 `ClientBatchResult`（`ack` + `events` + `head_rev`）。
-   - 进程崩溃遗留的 `client_batch` 日志在服务端启动或下次提交前按相同顺序重放文件 rename 和幂等 DB 提交，再清理日志。
-5. `DownloadFiles`（非空项）→ 服务端先预检全部路径安全与普通文件属性，再按顺序流式回 `DownloadFileStart` → `DownloadChunk*` → `DownloadFileEnd`。
-   - 客户端写入本地 `.hoping-sync-stage/` 临时文件并流式 `ContentHasher` 校验，核对总哈希后设置 mtime 并原子 `rename` 到目标路径；所有下载成功后才在一个 SQLite 事务中提交 `base_entries`/`local_entries` 并推进 `last_server_rev`（失败不推进游标，下轮按哈希幂等重放）。
+1. （`session.need_snapshot` 或本地未初始化基线时）`GetSnapshot` → 服务端在单个 SQLite 一致性读事务中取 `(head_rev, entries)`，按最多 1,000 条分页回 `SnapshotPage`（最后一页 `done = true`）。客户端据此做快照三方对齐（本机基线、服务端快照、本地扫描）。
+2. 有待上传项时发 `PrepareUploads { items: [PrepareItem { transfer_id, path, size, mtime_ns, content_hash, block_hashes }] }` → 服务端回 `PreparedUploads`（每项含缺失区间 `missing_ranges` 与 `skip_upload`）。
+   - 目标路径已是相同 `size + content_hash` 活文件：`skip_upload = true`，客户端不发字节，`reused_bytes += size`。
+   - 否则在 `.hoping-sync-stage-srv/<transfer_id>.part` 准备稀疏暂存并打开/复用 `ingest_sessions`（`open_ingest_batch` 单事务批量处理；≥4 MiB 且带 `block_hashes` 时可先 `prefill_ingest_leaves` 服务端本地块复制，见第 10 节）。
+   - 返回的 `missing_ranges` 是扁平 `[start, end)` 列表，客户端只上传这些区间对应的叶数据。
+3. 客户端按缺失区间连续发送 `UploadChunk { transfer_id, offset, data }`（无逐块确认响应），本批结束后发 `FinishUploads { transfer_ids }` → 服务端逐叶写盘、校验并回 `UploadsFinished`。
+   - 多流并发上传时：先做一次统一 `PrepareUploads`（此时已完成差分/秒传计算与 `missing_ranges` 分配），随后按文件 LPT 分组。第 1 组在主会话连接发块并 `FinishUploads`；其余组由 `std::thread::scope` 各自打开新 TLS 连接并完成 `Hello` 握手后，**先对本组发 `PrepareUploads` 再发块与 `FinishUploads`**（保证这些辅助连接在服务端也进入上传状态机），最后主会话统一发 `ClientBatch` 提交全部已就绪暂存。辅助组失败记录到失败表，对应项留在 `outbox` 下轮重试；主会话第 0 组失败则整轮报错走重连退避。
+4. `ClientBatch { client_cursor, filter_version, ops, wait_ms }`（可为空 `ops` 用于纯拉取/长轮询）→ 服务端在**该 Space 短提交锁**内依次：
+   - 重读 `space` 并校验 `filter_version`（不一致直接回 `need_snapshot = true`，`ack = None`）；
+   - 恢复崩溃遗留批次（重放前先过滤 `processed_ops`）；
+   - 查 `processed_ops` 剔除已处理 `op_id` → `plan_client_batch` 三方裁决 → 非空计划写 `pending_ops` 恢复日志；
+   - `apply_batch_fs`：暂存文件 `rename` 原子落盘（覆盖走 rename 替换）、`mkdir`（并发 `AlreadyExists` 复查非链接目录后继续）、删除项移入 `.hoping-sync-trash/<batch_id>/`；
+   - `commit_planned` 单事务更新 `entries`（路径 `entry_rev` CAS）、写 `changes` 与 `processed_ops`、推进 `head_rev`；
+   - 清理已消费 `ingest` 会话与 `pending_ops` 日志，释放锁并触发 `commit_signal` 唤醒长轮询；
+   - 回 `ClientBatchResult { ack, events, head_rev, need_snapshot, filter_version, filter_json }`。
+5. 需要下载的事件文件通过 `DownloadFiles`（非空列表）拉取：服务端预检路径安全与普通文件属性后按顺序回 `DownloadFileStart` → `DownloadChunk*` → `DownloadFileEnd`。客户端多流下载按文件大小 LPT 分组到多条独立 TLS 连接并发拉取（分组按文件独占），写本机 `.hoping-sync-stage/dl-<pid>-<序号>-<index>.part` 临时文件并流式算 BLAKE3，核对 `size` 和 `content_hash` 后设置 mtime 并 `rename` 到目标路径（本地父目录并发创建做了 `AlreadyExists` 容错）。全部所需下载与 ack 对齐处理成功后才在一个本地 SQLite 事务中提交 `base_entries` / `local_entries` 并推进 `last_server_rev`；失败不推进游标，下轮按事件与哈希幂等重放。
 
-常驻循环（`hoping-sync-client run` 或引擎 `run_loop`）复用同一条持久 TLS 连接进行**服务端长轮询推送**：客户端发送空 `ClientBatch` 并携带 `wait_ms`（默认上限 15~20s），服务端订阅提交信号 `commit_signal` 后先检查一次 `head_rev` 再挂起等待（订阅先于检查，不会漏唤醒）；只要有任一客户端提交或服务端 watcher 提交产生新版本，等待立即返回并下发增量事件。客户端 `run_loop` 的结构为「正常同步轮（`wait_ms=0`，绝不中断，完整汇报真实传输摘要）→ 空闲时进入两轮之间的独立纯空长轮询」。客户端启用本机 `notify` 监听（约 120ms 静默去抖，忽略 `.hoping-sync-` 内部目录），空长轮询的 `select!` 同时监听服务端响应、本地 watcher 唤醒和 `run_loop` 停止信号：收到远端推送时完整消费响应帧后马上进入下一轮正式同步拉取增量事件；收到本地变更信号、超时或停止信号时丢弃当前 TLS 连接（避免取消半包破坏帧边界）并立即返回循环。服务端长轮询同样 `select!` 客户端读端，客户端断开即刻回收挂起任务。暂停/退出信号在空长轮询中立即生效。本地监听仅作延迟加速器，正确性由每轮本地全量扫描差分兜底；卡片摘要只在有实际传输的非空闲轮次更新，不被随后的空闲轮覆盖成 0。网络异常时连接丢弃并按 0.5s 起指数退避（上限 30s）重连。
+### 9.3 常驻循环 `run_loop` 与空长轮询（最终语义）
 
-### 9.3 服务端目录外部修改监听与自写抑制
+`ClientEngine::run_loop_with` 的结构为「**正常同步轮 `sync_once_sync`（内部发 `ClientBatch` 恒带 `wait_ms = 0`）→ 成功后进入一轮独立纯空长轮询**」：
 
-服务端为每个 Space 启动递归 `notify` 监听（含服务端启动时一次全量核对以覆盖停机期间的外部修改）：
+- 每轮 `sync_once_sync` 绝不被服务端长轮询挂起，完整执行 outbox 上传、事件拉取、下载和基线/游标提交，并向 `on_round` 回调汇报真实 `SyncReport`。
+- 成功后若 `long_poll_ms > 0`（引擎层再钳制 `min(long_poll_ms, 25_000)`；桌面「长轮询挂起上限」默认 `2000` ms、UI 允许 100–15,000 ms；无头 `run --poll-ms` 默认 `1000` ms，加载配置时把 `long_poll_ms` 钳制到 50–15,000，`--poll-ms 0` 表示关闭长轮询、改用纯定时轮询），调用 `idle_long_poll_sync`：
+  - 复用或建立当前 `session` 的 TLS 连接，取本地 `last_server_rev` 和 `session.filter_version`，发送一个 `ops` 为空的 `ClientBatch` 并带 `wait_ms`。
+  - 服务端对 `wait_ms > 0` 的空批次订阅 `commit_signal`（订阅先于 `head_rev` 检查，不漏唤醒）并 `select!` 等待：任一客户端提交或服务端外部 watcher 提交推进 `head_rev`、或达到 `wait_ms` 超时、或客户端连接断开，都会结束挂起。服务端空长轮询挂起期间同样监听客户端读端，客户端断开即刻回收挂起任务。
+  - 客户端 `idle_long_poll_sync` 在 `timeout(wait_ms + 5000 ms)` 内 `select!` 四路：服务端响应帧、本地 watcher `wakeup.notified()`、停止信号 `shutdown_rx.changed()`、超时。
+  - 若**完整收到一帧服务端响应**：保留当前 TLS 连接在 `session_slot` 中，但**丢弃该响应帧的内容**（不消费其中的 ack/events），立即回到循环顶部开始下一轮正式 `sync_once_sync`，以本地未变的 `last_server_rev` 重新拉取全部增量事件（该正式轮发的是 `wait_ms=0` 普通轮）。
+  - 若是本地 watcher 唤醒、收到停止信号、超时或连接错误：直接丢弃当前 TLS 连接（`session_slot = None`，避免取消 `recv` 留下半帧破坏帧边界）。本地唤醒/超时后下一轮立即开始；停止信号则在循环顶部立即退出。
+- `long_poll_ms == 0` 时退化为纯定时轮询，间隔 `max(poll_interval_ms, 50)` ms（无头 `sync-once` 只跑单轮不进入循环）。
+- 本机 `notify` 监听只在 `run_loop_with` 中懒启动（`sync_once` / 桌面只读预览不启动本地 watcher）：约 40ms 检查一次待处理状态、静默 120ms 去抖触发一次唤醒，忽略 `.hoping-sync-` 路径；事件积压时按节拍触发而不是无限攒事件。监听只是唤醒加速器，正确性由每轮全量扫描差分与快照对齐保证。
+- 桌面卡片 `summary` 只在非空闲轮（有上传/下载/删除/冲突等）或首次同步时更新，不被随后的空轮覆盖成 0；错误信息记入卡片状态 `连接/同步重试中：...` / `同步失败：...`。
 
-- 忽略所有 `.hoping-sync-` 内部目录（协议暂存 `.hoping-sync-stage-srv`、回收目录等）与 Space 过滤器排除项；目录纯 mtime 元数据事件忽略。
-- 去抖窗口 120ms（持续写入最多积压 1s 强制出一批），事件通道满或 `need_rescan` 触发整根增量重扫，进程不会退出。
-- 自写抑制采用**预期状态比对**而非盲时间窗：协议提交在 rename 前记录目标路径预期的 `(ino, size, mtime_ns)` 或删除项的 `Absent`（TTL 30s），去抖扫描时比对实际磁盘状态相符才跳过。即使父目录事件合并了子路径，逐文件比对也不会漏掉外部并发修改。
-- 外部变更按“脏根归并子树扫描 + 与 `entries` 缓存 `(size, mtime_ns)` 比对复用哈希、仅对新/变文件流式算 BLAKE3”计算候选 upsert/delete；读哈希前后校验 `size/mtime` 不变，写入 DB 前在 Space 短锁内再次 `stat` 复核，避免把哈希旧内容的竞态写回覆盖新提交。
-- `apply_external_changes` 在单事务内跳过内容与大小未变的条目和已墓碑/不存在的删除项，因此重复或冗余 watcher 事件不会生成重复版本日志；只有真实变更才推进 `head_rev` 并通过 `commit_signal` 唤醒长轮询。根目录 `dev:ino` 校验失败（挂载被替换/卸载）时跳过提交，绝不把目录缺失误判为全量删除。
+### 9.4 服务端目录外部修改监听与自写抑制
 
+服务端为每个 Space 启动递归 `notify` 监听，并在启动时先做一次全量核对覆盖停机期间的外部修改：
 
+- 忽略 `.hoping-sync-` 内部目录和 Space 过滤规则排除项；目录纯 mtime 元数据事件忽略。
+- 去抖窗口 120ms，持续写入最多积压 1s 强制出一批；事件通道溢出或 `notify` 报告 `need_rescan` 时触发整根增量重扫，进程不退出。
+- 自写抑制用**预期状态比对**：协议提交在 FS 操作前记录目标路径预期的 `(ino, size, mtime_ns)` 或删除项的 `Absent`（TTL 30s）。去抖扫描时对比实际磁盘 `stat` 状态，相符才跳过。父目录事件合并子路径时逐文件比对，不会把外部并发写入误判为自写而漏掉。
+- 外部变更按脏路径子树归并扫描，与 `entries` 缓存的 `(size, mtime_ns)` 比对复用哈希，仅对新/变文件流式算 BLAKE3；算哈希前后校验 `size/mtime_ns` 不变，写库前在 Space 短锁内再次 `stat` 复核。根目录 `dev:ino` 与 Space 创建时记录不一致（根被替换/挂载切换）时跳过提交，绝不把根目录缺失误判为全量删除。
+- `apply_external_changes` 在单事务内跳过内容/大小未变的 upsert 和本就不存在/已墓碑的 delete，因此重复或冗余 watcher 事件不生成重复版本日志；只有真实变更才推进 `head_rev` 并触发 `commit_signal` 唤醒长轮询。
 
-## 10. 块级差分与整文件秒传（已实现）
+## 10. 块级差分、整文件秒传与多流并发
 
-在不改变文件 `content_hash`（固定 1 MiB 叶哈希列表外层 BLAKE3）规范的前提下，上传准备阶段支持服务端本地块复用：
+在不改变文件 `content_hash` 规范的前提下，上传准备阶段支持服务端本地块复用：
 
-- **`PrepareItem.block_hashes`**（tag 6）：客户端对 ≥ 4 MiB 的上传文件发送按 1 MiB 切分的叶 BLAKE3 哈希（每叶 32 字节紧凑拼接）。服务端校验数量等于 `expected_leaves(size)` 且叶列表外层哈希等于 `content_hash`。
-- **批量建会话**：服务端 `PrepareUploads` 用 `open_ingest_batch` 在**单个 SQLite 事务**里创建/核对本批所有 `ingest_sessions`（替代原先每文件一个事务），小文件大批量上传时消除大量 SQLite 事务开销。
-- **跨路径 / 跨客户端整文件秒传**：若 `entries` 中已有同 `size` 且同 `content_hash` 的其他活文件，服务端从该基准文件**同一个打开的文件句柄**逐叶读取字节、在内存计算 `leaf_hash` 并核对与期望叶哈希一致后才写入稀疏暂存文件（`verified_copy_leaves`），再一次性写入 `ingest_chunks` 与 `ingest_ranges`。客户端收到的 `missing_ranges` 为空，**网络传输 0 字节**即完成 `FinishUploads` 与原子落盘。
-- **大文件固定叶块差分**：当客户端发送了 `block_hashes` 且目标路径在服务端已有旧版本文件时，服务端把旧文件的 1 MiB 叶哈希缓存在 `file_blocks` 表（以基准文件 `content_hash` 为键，首次读取时校验基准文件在读取前后 `size/mtime_ns` 不变且总哈希与索引一致；服务端启动时清理 `file_blocks` 孤儿缓存）。比较新旧叶哈希找出相同下标的未变块，通过 `verified_copy_leaves` 按同一基准句柄读取并经内存逐叶验哈希后写入稀疏暂存（未变区间在 `ingest_ranges` 与 `ingest_chunks` 记录），客户端只收到变化块的 `missing_ranges` 并仅上传这些字节。
-  - **自写哈希不信任缓存**：预填进数据库的叶哈希一律来自写入暂存文件时实际校验过的内存字节哈希，绝不直接采用客户端或缓存声称的哈希；`FinishUploads` 再由已验证叶哈希集合计算 `content_hash` 核对，零额外整文件回读。
-  - **与断点续传互斥且可组合**：`prefill_ingest_leaves` 仅允许写入尚未有任何区间记录的全新会话（否则报错拒绝覆盖）；预填完成后基准块已记入 `ingest_ranges`，后续中断重连的 `PrepareUploads` 即使跳过再次预填，缺失区间仍只包含尚未上传的变化块。任何基准文件变动/复制异常都会在不写入预填记录的前提下自动退回整文件/区间常规上传。
-  - 当前差分基于固定 1 MiB 偏移叶块（对同偏移未变内容收益最大）；跨块位移敏感的可变长内容定义分块（FastCDC）列为后续增强。
-- **复用指标**：`SyncReport.reused_bytes` 表示本轮通过 `skip_upload`、跨路径秒传或块级差分而免除了网络传输的字节数；桌面任务卡片摘要显示「本地复用省传 N 字节」。
+- **`PrepareItem.block_hashes`（tag 6）**：客户端对 ≥ 4 MiB 的上传文件发送每个 1 MiB 叶的 32 字节 BLAKE3 哈希紧凑拼接（小文件该字段为空）。服务端校验叶数等于 `expected_leaves(size)` 且由叶列表算出的外层哈希等于 `content_hash` 后才使用。
+- **跨路径 / 跨客户端整文件秒传**：若 `entries` 中已有同 `size` 且同 `content_hash` 的其他活文件（含本批前面刚落盘或同批已暂存校验的同哈希文件按实现可用基准），服务端从该基准文件**同一个打开的文件句柄**逐叶读取字节、在内存算 BLAKE3 并与期望叶哈希核对相等（`verified_copy_leaves`）后才写入稀疏暂存，再写入 `ingest_chunks` / `ingest_ranges`。客户端收到的 `missing_ranges` 为空，**网络传输 0 字节**即完成 `FinishUploads` 与原子落盘。
+- **大文件固定叶块差分**：客户端发送了 `block_hashes` 且目标路径在服务端已有旧版本活文件时，服务端比较旧文件叶哈希与新文件 `block_hashes`（旧文件叶哈希缓存在 `file_blocks` 表，以基准 `content_hash` 为键；首次读取基准时校验其读前/读后 `size/mtime_ns` 不变且总哈希与索引一致；服务端启动时 `prune_file_blocks` 清理不再对应活文件的孤儿缓存），把相同下标的未变叶通过 `verified_copy_leaves` 从基准句柄读实际字节、验哈希后写入稀疏暂存，并只对全新会话调用 `prefill_ingest_leaves` 记录区间。客户端只收到变化叶的 `missing_ranges` 并仅上传这些字节。
+  - 预填叶哈希来自服务端写暂存时实际验证过的内存字节，绝不直接采信客户端或缓存哈希；`FinishUploads` 再由 `ingest_chunks` 的已验证叶哈希算总哈希核对。
+  - `prefill_ingest_leaves` 只允许写入 `received_bytes == 0`（尚无任何区间记录）的全新会话，防止覆盖已有续传进度。预填完成后未变区间已进入 `ingest_ranges`，若后续中断重连，缺失区间仍只含未上传的变化块。基准文件读取/校验异常时在不写预填记录的前提下退回常规区间上传。
+  - 当前差分为**固定 1 MiB 偏移**：对文件头插入导致后续内容整体偏移的场景命中率有限（FastCDC 可变长分块列为后续增强）。
+- **复用指标**：`SyncReport.reused_bytes` 累加 `skip_upload` 免传整文件字节与差分免传未变叶字节（`size - needed`）。桌面卡片摘要格式为 `上传 {} · 下载 {} · 删除保护/回收 {} · 冲突 {} · 实际上传 {} · 下载字节 {} · 版本 {}`，当 `reused_bytes > 0` 时末尾追加 ` · 本地复用省传 {} 字节`。
+- **多流分组原则**：客户端 `transfer_streams` 默认 4、钳制 1–8；上传与下载均按文件大小/剩余字节 LPT 均衡分组、**按文件独占**分配到某一条连接（单个大文件不跨流并行分片），避免多个连接对同一 `transfer_id` 并发 `FinishUploads` 的竞态。
 
-### 10.1 多流并发传输与同批重复内容暂存隔离
+## 11. 桌面集成、迁移与回退
 
-- 客户端配置 `transfer_streams`（桌面与无头默认 4，钳制 1–8）。多文件上传在统一 `PrepareUploads` 之后按剩余待传字节 LPT 均衡分组：第 1 组在主会话连接上传，其余组通过 `std::thread::scope` 并发打开各自独立的辅助 TLS 连接（同样携带令牌 Hello 握手、先对本组发送 `PrepareUploads` 进入服务端上传状态机，再发送 `UploadChunk` 与 `FinishUploads`），按文件独占分组保证任意 `transfer_id` 只由一条连接负责完成校验，避免跨连接 `FinishUploads` 竞态。辅助组失败只标记该组文件留待 outbox 下轮重试，不影响其他已完成分组提交。
-- 多文件下载同样按文件大小 LPT 分组到多条独立 TLS 流并发拉取 `DownloadFiles`；全部成功才推进本地游标，失败则不推进游标，下轮事件重放时按本地哈希跳过已落盘文件。
-- `transfer_id` 由 `(space_key, path, content_hash)` 推导：不同路径的相同内容在同一批中拥有各自独立的暂存 `.part` 文件，不会互相 rename 抢占（跨路径秒传仍通过服务端按哈希查找已有活文件完成）。
+桌面端服务器任务由 `src/remote_tasks.rs` 的 `RemoteTasks` 管理：每个启用且自动运行的任务有独立 OS 工作线程，内部跑 2 worker 的 multi-thread Tokio runtime 驱动 `ClientEngine`；`on_round` 回调把进度、摘要和日志通过应用状态写回。
 
-## 11. 当前分支实现进度与后续里程碑
+- `server_tasks` 表只存 `bundle_path`（注册文件路径）等配置和状态，**不存 `auth_token`**；前端查询的 `Status` JSON 也不含令牌。令牌在每次 `engine_config` 构造和连接时从 `bundle_path` 读取。
+- 首次创建或修改本机目录后，任务 `initialized = false`，必须先执行只读预览：调用 `ClientEngine::preview_migration`（只连接 `Hello` + `GetSnapshot` + 本地扫描，不调用 `PrepareUploads`、不写暂存、不修改任何本地或服务端文件）。预览把两端同名不同内容计为“冲突保留两份”，与首次同步 `base_kind = 0` 触发服务端冲突副本规则一致。确认预览后执行首次同步，成功才把 `initialized` 置 `true` 并开启自动循环。预览样本明细最多 200 条，统计数量覆盖全部路径。
+- 旧 NAS 双向任务迁移：保存高速任务时在同一个 SQLite 事务内把来源旧任务 `tasks.enabled = 0`、`job.sync_mode = "paused"`，保留 `baseline` 列不动，并在 `server_migrations` 记录新旧任务 ID 与 `prev_message` 后刷新内存中的旧任务。回退时先向高速任务发送停止信号并等待退出，再删除 `server_tasks` 行并恢复旧任务为暂停状态（保留旧配置和基线供重新预览确认）；普通移除服务器任务同样只删高速任务行和本机索引目录记录，不动同步文件。
+- **托盘菜单边界**：`src/main.rs` 中托盘 `"now"`（立即同步全部已启用任务）和 `"pause"`（暂停全部）只调用 `Tasks::all(action)`（旧任务管理器），不操作 `RemoteTasks`；服务器任务需在自己的卡片上暂停/启动。`"quit"`（安全退出）设置旧任务退出标志，托盘监控线程检测到 `quitting` 后先调用 `RemoteTasks.shutdown()` 停止全部服务器任务线程，再保存窗口状态并退出进程。
 
-已完成并验证：
+## 12. 当前限制与未实现项汇总（如实清单）
 
-- 工作区包与二进制命名切换、`gui` feature 隔离、无头客户端二进制（无 WebKit/Tauri 动态库链接）。
-- `hoping-sync-proto` 帧编解码、Protobuf 消息与信封、版本区间协商、结构化错误码。
-- `hoping-sync-core` 哈希、区间合并、路径/过滤/冲突命名、三方合并纯函数、`RevTracker`，以及服务端/客户端 SQLite 存储与 CAS/幂等/恢复接口。
-- TLS 1.3 证书初始化与钉住 CA 客户端连接、令牌签发/鉴权/吊销。
-- 服务端 `serve` 常驻监听与完整上传、摄入续传、原子提交/恢复日志、删除回收、事件与快照下发、下载流。
-- 服务端目录外部修改（SMB/本地直写）watcher、自写期望抑制、停机/溢出重扫、无回声版本写入，以及 `commit_signal` 长轮询即时推送。
-- 客户端 `hoping-sync-client-engine` 与无头 CLI `sync-once` / `run`：本地扫描缓存、快照三方对齐、持久 outbox、流式上传下载、冲突双版本保留与收敛、保护删除恢复与传播删除回收。
+以下能力在当前代码中**未实现**，不要误读前文中的预留常量或字段：
 
-桌面 GUI 已接入（独立 `server_tasks` 表与 `src/remote_tasks.rs` 后台任务管理器，每个任务独立 Tokio runtime 线程运行 `ClientEngine`）：
-
-- 注册文件中的 `auth_token` 仅从原 JSON 文件按路径读取，不写入 `tasks.sqlite3`、`server_tasks` 表或返回给前端的 `Status` JSON（有专门单测验证）。
-- 新建或迁移任务首次必须只读预览（`ClientEngine::preview_migration`：仅 `GetSnapshot` + 本地扫描，不调用 `PrepareUploads`、不写暂存、不改本地文件）。预览中同名不同内容记为“冲突保留两份”，与首次同步时 `base_kind=0` 触发服务端冲突副本规则一致。
-- 迁移不删除旧 `tasks` 行也不改写 `baseline` 列：单事务将旧任务 `enabled=0` 且 `job.sync_mode="paused"`，记录 `server_migrations.prev_message` 后刷新旧内存任务。回退发送停止信号后删除高速任务行并恢复旧任务为暂停态（旧任务原配置完整保留）。旧任务和高速任务共享 `tasks.sqlite3`（开启 WAL 和 `busy_timeout`），旧调度 `tick` 与高速任务工作线程互斥隔离。
-
-尚未实现（后续里程碑）：mTLS 证书认证替换令牌、QUIC 与 TCP 端口自适应多路复用（当前多流基于多条独立 TLS/TCP 连接）、单个大文件的跨流并行分片上传、可变长 FastCDC 分块（当前为固定 1 MiB 偏移叶块差分）、小文件聚合压缩、failpoint 断电级故障注入矩阵。旧 GUI 既有 rsync 任务仍走旧引擎，需经显式迁移切换。
+1. 无 `.hoping-sync-versions` 历史版本归档：新引擎覆盖直接原子替换，只保留冲突副本和删除回收目录（旧引擎才写 `.hoping-sync-versions`）。
+2. 无自动垃圾回收：`tombstone_ttl_secs`（默认 30 天，`spaces` 表列）未被任何后台任务读取执行；墓碑行、`changes`、`processed_ops`、服务端/客户端 `.hoping-sync-trash` 持续增长，需手工维护。`file_blocks` 仅在服务端启动时清理孤儿缓存。
+3. 令牌 bundle 明文落盘（依赖文件权限 0600 保管）；无 mTLS 客户端证书；令牌吊销不主动踢掉已建立连接。
+4. 传输仅 TLS 1.3 over TCP，无 QUIC / 多路复用单连接多流；多流靠多条独立 TCP/TLS 连接。
+5. 差分是固定 1 MiB 偏移（非 FastCDC）；单个大文件上传/下载在一条连接内顺序传输（多流只按文件并行）。
+6. 小文件内容无聚合打包压缩（仅 `open_ingest_batch` 把建会话元数据合并为单事务；文件字节仍逐文件按缺失区间发送）。
+7. Space 过滤只能在 `space add --filter-json` 设置，没有事后更新过滤规则的 CLI 子命令（也没有桌面端服务器 Space 过滤编辑 UI）；桌面服务器任务设备名来自 bundle（`--device` 指定），不能单独在桌面表单改 Space 设备名。
+8. 托盘「立即同步全部已启用任务」「暂停全部」只管旧任务，不管服务器任务。
+9. 尚无 failpoint 断电/崩溃注入测试矩阵；CI 已覆盖 x86_64 musl 静态构建与 Docker amd64 镜像 E2E，未覆盖 aarch64 musl 交叉、`--musl-both`、`buildx --push` 多架构推送、ARM64 实机与 Windows 桌面实机。

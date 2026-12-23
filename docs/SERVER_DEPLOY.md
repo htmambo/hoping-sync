@@ -6,7 +6,7 @@
 
 - **传输通道**：当前线上引擎为 **TLS 1.3 over TCP**（Rustls + ring），长轮询即时推送复用同一条持久 TCP/TLS 连接。默认监听端口 `8443`（TCP）。Docker/防火墙只需放行 **TCP 8443**（QUIC/UDP 尚未接入线上监听）。
 - **服务端身份认证**：首次 `init` 在数据目录生成私有根 CA（`ca.pem`、`ca-key.pem`）与服务器证书（`server.pem`、`server-key.pem`）。客户端通过注册文件中的 `ca_pem` 钉住该 CA 证书（不依赖域名/IP 证书或公共 CA）。`ca-key.pem` 和客户端私钥/令牌务必保密。
-- **客户端访问令牌**：管理员用 `client invite` 按 Space 和设备签发高熵令牌，数据库只保存哈希。建议用 `--out bundle.json` 输出包含服务器地址、Space、令牌和 CA PEM 的注册文件（权限 `0600`），直接发给对应客户端使用。吊销用 `client revoke --client-id <id>`，新连接立即被拒。
+- **客户端访问令牌**：管理员用 `client invite` 按 Space 和设备签发高熵令牌，数据库只保存令牌的 BLAKE3 哈希。建议用 `--out bundle.json` 输出注册文件（权限 `0600`），它包含服务器地址、Space、**明文 `auth_token`** 和 CA PEM，务必像私钥一样安全传输和保管，不要放在会被系统清理的临时目录里供桌面任务长期引用。吊销用 `client revoke --client-id <id>`：**新连接握手立即被拒**，但**已经建立的持久 TLS 连接不会主动断开**（客户端重连或服务端重启 `serve` 后才会彻底下线；要立即强制全部下线可吊销后重启服务）。
 - **NAS 无公网 IP 场景**：客户端通过 Tailscale / ZeroTier 虚拟 IPv4/域名地址直连 NAS 上的服务端即可（客户端只拨出连接，NAT 无阻碍），注册文件的 `--server-addr` 填该地址与端口（如 `100.x.y.z:8443`）。
 
 ## 2. 方式一：二进制安装包 + systemd（VPS 或支持 systemd 的 NAS）
@@ -27,8 +27,11 @@ python3 scripts/package_server.py
 #    并配置对应 target linker（见下文）。
 python3 scripts/package_server.py --musl-both
 
-# 4) 校验产物目录所有 .tar.gz 的 SHA-256 与文件完整性
-python3 scripts/package_server.py --verify
+# 4) 校验产物目录所有 .tar.gz 的 SHA-256 与文件完整性（注意参数为 --out-dir）
+python3 scripts/package_server.py --verify --out-dir dist/server
+
+# 也可以直接下载 GitHub Actions 已构建并沙箱验证过的 x86_64 musl 静态包（产物保留 7 天）
+gh run download <运行ID> -R htmambo/hoping-sync -n hoping-sync-server-x86_64-musl -D ./server-pkg
 ```
 
 交叉编译 `ring` 和内置 SQLite 需要对应架构的 C 编译器。可在环境变量或 `.cargo/config.toml` 指定 linker，例如：
@@ -163,7 +166,7 @@ durability_strict = false
 - **多客户端并发**：服务端按 Space 短锁串行化提交、按路径 `entry_rev` 乐观并发检查、`processed_ops` 幂等去重，无跨整个网络传输的根目录 `flock`。
 - **备份**：`/data` 目录中的 `server.sqlite3`（含 `-wal`/`-shm`）是活跃 SQLite 库，不要在高频写入时直接 `cp` 单文件。推荐停机后快照，或用 SQLite 在线备份命令（`sqlite3 server.sqlite3 ".backup '/备份路径/server-backup.sqlite3'"`）并同时备份 `server.toml`、`ca.pem`、`ca-key.pem`、`server.pem`、`server-key.pem` 与各 Space 数据目录。只恢复数据库而丢失数据目录密钥/文件会导致哈希或 TLS 信任不一致。
 - **安全边界**：新引擎同步目录要求普通文件，遇到符号链接会报错提示（保护重定向）；路径严格拒绝 `..`、内部 `.hoping-sync-` 前缀、Windows 保留名及大小写/NFC 冲突。令牌目前通过 TLS 加密通道提交而非独立 mTLS 客户端证书（列入后续加固项）。
-- **空间膨胀**：历史版本目录暂未自动按容量清理（版本历史为后续异步增强项），回收目录 `.hoping-sync-trash` 和墓碑日志按保留策略增长，请定期关注磁盘空间并在客户端/服务端删除策略明确后维护。
+- **覆盖历史版本与空间膨胀（重要）**：新引擎**覆盖文件时不写 `.hoping-sync-versions/`**（直接原子 rename 替换，该目录只属于旧双向引擎）。新引擎保留的额外副本只有「冲突副本」（保留两份）和 `.hoping-sync-trash/` 回收目录。此外，**目前没有后台垃圾清理任务**：`spaces.tombstone_ttl_secs`（默认 30 天）只是预留字段，墓碑行、`changes` 版本日志、`processed_ops` 幂等记录以及服务端/客户端的 `.hoping-sync-trash` 都会持续累积；`file_blocks` 叶哈希缓存只在服务端启动时清理孤儿项。请定期监控磁盘空间，并在所有客户端暂停、服务端停机后手工清理过期回收目录；重要数据请另行独立备份，不能只依赖回收目录。
 
 ## 6. 自动化测试
 
@@ -184,10 +187,12 @@ python3 scripts/smoke_server_e2e.py
 
 ## 7. GitHub Actions CI
 
-仓库新增 `.github/workflows/server-ci.yml`（推送到 `main` 或 `feat/**`、PR 到 `main` 或手动触发），包含三个独立 job：
+仓库包含 `.github/workflows/server-ci.yml`（推送到 `main` 或 `feat/**`、PR 到 `main` 或手动触发；纯 `docs/**` 或 `**.md` 改动通过 `paths-ignore` 跳过），包含三个独立 job。最近一次全绿运行：<https://github.com/htmambo/hoping-sync/actions/runs/51261193609>。
 
-- **`rust-tests`（`ubuntu-24.04`）**：安装 Tauri Linux 依赖与 rsync 并先运行 `check_environment.py`（固定 Ubuntu 24.04 是因为其 rsync 为 3.2.7，满足 `--secluded-args` 要求）。依次跑全工作区 `cargo test`、双模式严格 clippy、桌面打包 dry-run、`test_package_server.py`，最后构建无头客户端并运行 `scripts/smoke_server_e2e.py` 真实二进制冒烟（其中也会执行 Linux 专属的 Agent/inotify/本地 rsync 测试分支）。
+- **`rust-tests`（`ubuntu-24.04`）**：安装 Tauri Linux 依赖与 rsync 并先运行 `check_environment.py`（固定 Ubuntu 24.04 是因为其 rsync 为 3.2.7，满足 `--secluded-args` 要求）。依次跑全工作区 `cargo test --all-targets`、双模式严格 clippy（含 `--no-default-features`）、桌面打包 dry-run、`test_package_server.py` 和 `test_check_environment.py`，最后构建无头客户端并运行 `scripts/smoke_server_e2e.py` 真实二进制冒烟（其中也会执行 Linux 专属的 Agent/inotify/本地 rsync 测试分支）。
 - **`musl-release`（`ubuntu-24.04`）**：安装 `musl-tools` 并设置 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc` 与 `CC_x86_64_unknown_linux_musl`，真实编译 `x86_64-unknown-linux-musl` 静态服务端二进制；用 `readelf -l` 断言无 `INTERP` 动态加载段、直接在本机执行二进制，再用 `package_server.py` 打包并 `--verify`、解包后用 `install.sh --no-systemd` 做沙箱安装，最后上传 7 天有效期的 CI 构建产物。
 - **`docker-e2e`（`ubuntu-24.04`）**：构建无头 Linux 测试客户端，通过 `docker buildx build --load` 实际构建 `packaging/server/Dockerfile` musl 镜像（启用 `CARGO_PROFILE_RELEASE_STRIP=symbols` 裁剪符号）；拷出镜像内二进制用 `readelf` 检查无 `INTERP` 动态加载段且 `file` 匹配 `static-pie linked`/`statically linked`（Alpine 新工具链默认生成静态 PIE，描述文本与旧版非 PIE 略有差异），再运行 `scripts/smoke_server_container.py`：验证容器映射端口供宿主机客户端同步、写入落盘到宿主机 bind mount、宿主机直接改 bind mount 触发容器内 watcher 推送给在线客户端、`docker stop` 后 `State.ExitCode == 0`（PID 1 收到 SIGTERM 优雅退出）以及容器重启后 `/data` 卷 CA/数据库保持不变。
 
 `scripts/smoke_server_container.py` 需在原生 Linux Docker 上运行（依赖宿主机对 bind mount 写入触发容器内 inotify；macOS Docker Desktop 的文件共享层对 inotify 传播有限制）。
+
+**CI 未覆盖的部署路径**：CI 的 musl 原生交叉 job 只构建 **x86_64**（Docker job 在 amd64 runner 上构建本机 `amd64` 镜像 `--load`，未做 `--push`）。`package.py` / `package_server.py --musl-both` 的 **aarch64 musl 交叉编译**、Docker `buildx --platform linux/amd64,linux/arm64 --push` 多架构构建推送、ARM64 真机运行以及 `--no-systemd` 在部分非 systemd NAS 发行版上的自启动集成尚未在 CI 或实机跑通；在这些环境首次部署时建议先按本指南在目标设备本地验证一次。
