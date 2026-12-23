@@ -1,0 +1,174 @@
+name: Server & Protocol CI
+
+'on':
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+
+jobs:
+  rust-tests:
+    name: Rust tests, clippy and host E2E (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config file curl ca-certificates \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev \
+            rsync openssh-client
+
+      - name: Verify runner rsync meets 3.2.7 requirement
+        run: |
+          rsync --version | head -1
+          python3 scripts/check_environment.py
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo tests (all workspace targets)
+        run: cargo test --workspace --locked --all-targets
+
+      - name: Clippy (all features and headless no-default-features)
+        run: |
+          cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+          cargo clippy -p hoping-sync-client --no-default-features --locked --all-targets -- -D warnings
+
+      - name: Desktop packaging dry-run and server packaging script tests
+        run: |
+          python3 scripts/package.py --dry-run
+          python3 scripts/test_package_server.py
+
+      - name: Build headless client and run real-binary E2E
+        run: |
+          cargo build --locked -p hoping-sync-client --no-default-features --bin hoping-sync-client
+          python3 scripts/smoke_server_e2e.py \
+            --server-bin target/debug/hoping-sync-server \
+            --client-bin target/debug/hoping-sync-client
+
+  musl-release:
+    name: Static musl binary build, package and sandbox install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: x86_64-linux-musl-gcc
+      CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev perl make binutils
+
+      - name: Setup Rust toolchain with musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static x86_64 musl server binary
+        run: |
+          cargo build --release --locked -p hoping-sync-server --bin hoping-sync-server --target x86_64-unknown-linux-musl
+          BIN=target/x86_64-unknown-linux-musl/release/hoping-sync-server
+          file "$BIN"
+          if readelf -l "$BIN" | grep -q INTERP; then
+            echo "musl binary unexpectedly has a dynamic INTERP segment" >&2
+            exit 1
+          fi
+          "$BIN" --version
+
+      - name: Package musl binary, verify and test sandbox install
+        run: |
+          python3 scripts/package_server.py \
+            --bin target/x86_64-unknown-linux-musl/release/hoping-sync-server \
+            --targets x86_64-unknown-linux-musl
+          python3 scripts/package_server.py --verify --out-dir dist/server
+          TMP=$(mktemp -d)
+          tar -xzf dist/server/*.tar.gz -C "$TMP"
+          PKG=$(find "$TMP" -maxdepth 1 -type d -name 'hoping-sync-server-*' | head -1)
+          "$PKG/install.sh" --prefix "$TMP/usr" --data-dir "$TMP/data" --no-systemd --listen 127.0.0.1:18443
+          "$TMP/usr/bin/hoping-sync-server" --data-dir "$TMP/data" status --json
+          rm -rf "$TMP"
+
+      - name: Upload musl release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: hoping-sync-server-x86_64-musl
+          path: |
+            dist/server/*.tar.gz
+            dist/server/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  docker-e2e:
+    name: Docker musl image build and container E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install file utility
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends file
+
+      - name: Setup Rust toolchain for host headless test client
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build host headless client
+        run: cargo build --locked -p hoping-sync-client --no-default-features --bin hoping-sync-client
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build musl Docker image
+        run: docker buildx build --load --progress=plain -f packaging/server/Dockerfile -t hoping-sync-server:ci .
+
+      - name: Verify container runs static binary
+        run: |
+          docker run --rm hoping-sync-server:ci --version
+          docker create --name hs-file-check hoping-sync-server:ci
+          docker cp hs-file-check:/usr/local/bin/hoping-sync-server "$RUNNER_TEMP/hoping-sync-server"
+          docker rm hs-file-check
+          file "$RUNNER_TEMP/hoping-sync-server"
+          file "$RUNNER_TEMP/hoping-sync-server" | grep -q 'statically linked'
+
+      - name: Run container end-to-end smoke test
+        run: |
+          python3 scripts/smoke_server_container.py \
+            --image hoping-sync-server:ci \
+            --client-bin target/debug/hoping-sync-client
