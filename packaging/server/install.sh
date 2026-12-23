@@ -66,6 +66,9 @@ TMP_BIN="$PREFIX/bin/.hoping-sync-server.install.$$"
 case "$BIN_PATH$DATA_DIR$UNIT_PATH" in
     *'|'*) echo "路径不能包含 '|' 字符" >&2; exit 2 ;;
 esac
+case "$PREFIX$DATA_DIR$SERVICE_USER$GROUP_NAME" in
+    *$'\n'*) echo "路径、用户和组名不能包含换行符" >&2; exit 2 ;;
+esac
 
 run_cmd() {
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -77,7 +80,18 @@ run_cmd() {
     fi
 }
 
+systemd_escape() {
+    local value="$1"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//%/%%}"
+    printf '"%s"' "$value"
+}
+
 render_unit() {
+    local escaped_bin escaped_data
+    escaped_bin="$(systemd_escape "$BIN_PATH")"
+    escaped_data="$(systemd_escape "$DATA_DIR")"
     while IFS= read -r line || [ -n "$line" ]; do
         if [ "$line" = "@USER_LINES@" ]; then
             if [ "$SERVICE_USER" != "root" ]; then
@@ -85,27 +99,29 @@ render_unit() {
             fi
             continue
         fi
-        line="${line//@BIN@/$BIN_PATH}"
-        line="${line//@DATA_DIR@/$DATA_DIR}"
+        line="${line//@BIN@/$escaped_bin}"
+        line="${line//@DATA_DIR@/$escaped_data}"
         printf '%s\n' "$line"
     done < "$UNIT_TEMPLATE"
 }
 
 HAS_SYSTEMCTL=0
-if [ "$NO_SYSTEMD" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
+if command -v systemctl >/dev/null 2>&1; then
     HAS_SYSTEMCTL=1
 fi
 
 if [ "$DO_UNINSTALL" -eq 1 ]; then
-    if [ "$HAS_SYSTEMCTL" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
-        systemctl disable --now hoping-sync-server.service >/dev/null 2>&1 || true
-    else
-        run_cmd systemctl disable --now hoping-sync-server.service
+    if [ "$NO_SYSTEMD" -eq 0 ] && [ "$HAS_SYSTEMCTL" -eq 1 ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            run_cmd systemctl disable --now hoping-sync-server.service
+        else
+            systemctl disable --now hoping-sync-server.service >/dev/null 2>&1 || true
+        fi
     fi
     run_cmd rm -f "$UNIT_PATH"
     run_cmd rm -f "$BIN_PATH"
-    if [ "$HAS_SYSTEMCTL" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
-        systemctl daemon-reload || true
+    if [ "$NO_SYSTEMD" -eq 0 ] && [ "$HAS_SYSTEMCTL" -eq 1 ]; then
+        run_cmd systemctl daemon-reload || true
     fi
     echo "已卸载二进制与 systemd 单元（数据目录 $DATA_DIR 与同步文件均保留）"
     exit 0

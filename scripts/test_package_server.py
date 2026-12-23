@@ -7,6 +7,7 @@
 import hashlib
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -87,9 +88,63 @@ class PackageServerTests(unittest.TestCase):
             ])
             self.assertIn("User=syncsvc", r.stdout)
             self.assertIn("Group=syncgrp", r.stdout)
-            self.assertIn(f"ExecStart={prefix}/bin/hoping-sync-server --data-dir {data_dir} serve", r.stdout)
+            expected = f'ExecStart="{prefix}/bin/hoping-sync-server" --data-dir "{data_dir}" serve'
+            self.assertIn(expected, r.stdout)
             self.assertFalse(prefix.exists(), "--dry-run must not create prefix directory")
             self.assertFalse(data_dir.exists(), "--dry-run must not create data directory")
+
+    def test_uninstall_without_systemctl_removes_binary_and_preserves_data(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prefix = root / "prefix"
+            data_dir = root / "data"
+            installed = prefix / "bin" / "hoping-sync-server"
+            installed.parent.mkdir(parents=True)
+            installed.write_text("binary")
+            data_dir.mkdir()
+            (data_dir / "ca.pem").write_text("keep")
+            empty_path = root / "empty-path"
+            empty_path.mkdir()
+            for command in ("dirname", "rm"):
+                target = shutil.which(command)
+                assert target
+                (empty_path / command).symlink_to(target)
+            env = dict(os.environ, PATH=str(empty_path))
+            result = run([
+                "/bin/bash", str(INSTALLER), "--uninstall", "--prefix", str(prefix),
+                "--data-dir", str(data_dir),
+            ], env=env)
+            self.assertEqual(result.returncode, 0)
+            self.assertFalse(installed.exists())
+            self.assertEqual((data_dir / "ca.pem").read_text(), "keep")
+
+    def test_dry_run_uninstall_without_systemd_skips_systemctl(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td) / "prefix"
+            result = run([
+                "bash", str(INSTALLER), "--dry-run", "--uninstall", "--no-systemd",
+                "--prefix", str(prefix),
+            ])
+            self.assertNotIn("systemctl", result.stdout)
+            self.assertIn("hoping-sync-server", result.stdout)
+            self.assertFalse(prefix.exists())
+
+    def test_unit_quotes_paths_for_systemd(self):
+        with tempfile.TemporaryDirectory(prefix="server install ") as td:
+            root = Path(td)
+            dummy = root / "dummy-bin"
+            dummy.write_text("#!/bin/sh\nexit 0\n")
+            dummy.chmod(0o755)
+            prefix = root / 'prefix space%\\"quoted'
+            data_dir = root / 'data space%\\"quoted'
+            result = run([
+                "bash", str(INSTALLER), "--dry-run", "--bin", str(dummy),
+                "--prefix", str(prefix), "--data-dir", str(data_dir),
+            ])
+            expected_bin = str(prefix / "bin" / "hoping-sync-server").replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
+            expected_data = str(data_dir).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
+            expected = f'ExecStart="{expected_bin}" --data-dir "{expected_data}" serve'
+            self.assertIn(expected, result.stdout)
 
     def test_real_sandbox_install_and_upgrade_preserves_keys(self):
         with tempfile.TemporaryDirectory() as td:

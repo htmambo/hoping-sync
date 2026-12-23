@@ -69,7 +69,7 @@ sudo ./install.sh --listen 0.0.0.0:8443
 - 生成并安装 `/etc/systemd/system/hoping-sync-server.service`（`ProtectSystem=full`、`NoNewPrivileges=yes`、`PrivateTmp=yes` 等加固项；暂存文件全部在 Space 同步根目录内而非 `/tmp`，因此 `PrivateTmp` 不影响同步）。
 - 默认非交互使用 root 运行；指定普通用户：`sudo ./install.sh --user syncuser`（自动渲染 `User=`/`Group=` 并 `chown -R` 数据目录，请确认该用户对 Space 同步目录也有读写权限）。
 - 升级：解压新版包再次执行同一 `./install.sh`。systemd 发送 `SIGTERM`，服务端已实现 SIGINT/SIGTERM 优雅退出（`TimeoutStopSec=20s`），中断的上传暂存与批次恢复日志在重启后自动恢复。
-- 预览安装动作不改动系统：`./install.sh --dry-run`；只装二进制不用 systemd：加 `--no-systemd`；卸载（保留数据）：`sudo ./install.sh --uninstall`。
+- 预览安装动作不改动系统：`./install.sh --dry-run`；只装二进制不用 systemd：加 `--no-systemd`；卸载（保留数据）：`sudo ./install.sh --uninstall`。在没有 `systemctl` 的环境中，卸载仍会移除安装的二进制并保留数据目录；`--no-systemd` 会跳过所有 systemd 操作。systemd 单元会将二进制和数据目录作为带引号的完整参数传递，支持空格、反斜杠、双引号和百分号，路径不能包含换行。dry-run 只显示当前检测到的可执行动作，不创建或删除文件。
 
 ### 创建 Space 与签发客户端注册文件
 

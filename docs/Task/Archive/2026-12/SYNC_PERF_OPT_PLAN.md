@@ -98,5 +98,3 @@
 - 已落地 8 项优化（T-1/T-2/T-3/T-4/T-5/T-6/T-7/T-10），FR-8（prost bytes 分配）与 FR-9（辅助流重握手）经 Phase 1 Critic 评审定为 WONTFIX（收益不抵复杂度）。
 - 全部代码未提交（遵循 commit trigger 规则，等待用户显式指令）。
 - 遗留说明：本机仓库路径 `/Volumes/Workarea` 含符号链接导致顶层 `hoping-sync-client` 30 个路径 realpath 测试预存在失败；若在真实非链接路径 checkout 下运行应可通过，CI（Linux 非链接路径）此前一直绿。
-
-

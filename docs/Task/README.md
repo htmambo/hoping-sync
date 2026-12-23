@@ -6,7 +6,7 @@
 
 ## 活跃任务
 
-（无）
+- 实施中 [服务端同步审查问题落地方案](Active/SERVER_REVIEW_FIXES_PLAN.md)
 
 ## 已完成
 
