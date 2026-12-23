@@ -944,6 +944,7 @@ async fn handle_client_batch(
                     path: c.path,
                     filter_version: c.filter_version,
                     origin_client: c.origin_client,
+                    origin_device: c.origin_device,
                 })
                 .collect()
         };

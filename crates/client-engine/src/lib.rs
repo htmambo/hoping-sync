@@ -73,7 +73,7 @@ pub struct SyncFileItem {
     /// Server revision of the file entry or snapshot where this change came from.
     #[serde(default)]
     pub rev: i64,
-    /// Origin label (local device name, 其他设备, 服务端, 服务端外部写入, 服务端恢复).
+    /// Origin label (originating device name, client id fallback, 服务端外部写入, 服务端快照, etc.).
     #[serde(default)]
     pub source: String,
 }
@@ -1281,7 +1281,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             }
         }
         let local_vec: Vec<(String, Option<LocalEntryRecord>)> = local_updates.into_iter().collect();
-        store.commit_applied_events(&space_key, state.last_server_rev, snapshot_rev, &base_updates, &local_vec)?;
+        store.commit_applied_events(&space_key, state.last_server_rev, snapshot_rev, Some(fv as i64), &base_updates, &local_vec)?;
         state.last_server_rev = snapshot_rev;
         state.filter_version = fv as i64;
         state.base_initialized = true;
@@ -1569,7 +1569,15 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             session.need_snapshot = true;
             break;
         };
-        let origin_source = if event.origin_client == "server-external" { "服务端外部写入" } else { "其他设备" };
+        let origin_source = if event.origin_client == "server-external" {
+            "服务端外部写入".to_string()
+        } else if !event.origin_device.is_empty() {
+            event.origin_device.clone()
+        } else if !event.origin_client.is_empty() {
+            event.origin_client.clone()
+        } else {
+            "其他设备".into()
+        };
         if event.kind == event_kind::DELETE || meta.kind == KIND_DELETED as u32 {
             let clean_local = local_map.get(&path).is_some_and(|lf| {
                 base_map.get(&path).and_then(|b| b.content_hash).is_some_and(|bh| bh == lf.hash)
@@ -1622,7 +1630,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
 
     let base_vec: Vec<BaseEntryUpdate> = base_updates.into_values().collect();
     let local_vec: Vec<(String, Option<LocalEntryRecord>)> = local_updates.into_iter().collect();
-    store.commit_applied_events(&space_key, state.last_server_rev, cursor, &base_vec, &local_vec)?;
+    store.commit_applied_events(&space_key, state.last_server_rev, cursor, None, &base_vec, &local_vec)?;
     if !to_ack_outbox.is_empty() {
         store.ack_outbox(&to_ack_outbox)?;
     }

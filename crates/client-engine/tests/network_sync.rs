@@ -367,7 +367,7 @@ async fn protected_deletion_restores_local_and_propagated_delete_recycles_remote
     assert!(!del_server.sync_root.join("drop.txt").exists());
     let rcb = cb.sync_once().await.unwrap();
     assert_eq!(rcb.deleted_files, 1, "{rcb:?}");
-    assert!(rcb.items.iter().any(|i| i.path == "drop.txt" && i.direction == "del_down"), "{rcb:?}");
+    assert!(rcb.items.iter().any(|i| i.path == "drop.txt" && i.direction == "del_down" && i.source == "pc-a"), "{rcb:?}");
     assert!(!rb.join("drop.txt").exists(), "remote propagated delete must remove clean local file; report={rcb:?}");
     assert!(!tree_files(&rb).contains_key("drop.txt"));
     assert!(fs::read_dir(rb.join(".hoping-sync-trash")).unwrap().count() >= 1, "client keeps deleted file in local trash");

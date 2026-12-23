@@ -1019,7 +1019,7 @@ mod tests {
                 local_root: peer_local.clone(),
                 server_addr: server.addr.clone(),
                 server_ca_pem: server.ca_pem.clone().into_bytes(),
-                auth_token: server.token.clone(),
+                auth_token: server.runtime.issue_token("docs", "peer-device").unwrap(),
                 space_name: "docs".into(),
                 device_name: "peer-device".into(),
                 poll_interval_ms: 1000,
@@ -1044,7 +1044,7 @@ mod tests {
             {
                 let item = mgr.list().unwrap().into_iter().find(|s| s.id == id).unwrap();
                 let del_down = item.recent_files.iter().find(|f| f.name == "下载文件.txt" && f.direction == "del_down").unwrap();
-                assert!(matches!(del_down.source.as_str(), "其他设备" | "服务端外部写入" | "服务端快照"), "{del_down:?}");
+                assert_eq!(del_down.source, "peer-device", "{del_down:?}");
                 assert!(del_down.rev > 0 && del_down.time > 0);
             }
             assert!(logs.iter().any(|m| m.contains("本机删除已同步：子目录/上传文件.bin")), "{logs:?}");

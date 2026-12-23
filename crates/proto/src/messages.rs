@@ -97,6 +97,8 @@ pub struct EventOp {
     pub filter_version: u32,
     #[prost(string, tag = "6")]
     pub origin_client: String,
+    #[prost(string, tag = "7")]
+    pub origin_device: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

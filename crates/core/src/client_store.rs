@@ -227,6 +227,7 @@ impl ClientStore {
         space_id: &str,
         expected_prev_rev: i64,
         new_rev: i64,
+        filter_version: Option<i64>,
         base_changes: &[BaseEntryUpdate],
         local_changes: &[(String, Option<LocalEntryRecord>)],
     ) -> Result<(), String> {
@@ -262,7 +263,10 @@ impl ClientStore {
                 }
             }
         }
-        tx.execute("UPDATE spaces_state SET last_server_rev=?2 WHERE space_id=?1", params![space_id, new_rev]).map_err(|err| err.to_string())?;
+        tx.execute(
+            "UPDATE spaces_state SET last_server_rev=?2, filter_version=COALESCE(?3, filter_version), base_initialized=1 WHERE space_id=?1",
+            params![space_id, new_rev, filter_version],
+        ).map_err(|err| err.to_string())?;
         tx.commit().map_err(|err| err.to_string())
     }
 
@@ -447,8 +451,12 @@ mod tests {
         assert!(store.space_state("s1").unwrap().unwrap().base_initialized);
 
         let changes = vec![BaseEntryUpdate { path: "a".into(), delete: true, value: None }];
-        assert!(store.commit_applied_events("s1", 2, 4, &changes, &[]).is_err());
-        store.commit_applied_events("s1", 3, 4, &changes, &[]).unwrap();
+        assert!(store.commit_applied_events("s1", 2, 4, None, &changes, &[]).is_err());
+        store.commit_applied_events("s1", 3, 4, Some(2), &changes, &[]).unwrap();
         assert_eq!(store.base_count().unwrap(), 0);
+        let state = store.space_state("s1").unwrap().unwrap();
+        assert_eq!(state.last_server_rev, 4);
+        assert_eq!(state.filter_version, 2);
+        assert!(state.base_initialized);
     }
 }

@@ -257,6 +257,7 @@ pub struct ChangeRecord {
     pub event_kind: u32,
     pub entry: EntryRecord,
     pub origin_client: String,
+    pub origin_device: String,
     pub filter_version: u32,
 }
 
@@ -713,7 +714,11 @@ impl ServerStore {
     pub fn changes_since(&self, space_id: i64, after_rev: i64, limit: usize) -> Result<Vec<ChangeRecord>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT rev,path,kind,size,mtime_ns,content_hash,origin_client,filter_version FROM changes WHERE space_id=?1 AND rev>?2 ORDER BY rev LIMIT ?3")
+            .prepare(
+                "SELECT ch.rev,ch.path,ch.kind,ch.size,ch.mtime_ns,ch.content_hash,ch.origin_client,ch.filter_version,COALESCE(c.device_name,'') \
+                 FROM changes ch LEFT JOIN clients c ON c.id=ch.origin_client \
+                 WHERE ch.space_id=?1 AND ch.rev>?2 ORDER BY ch.rev LIMIT ?3",
+            )
             .map_err(|err| err.to_string())?;
         let rows = stmt
             .query_map(params![space_id, after_rev, limit as i64], |row| {
@@ -726,11 +731,12 @@ impl ServerStore {
                     row.get::<_, Option<Vec<u8>>>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?,
                 ))
             })
             .map_err(|err| err.to_string())?;
         rows.map(|row| {
-            let (rev, path, event_kind, size, mtime_ns, hash, origin_client, filter_version) = row.map_err(|err| err.to_string())?;
+            let (rev, path, event_kind, size, mtime_ns, hash, origin_client, filter_version, origin_device) = row.map_err(|err| err.to_string())?;
             let kind = match event_kind {
                 EVENT_DELETE => KIND_DELETED,
                 EVENT_UPSERT_DIR => KIND_DIR,
@@ -742,6 +748,7 @@ impl ServerStore {
                 event_kind,
                 entry: EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev: rev },
                 origin_client,
+                origin_device,
                 filter_version: filter_version as u32,
             })
         })
