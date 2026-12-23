@@ -88,6 +88,16 @@ systemd_escape() {
     printf '"%s"' "$value"
 }
 
+replace_token() {
+    local text="$1" token="$2" replacement="$3" result="" prefix
+    while [[ "$text" == *"$token"* ]]; do
+        prefix="${text%%$token*}"
+        result="$result$prefix$replacement"
+        text="${text#*$token}"
+    done
+    REPLY="$result$text"
+}
+
 render_unit() {
     local escaped_bin escaped_data
     escaped_bin="$(systemd_escape "$BIN_PATH")"
@@ -99,8 +109,10 @@ render_unit() {
             fi
             continue
         fi
-        line="${line//@BIN@/$escaped_bin}"
-        line="${line//@DATA_DIR@/$escaped_data}"
+        replace_token "$line" "@BIN@" "$escaped_bin"
+        line="$REPLY"
+        replace_token "$line" "@DATA_DIR@" "$escaped_data"
+        line="$REPLY"
         printf '%s\n' "$line"
     done < "$UNIT_TEMPLATE"
 }

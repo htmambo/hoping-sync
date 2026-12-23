@@ -90,7 +90,8 @@ strong { color: var(--accent); font-size: 13px; }
 #srvPoll { width: 96px; }
 .srvHint { line-height: 1.5; }
 .srvPreview { font-size: 13px; background: var(--line); border-radius: 8px; padding: 8px 10px; }
-.srvRecent { display: grid; gap: 2px; font-size: 13px; background: var(--line); border-radius: 8px; padding: 6px 12px; }
+.srvRecent { display: grid; gap: 3px; font-size: 13px; background: var(--line); border-radius: 8px; padding: 6px 12px; max-height: 320px; overflow-y: auto; }
+.srvRecentCommit { flex-shrink: 0; font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .srvRecentItem { display: flex; align-items: center; justify-content: space-between; gap: 12px; line-height: 1.5; }
 .srvRecentName { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .srvRecentMeta { flex-shrink: 0; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
@@ -103,3 +104,4 @@ article p, details div { white-space: pre-wrap; overflow-wrap: anywhere; line-he
 summary { cursor: pointer; color: var(--accent); }
 details div { font-size: 13px; padding-top: 6px; }
 @media (max-height: 680px) { fieldset { gap: 9px; padding: 12px; } main { padding-block: 10px; gap: 10px; } }
+@media (max-width: 800px) { .srvRecentCommit { display: none; } }

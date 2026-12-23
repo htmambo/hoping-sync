@@ -70,6 +70,12 @@ pub struct SyncFileItem {
     /// "up" = uploaded, "down" = downloaded, "del_up" = local deletion committed on server,
     /// "del_down" = remote deletion applied locally.
     pub direction: String,
+    /// Server revision of the file entry or snapshot where this change came from.
+    #[serde(default)]
+    pub rev: i64,
+    /// Origin label (local device name, 其他设备, 服务端, 服务端外部写入, 服务端恢复).
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -121,6 +127,8 @@ struct DownloadTask {
     size: u64,
     mtime_ns: i64,
     hash: Digest,
+    entry_rev: i64,
+    source: String,
 }
 
 fn idle_long_poll_sync(
@@ -833,6 +841,8 @@ fn plan_snapshot_alignment(
                             size: srv.size.max(0) as u64,
                             mtime_ns: srv.mtime_ns,
                             hash: srv.content_hash.unwrap_or_default(),
+                            entry_rev: srv.entry_rev,
+                            source: "服务端".into(),
                         });
                         base_updates.push(BaseEntryUpdate { path: path.clone(), delete: false, value: Some(entry_value_from_record(srv)) });
                     }
@@ -1223,7 +1233,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                         local_trash_file(root, path)?;
                     }
                     report.deleted_files += 1;
-                    report.items.push(SyncFileItem { path: path.clone(), size: old.size.max(0) as u64, direction: "del_down".into() });
+                    report.items.push(SyncFileItem { path: path.clone(), size: old.size.max(0) as u64, direction: "del_down".into(), rev: snapshot_rev, source: "服务端快照".into() });
                     if report.messages.len() < 50 {
                         report.messages.push(format!("远端删除已在本机生效：{path}"));
                     }
@@ -1248,7 +1258,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         report.bytes_downloaded += dl_bytes;
         report.downloaded_files += dl_count;
         for dl in &downloads {
-            report.items.push(SyncFileItem { path: dl.path.clone(), size: dl.size, direction: "down".into() });
+            report.items.push(SyncFileItem { path: dl.path.clone(), size: dl.size, direction: "down".into(), rev: dl.entry_rev, source: dl.source.clone() });
         }
 
         // Fix stamp on downloaded entries so cached hashes are reused next scan.
@@ -1460,13 +1470,13 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                         let size = item.entry.as_ref().map(|e| e.size).unwrap_or_else(|| {
                             outbox.iter().find(|op| op.op_id == item.op_id).map_or(0, |op| op.size)
                         });
-                        report.items.push(SyncFileItem { path: item.detail_path.clone(), size, direction: "up".into() });
+                        report.items.push(SyncFileItem { path: item.detail_path.clone(), size, direction: "up".into(), rev: item.server_entry_rev, source: cfg.device_name.clone() });
                     } else if item.outcome == "deleted" {
                         let size = item.entry.as_ref().map(|e| e.size).unwrap_or_else(|| {
                             outbox.iter().find(|op| op.op_id == item.op_id).map_or(0, |op| op.size)
                         });
                         report.deleted_files += 1;
-                        report.items.push(SyncFileItem { path: item.detail_path.clone(), size, direction: "del_up".into() });
+                        report.items.push(SyncFileItem { path: item.detail_path.clone(), size, direction: "del_up".into(), rev: item.server_entry_rev, source: cfg.device_name.clone() });
                         if report.messages.len() < 50 {
                             report.messages.push(format!("本机删除已同步：{}", item.detail_path));
                         }
@@ -1483,6 +1493,8 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                                     size: server_entry.size,
                                     mtime_ns: server_entry.mtime_ns,
                                     hash: rec.content_hash.unwrap_or_default(),
+                                    entry_rev: server_entry.entry_rev,
+                                    source: "服务端".into(),
                                 });
                                 base_updates.insert(item.request_path.clone(), BaseEntryUpdate { path: item.request_path.clone(), delete: false, value: Some(entry_value_from_record(&rec)) });
                             }
@@ -1495,6 +1507,8 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                                     size: copy_entry.size,
                                     mtime_ns: copy_entry.mtime_ns,
                                     hash: rec.content_hash.unwrap_or_default(),
+                                    entry_rev: copy_entry.entry_rev,
+                                    source: "冲突副本".into(),
                                 });
                                 base_updates.insert(item.detail_path.clone(), BaseEntryUpdate { path: item.detail_path.clone(), delete: false, value: Some(entry_value_from_record(&rec)) });
                             }
@@ -1518,6 +1532,8 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                                     size: server_entry.size,
                                     mtime_ns: server_entry.mtime_ns,
                                     hash: rec.content_hash.unwrap_or_default(),
+                                    entry_rev: server_entry.entry_rev,
+                                    source: "服务端恢复".into(),
                                 });
                             }
                             base_updates.insert(item.request_path.clone(), BaseEntryUpdate { path: item.request_path.clone(), delete: false, value: Some(entry_value_from_record(&rec)) });
@@ -1553,6 +1569,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             session.need_snapshot = true;
             break;
         };
+        let origin_source = if event.origin_client == "server-external" { "服务端外部写入" } else { "其他设备" };
         if event.kind == event_kind::DELETE || meta.kind == KIND_DELETED as u32 {
             let clean_local = local_map.get(&path).is_some_and(|lf| {
                 base_map.get(&path).and_then(|b| b.content_hash).is_some_and(|bh| bh == lf.hash)
@@ -1562,7 +1579,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                     local_trash_file(root, &path)?;
                 }
                 report.deleted_files += 1;
-                report.items.push(SyncFileItem { path: path.clone(), size: meta.size, direction: "del_down".into() });
+                report.items.push(SyncFileItem { path: path.clone(), size: meta.size, direction: "del_down".into(), rev: event.rev, source: origin_source.to_string() });
                 if report.messages.len() < 50 {
                     report.messages.push(format!("远端删除已在本机生效：{path}"));
                 }
@@ -1578,6 +1595,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             if !local_has {
                 downloads.insert(path.clone(), DownloadTask {
                     path: path.clone(), size: meta.size, mtime_ns: meta.mtime_ns, hash: target_hash,
+                    entry_rev: meta.entry_rev, source: origin_source.to_string(),
                 });
             } else {
                 downloads.remove(&path);
@@ -1590,7 +1608,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     report.bytes_downloaded += dl_bytes;
     report.downloaded_files += dl_count;
     for dl in downloads.values() {
-        report.items.push(SyncFileItem { path: dl.path.clone(), size: dl.size, direction: "down".into() });
+        report.items.push(SyncFileItem { path: dl.path.clone(), size: dl.size, direction: "down".into(), rev: dl.entry_rev, source: dl.source.clone() });
     }
     for dl in downloads.values() {
         if let Ok(meta) = fs::symlink_metadata(root.join(&dl.path)) {

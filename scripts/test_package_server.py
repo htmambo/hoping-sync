@@ -147,6 +147,28 @@ class PackageServerTests(unittest.TestCase):
             expected = f'ExecStart="{expected_bin}" --data-dir "{expected_data}" serve'
             self.assertIn(expected, result.stdout)
 
+            analyzer = shutil.which("systemd-analyze")
+            if analyzer:
+                clean_bin = root / "clean-bin"
+                clean_prefix = root / "clean prefix"
+                clean_bin.write_text("#!/bin/sh\nexit 0\n")
+                clean_bin.chmod(0o755)
+                verify_result = run([
+                    "bash", str(INSTALLER), "--dry-run", "--bin", str(clean_bin),
+                    "--prefix", str(clean_prefix), "--data-dir", str(data_dir),
+                ])
+                exe_path = clean_prefix / "bin" / "hoping-sync-server"
+                exe_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(clean_bin, exe_path)
+                exec_line = next(line for line in verify_result.stdout.splitlines() if line.startswith("ExecStart="))
+                unit_path = root / "verify.service"
+                unit_path.write_text(
+                    f"[Unit]\nDescription=quote verify\n[Service]\nType=simple\n{exec_line}\n",
+                    encoding="utf-8",
+                )
+                verify = run([analyzer, "verify", str(unit_path)], check=False)
+                self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+
     def test_real_sandbox_install_and_upgrade_preserves_keys(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

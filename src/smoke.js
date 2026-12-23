@@ -68,7 +68,8 @@ void (async () => {
   for (let attempt = 0; attempt < 100; attempt++) {
     const list = await window.__TAURI__.core.invoke('list_server_tasks');
     const current = list.find(item => item.id === task.id);
-    if (current && current.recent_files.some(f => f.direction === 'del_up') && element('serverTasks').textContent.includes('删除↑')) break;
+    const del = current && current.recent_files.find(f => f.direction === 'del_up' && f.rev > 0 && f.time > 0 && f.source);
+    if (del && element('serverTasks').textContent.includes('删除↑') && element('serverTasks').querySelector('.srvRecentCommit')) break;
     await new Promise(resolve => setTimeout(resolve, 100));
     if (attempt === 99) throw new Error('未在最近记录中看到本机删除：' + element('serverTasks').textContent);
   }

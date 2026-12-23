@@ -39,6 +39,12 @@ pub struct RecentSyncItem {
     pub size: u64,
     /// "up" = upload, "down" = download, "del_up" = local delete synced to server, "del_down" = remote delete applied locally.
     pub direction: String,
+    #[serde(default)]
+    pub time: i64,
+    #[serde(default)]
+    pub rev: i64,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -116,17 +122,21 @@ fn summarize(r: &SyncReport) -> String {
     text
 }
 
-const RECENT_FILES_LIMIT: usize = 5;
+const RECENT_FILES_LIMIT: usize = 20;
 
 fn merge_recent_files(existing: &mut Vec<RecentSyncItem>, report: &SyncReport) {
     if report.items.is_empty() {
         return;
     }
+    let recorded_at = now();
     let mut incoming: Vec<RecentSyncItem> = report
         .items
         .iter()
         .rev()
-        .map(|it| RecentSyncItem { name: it.path.clone(), size: it.size, direction: it.direction.clone() })
+        .map(|it| RecentSyncItem {
+            name: it.path.clone(), size: it.size, direction: it.direction.clone(),
+            time: recorded_at, rev: it.rev, source: it.source.clone(),
+        })
         .collect();
     incoming.append(existing);
     incoming.truncate(RECENT_FILES_LIMIT);
@@ -868,35 +878,41 @@ mod tests {
     }
 
     #[test]
-    fn merge_recent_files_keeps_five_latest_and_skips_idle_rounds() {
-        let mut existing = vec![RecentSyncItem { name: "旧文件.txt".into(), size: 10, direction: "up".into() }];
+    fn merge_recent_files_keeps_limit_and_skips_idle_rounds() {
+        let legacy: Vec<RecentSyncItem> = serde_json::from_str(r#"[{"name":"old.txt","size":10,"direction":"up"}]"#).unwrap();
+        assert_eq!(legacy[0].time, 0);
+        assert_eq!(legacy[0].rev, 0);
+        assert_eq!(legacy[0].source, "");
+
+        let mut existing = vec![RecentSyncItem { name: "旧文件.txt".into(), size: 10, direction: "up".into(), time: 1, rev: 1, source: "本机".into() }];
         merge_recent_files(&mut existing, &SyncReport::default());
         assert_eq!(existing.len(), 1);
 
         let report = SyncReport {
             items: vec![
-                hoping_sync_client_engine::SyncFileItem { path: "sub/a.bin".into(), size: 100, direction: "up".into() },
-                hoping_sync_client_engine::SyncFileItem { path: "b/c.bin".into(), size: 200, direction: "down".into() },
-                hoping_sync_client_engine::SyncFileItem { path: "d.txt".into(), size: 300, direction: "up".into() },
+                hoping_sync_client_engine::SyncFileItem { path: "sub/a.bin".into(), size: 100, direction: "up".into(), rev: 11, source: "pc".into() },
+                hoping_sync_client_engine::SyncFileItem { path: "b/c.bin".into(), size: 200, direction: "down".into(), rev: 12, source: "其他设备".into() },
+                hoping_sync_client_engine::SyncFileItem { path: "d.txt".into(), size: 300, direction: "up".into(), rev: 13, source: "pc".into() },
             ],
             ..SyncReport::default()
         };
         merge_recent_files(&mut existing, &report);
         assert_eq!(existing.len(), 4);
         assert_eq!(existing[0].name, "d.txt");
-        assert_eq!(existing[1].name, "b/c.bin");
-        assert_eq!(existing[2].name, "sub/a.bin");
+        assert_eq!(existing[0].rev, 13);
+        assert_eq!(existing[0].source, "pc");
+        assert!(existing[0].time > 0);
         assert_eq!(existing[3].name, "旧文件.txt");
 
-        for i in 0..5 {
+        for i in 0..(RECENT_FILES_LIMIT + 2) {
             merge_recent_files(&mut existing, &SyncReport {
-                items: vec![hoping_sync_client_engine::SyncFileItem { path: format!("f{i}.dat"), size: i, direction: "down".into() }],
+                items: vec![hoping_sync_client_engine::SyncFileItem { path: format!("f{i}.dat"), size: i as u64, direction: "down".into(), rev: i as i64, source: "服务端".into() }],
                 ..SyncReport::default()
             });
         }
         assert_eq!(existing.len(), RECENT_FILES_LIMIT);
-        assert_eq!(existing[0].name, "f4.dat");
-        assert_eq!(existing[4].name, "f0.dat");
+        assert_eq!(existing[0].name, format!("f{}.dat", RECENT_FILES_LIMIT + 1));
+        assert_eq!(existing[RECENT_FILES_LIMIT - 1].name, "f2.dat");
     }
 
     #[test]
@@ -927,9 +943,11 @@ mod tests {
             let down = item.recent_files.iter().find(|f| f.name == "下载文件.txt").unwrap();
             assert_eq!(down.direction, "down");
             assert_eq!(down.size, 14);
+            assert!(down.rev > 0 && down.time > 0 && !down.source.is_empty());
             let up = item.recent_files.iter().find(|f| f.name == "子目录/上传文件.bin").unwrap();
             assert_eq!(up.direction, "up");
             assert_eq!(up.size, 12);
+            assert!(up.rev > 0 && up.source == "gui-test");
 
             fs::remove_file(local.join("子目录/上传文件.bin")).unwrap();
             let mut got_del_up = false;
@@ -971,6 +989,12 @@ mod tests {
                 let mut stmt = mgr.db.prepare("SELECT message FROM sync_log ORDER BY id").unwrap();
                 stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
             };
+            {
+                let item = mgr.list().unwrap().into_iter().find(|s| s.id == id).unwrap();
+                let del_down = item.recent_files.iter().find(|f| f.name == "下载文件.txt" && f.direction == "del_down").unwrap();
+                assert!(matches!(del_down.source.as_str(), "其他设备" | "服务端外部写入" | "服务端快照"), "{del_down:?}");
+                assert!(del_down.rev > 0 && del_down.time > 0);
+            }
             assert!(logs.iter().any(|m| m.contains("本机删除已同步：子目录/上传文件.bin")), "{logs:?}");
             assert!(logs.iter().any(|m| m.contains("远端删除已在本机生效：下载文件.txt")), "{logs:?}");
             assert!(!local.join("下载文件.txt").exists());

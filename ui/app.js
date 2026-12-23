@@ -199,6 +199,22 @@ function srvPreviewText(preview) {
   return `待上传 ${preview.upload_files} 个（${describe(preview.upload_bytes)}） · 待下载 ${preview.download_files} 个（${describe(preview.download_bytes)}） · 冲突保留两份 ${preview.conflict_files} · 内容一致 ${preview.unchanged_files} 个`;
 }
 
+function formatRecentTime(sec) {
+  if (!(Number(sec) > 0)) return '';
+  const d = new Date(Number(sec) * 1000);
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function recentCommitText(item) {
+  const parts = [];
+  const time = formatRecentTime(item.time);
+  if (time) parts.push(time);
+  if (Number(item.rev) > 0) parts.push(`rev ${item.rev}`);
+  if (item.source) parts.push(item.source);
+  return parts.join(' · ');
+}
+
 function srvRecentMeta(item) {
   const size = describe(Number(item.size) || 0);
   if (item.direction === 'del_up') return { text: `${size} · 删除↑`, cls: 'del', title: '本机删除已同步到服务器' };
@@ -218,21 +234,28 @@ function srvRow(task) {
     node('p', `${new Date(task.updated * 1000).toLocaleString()} · ${task.message}`),
   );
   if (task.summary) row.append(node('strong', task.summary));
-  const recent = Array.isArray(task.recent_files) ? task.recent_files.slice(0, 5) : [];
+  const recent = Array.isArray(task.recent_files) ? task.recent_files.slice(0, 20) : [];
   if (recent.length) {
     const box = document.createElement('div');
     box.className = 'srvRecent';
     for (const item of recent) {
       const line = document.createElement('div');
       line.className = 'srvRecentItem';
+      const commitText = recentCommitText(item);
       const name = node('span', item.name);
       name.className = 'srvRecentName';
-      name.title = item.name;
+      name.title = commitText ? `${item.name}\n${commitText}` : item.name;
       const display = srvRecentMeta(item);
       const meta = node('span', display.text);
       meta.className = `srvRecentMeta ${display.cls}`;
       meta.title = display.title;
-      line.append(name, meta);
+      line.append(name);
+      if (commitText) {
+        const commit = node('span', commitText);
+        commit.className = 'srvRecentCommit';
+        line.append(commit);
+      }
+      line.append(meta);
       box.append(line);
     }
     row.append(box);
