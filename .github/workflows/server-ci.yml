@@ -141,7 +141,7 @@ jobs:
       - name: Install file utility
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends file
+          sudo apt-get install -y --no-install-recommends file binutils
 
       - name: Setup Rust toolchain for host headless test client
         uses: dtolnay/rust-toolchain@stable
@@ -165,7 +165,11 @@ jobs:
           docker cp hs-file-check:/usr/local/bin/hoping-sync-server "$RUNNER_TEMP/hoping-sync-server"
           docker rm hs-file-check
           file "$RUNNER_TEMP/hoping-sync-server"
-          file "$RUNNER_TEMP/hoping-sync-server" | grep -q 'statically linked'
+          if readelf -l "$RUNNER_TEMP/hoping-sync-server" | grep -q INTERP; then
+            echo "Docker image binary has dynamic INTERP; expected static ELF" >&2
+            exit 1
+          fi
+          file "$RUNNER_TEMP/hoping-sync-server" | grep -Eq 'static-pie linked|statically linked' 
 
       - name: Run container end-to-end smoke test
         run: |

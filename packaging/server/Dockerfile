@@ -1,6 +1,7 @@
 # Multi-arch build (buildx --platform linux/amd64,linux/arm64):
 # Each platform compiles natively inside its own rust:alpine image; binary is static musl.
 FROM rust:1-alpine AS builder
+ENV CARGO_PROFILE_RELEASE_STRIP=symbols
 RUN apk add --no-cache build-base musl-dev perl make
 WORKDIR /src
 

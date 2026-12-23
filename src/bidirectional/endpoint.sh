@@ -248,7 +248,7 @@ while field operation; do
             check_real "$folder"
             mkdir -p -- "$folder"
             if [[ ! -f $folder/x00000000 ]]; then
-                split -b "$chunk_size" -a 8 -d -- "$path" "$folder/" || fail 'NAS 大文件分块失败'
+                split -b "$chunk_size" -a 8 -d -- "$path" "$folder/x" || fail 'NAS 大文件分块失败'
             fi
             reply ok
             ;;
