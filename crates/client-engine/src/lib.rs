@@ -63,6 +63,14 @@ pub struct MigrationPreview {
     pub items: Vec<MigrationItem>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncFileItem {
+    pub path: String,
+    pub size: u64,
+    /// "up" = uploaded to server, "down" = downloaded from server.
+    pub direction: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SyncReport {
     pub uploaded_files: usize,
@@ -74,6 +82,7 @@ pub struct SyncReport {
     pub reused_bytes: u64,
     pub last_server_rev: i64,
     pub messages: Vec<String>,
+    pub items: Vec<SyncFileItem>,
 }
 
 struct Session {
@@ -1230,6 +1239,9 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.clone(), rt)?;
         report.bytes_downloaded += dl_bytes;
         report.downloaded_files += dl_count;
+        for dl in &downloads {
+            report.items.push(SyncFileItem { path: dl.path.clone(), size: dl.size, direction: "down".into() });
+        }
 
         // Fix stamp on downloaded entries so cached hashes are reused next scan.
         for (path, rec) in local_updates.iter_mut() {
@@ -1436,6 +1448,12 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             match item.outcome.as_str() {
                 "committed" | "deleted" | "already_converged" => {
                     report.uploaded_files += usize::from(item.outcome == "committed");
+                    if item.outcome == "committed" {
+                        let size = item.entry.as_ref().map(|e| e.size).unwrap_or_else(|| {
+                            outbox.iter().find(|op| op.op_id == item.op_id).map_or(0, |op| op.size)
+                        });
+                        report.items.push(SyncFileItem { path: item.detail_path.clone(), size, direction: "up".into() });
+                    }
                     if item.detail_path != item.request_path {
                         // Conflict copy created: preserve both versions on client and base.
                         report.conflicts += 1;
@@ -1546,6 +1564,9 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt)?;
     report.bytes_downloaded += dl_bytes;
     report.downloaded_files += dl_count;
+    for dl in downloads.values() {
+        report.items.push(SyncFileItem { path: dl.path.clone(), size: dl.size, direction: "down".into() });
+    }
     for dl in downloads.values() {
         if let Ok(meta) = fs::symlink_metadata(root.join(&dl.path)) {
             let mtime_ns = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);

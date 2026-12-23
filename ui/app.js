@@ -658,6 +658,23 @@ function srvRow(task) {
     node('p', `${new Date(task.updated * 1000).toLocaleString()} · ${task.message}`),
   );
   if (task.summary) row.append(node('strong', task.summary));
+  const recent = Array.isArray(task.recent_files) ? task.recent_files.slice(0, 5) : [];
+  if (recent.length) {
+    const box = document.createElement('div');
+    box.className = 'srvRecent';
+    for (const item of recent) {
+      const line = document.createElement('div');
+      line.className = 'srvRecentItem';
+      const name = node('span', item.name);
+      name.className = 'srvRecentName';
+      name.title = item.name;
+      const meta = node('span', `${describe(Number(item.size) || 0)} ${item.direction === 'down' ? '↓' : '↑'}`);
+      meta.className = `srvRecentMeta ${item.direction === 'down' ? 'down' : 'up'}`;
+      line.append(name, meta);
+      box.append(line);
+    }
+    row.append(box);
+  }
   if (task.preview) {
     const box = document.createElement('div');
     box.className = 'srvPreview';

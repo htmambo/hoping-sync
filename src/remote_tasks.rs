@@ -34,6 +34,14 @@ pub struct BundleInfo {
     pub device_name: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecentSyncItem {
+    pub name: String,
+    pub size: u64,
+    /// "up" = upload, "down" = download.
+    pub direction: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RemoteTaskStatus {
     pub id: i64,
@@ -50,6 +58,7 @@ pub struct RemoteTaskStatus {
     pub updated: i64,
     pub preview: Option<MigrationPreview>,
     pub migrated_from: Option<i64>,
+    pub recent_files: Vec<RecentSyncItem>,
 }
 
 #[derive(serde::Deserialize)]
@@ -109,6 +118,23 @@ fn summarize(r: &SyncReport) -> String {
     text
 }
 
+const RECENT_FILES_LIMIT: usize = 5;
+
+fn merge_recent_files(existing: &mut Vec<RecentSyncItem>, report: &SyncReport) {
+    if report.items.is_empty() {
+        return;
+    }
+    let mut incoming: Vec<RecentSyncItem> = report
+        .items
+        .iter()
+        .rev()
+        .map(|it| RecentSyncItem { name: it.path.clone(), size: it.size, direction: it.direction.clone() })
+        .collect();
+    incoming.append(existing);
+    incoming.truncate(RECENT_FILES_LIMIT);
+    *existing = incoming;
+}
+
 struct WorkerHandle {
     stop: Option<watch::Sender<bool>>,
     join: JoinHandle<()>,
@@ -147,7 +173,8 @@ CREATE TABLE IF NOT EXISTS server_tasks (
     server_addr TEXT NOT NULL DEFAULT '',
     space_name TEXT NOT NULL DEFAULT '',
     updated INTEGER NOT NULL,
-    migrated_from INTEGER
+    migrated_from INTEGER,
+    recent_files TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS server_migrations (
     legacy_id INTEGER PRIMARY KEY,
@@ -179,6 +206,14 @@ impl RemoteTasks {
         let db = Connection::open(data.join("tasks.sqlite3")).map_err(|err| err.to_string())?;
         db.execute_batch(DB_BUSY_TIMEOUT).map_err(|err| err.to_string())?;
         db.execute_batch(SCHEMA).map_err(|err| err.to_string())?;
+        let has_recent_col: bool = db
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('server_tasks') WHERE name='recent_files'", [], |row| row.get::<_, i64>(0))
+            .map_err(|err| err.to_string())?
+            > 0;
+        if !has_recent_col {
+            db.execute("ALTER TABLE server_tasks ADD COLUMN recent_files TEXT NOT NULL DEFAULT '[]'", [])
+                .map_err(|err| err.to_string())?;
+        }
         let (tx, rx) = mpsc::channel();
         let mut mgr = Self {
             data,
@@ -223,6 +258,7 @@ impl RemoteTasks {
                 updated: row.get("updated")?,
                 preview: None,
                 migrated_from: row.get("migrated_from")?,
+                recent_files: serde_json::from_str::<Vec<RecentSyncItem>>(&row.get::<_, String>("recent_files")?).unwrap_or_default(),
             })
         }).map_err(|err| err.to_string())?;
         for row in rows {
@@ -243,9 +279,10 @@ impl RemoteTasks {
 
     fn persist_row(&self, id: i64) -> Result<(), String> {
         let s = &self.items[&id].status;
+        let recent_json = serde_json::to_string(&s.recent_files).unwrap_or_else(|_| "[]".into());
         self.db.execute(
-            "UPDATE server_tasks SET name=?2,bundle_path=?3,local_root=?4,auto=?5,poll_ms=?6,enabled=?7,initialized=?8,message=?9,summary=?10,server_addr=?11,space_name=?12,updated=?13 WHERE id=?1",
-            params![s.id, s.job.name, s.job.bundle_path, s.job.local_root, s.job.auto, s.job.poll_ms as i64, s.enabled, s.initialized, s.message, s.summary, s.server_addr, s.space_name, s.updated],
+            "UPDATE server_tasks SET name=?2,bundle_path=?3,local_root=?4,auto=?5,poll_ms=?6,enabled=?7,initialized=?8,message=?9,summary=?10,server_addr=?11,space_name=?12,updated=?13,recent_files=?14 WHERE id=?1",
+            params![s.id, s.job.name, s.job.bundle_path, s.job.local_root, s.job.auto, s.job.poll_ms as i64, s.enabled, s.initialized, s.message, s.summary, s.server_addr, s.space_name, s.updated, recent_json],
         ).map_err(|err| err.to_string())?;
         Ok(())
     }
@@ -406,6 +443,7 @@ impl RemoteTasks {
                                 if non_idle || entry.status.summary.is_empty() {
                                     entry.status.summary = summary.clone();
                                 }
+                                merge_recent_files(&mut entry.status.recent_files, &report);
                                 self.last_error.remove(&id);
                                 entry.status.message = if entry.auto_running() { "自动同步中 · 长轮询实时推送".into() } else { "同步完成".into() };
                                 entry.status.previewed = false;
@@ -558,7 +596,7 @@ impl RemoteTasks {
                 id: new_id, job: input, enabled: false, initialized: false, busy: false, auto_running: false,
                 previewed: false, message: "迁移已创建，请先只读预览差异后确认".into(), summary: String::new(),
                 server_addr: info.server_addr, space_name: info.space_name,
-                updated: now(), preview: None, migrated_from: Some(legacy_id),
+                updated: now(), preview: None, migrated_from: Some(legacy_id), recent_files: Vec::new(),
             };
             self.items.insert(new_id, Entry { status, generation: 0, handle: None });
             return Ok(new_id);
@@ -596,7 +634,7 @@ impl RemoteTasks {
             id: new_id, job: input, enabled: false, initialized: false, busy: false, auto_running: false,
             previewed: false, message: "已保存，请只读预览对齐差异后确认同步".into(), summary: String::new(),
             server_addr: info.server_addr, space_name: info.space_name,
-            updated: now(), preview: None, migrated_from: None,
+            updated: now(), preview: None, migrated_from: None, recent_files: Vec::new(),
         };
         self.items.insert(new_id, Entry { status, generation: 0, handle: None });
         Ok(new_id)
@@ -938,6 +976,86 @@ mod tests {
 
         mgr.shutdown();
         drop(mgr);
+        drop(server);
+    }
+
+    #[test]
+    fn merge_recent_files_keeps_five_latest_and_skips_idle_rounds() {
+        let mut existing = vec![RecentSyncItem { name: "旧文件.txt".into(), size: 10, direction: "up".into() }];
+        merge_recent_files(&mut existing, &SyncReport::default());
+        assert_eq!(existing.len(), 1);
+
+        let report = SyncReport {
+            items: vec![
+                hoping_sync_client_engine::SyncFileItem { path: "sub/a.bin".into(), size: 100, direction: "up".into() },
+                hoping_sync_client_engine::SyncFileItem { path: "b/c.bin".into(), size: 200, direction: "down".into() },
+                hoping_sync_client_engine::SyncFileItem { path: "d.txt".into(), size: 300, direction: "up".into() },
+            ],
+            ..SyncReport::default()
+        };
+        merge_recent_files(&mut existing, &report);
+        assert_eq!(existing.len(), 4);
+        assert_eq!(existing[0].name, "d.txt");
+        assert_eq!(existing[1].name, "b/c.bin");
+        assert_eq!(existing[2].name, "sub/a.bin");
+        assert_eq!(existing[3].name, "旧文件.txt");
+
+        for i in 0..5 {
+            merge_recent_files(&mut existing, &SyncReport {
+                items: vec![hoping_sync_client_engine::SyncFileItem { path: format!("f{i}.dat"), size: i, direction: "down".into() }],
+                ..SyncReport::default()
+            });
+        }
+        assert_eq!(existing.len(), RECENT_FILES_LIMIT);
+        assert_eq!(existing[0].name, "f4.dat");
+        assert_eq!(existing[4].name, "f0.dat");
+    }
+
+    #[test]
+    fn recent_sync_files_are_reported_and_persisted_across_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = start_server(temp.path());
+        let data = temp.path().join("app-data-recent");
+        let local = temp.path().join("local-recent");
+        fs::create_dir_all(&local).unwrap();
+        let bundle = server.write_bundle(temp.path());
+
+        {
+            let mut legacy = Tasks::open(data.clone()).unwrap();
+            let mut mgr = RemoteTasks::open(data.clone()).unwrap();
+            let id = mgr.save(None, input("最近记录测试", &bundle, &local), None, &mut legacy).unwrap();
+            mgr.action(id, "preview", &mut legacy).unwrap();
+            wait_until(|| mgr.list().unwrap().iter().any(|s| s.id == id && s.previewed));
+            mgr.action(id, "confirm", &mut legacy).unwrap();
+            wait_until(|| local.join("srv-mig.txt").is_file() || local.exists());
+
+            fs::write(server.root.join("下载文件.txt"), b"hello download").unwrap();
+            fs::create_dir_all(local.join("子目录")).unwrap();
+            fs::write(local.join("子目录/上传文件.bin"), b"hello upload").unwrap();
+
+            wait_until(|| {
+                let list = mgr.list().unwrap();
+                list.iter().any(|s| s.id == id && s.recent_files.iter().any(|f| f.name == "下载文件.txt") && s.recent_files.iter().any(|f| f.name == "子目录/上传文件.bin"))
+            });
+            let item = mgr.list().unwrap().into_iter().find(|s| s.id == id).unwrap();
+            let down = item.recent_files.iter().find(|f| f.name == "下载文件.txt").unwrap();
+            assert_eq!(down.direction, "down");
+            assert_eq!(down.size, 14);
+            let up = item.recent_files.iter().find(|f| f.name == "子目录/上传文件.bin").unwrap();
+            assert_eq!(up.direction, "up");
+            assert_eq!(up.size, 12);
+            mgr.shutdown();
+        }
+
+        // Re-open from the same database: recent list survives restart.
+        let legacy2 = Tasks::open(data.clone()).unwrap();
+        let mut mgr2 = RemoteTasks::open(data.clone()).unwrap();
+        let canon_local = fs::canonicalize(&local).unwrap().to_string_lossy().into_owned();
+        let restored = mgr2.list().unwrap().into_iter().find(|s| s.job.local_root == canon_local).unwrap();
+        assert!(restored.recent_files.iter().any(|f| f.name == "子目录/上传文件.bin"));
+        assert!(restored.recent_files.iter().any(|f| f.name == "下载文件.txt"));
+        drop(legacy2);
+        mgr2.shutdown();
         drop(server);
     }
 }

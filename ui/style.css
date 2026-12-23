@@ -109,6 +109,12 @@ dialog form { margin-top: 20px; justify-content: flex-end; }
 .srvHint { line-height: 1.5; }
 .srvBanner { background: var(--hover); border-radius: 8px; padding: 10px 12px; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
 .srvPreview { font-size: 13px; background: var(--line); border-radius: 8px; padding: 8px 10px; }
+.srvRecent { display: grid; gap: 2px; font-size: 13px; background: var(--line); border-radius: 8px; padding: 6px 12px; }
+.srvRecentItem { display: flex; align-items: center; justify-content: space-between; gap: 12px; line-height: 1.5; }
+.srvRecentName { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srvRecentMeta { flex-shrink: 0; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; }
+.srvRecentMeta.up { color: var(--accent); }
+.srvRecentMeta.down { color: var(--muted); }
 article { padding: 14px 0; display: grid; gap: 7px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 article button { padding: 5px 12px; font-size: 13px; }
 article p, #taskDetails, details div { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
