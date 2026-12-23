@@ -347,7 +347,7 @@ target/debug/hoping-sync-client run --bundle /tmp/hs-pc-a.json --local-root /绝
 
 ### 持续集成验证现状
 
-`.github/workflows/server-ci.yml` 在推送到 `main` / `feat/**`、向 `main` 提 PR 或手动触发时运行（纯 `docs/**` 或 `**.md` 改动跳过 CI）。最近一次提交全绿运行见 [Actions Run 51261193609](https://github.com/htmambo/hoping-sync/actions/runs/51261193609)（三个 job 全部通过）。后续方案与已验证项清单也记录在 [docs/Task/Archive/2026-12/CLIENT_SERVER_SYNC_PLAN.md](docs/Task/Archive/2026-12/CLIENT_SERVER_SYNC_PLAN.md)。
+`.github/workflows/server-ci.yml` 在推送到 `main` / `feat/**`、向 `main` 提 PR 或手动触发时运行（纯 `docs/**` 或 `**.md` 改动跳过 CI）。最近一次提交全绿运行见 [Actions Run 51266478149](https://github.com/htmambo/hoping-sync/actions/runs/51266478149)（三个 job 全部通过）。后续方案与已验证项清单也记录在 [docs/Task/Archive/2026-12/CLIENT_SERVER_SYNC_PLAN.md](docs/Task/Archive/2026-12/CLIENT_SERVER_SYNC_PLAN.md)。
 
 已 CI 实测：
 - Linux 全工作区测试（含 Linux 专属 NAS Agent / inotify / rsync 分支）、Rust stable 双模式严格 clippy（`-D warnings`）、桌面 `package.py --dry-run`、服务端打包/安装/检查脚本测试和 `smoke_server_e2e.py` 真实二进制主机 E2E。

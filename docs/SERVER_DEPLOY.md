@@ -187,7 +187,7 @@ python3 scripts/smoke_server_e2e.py
 
 ## 7. GitHub Actions CI
 
-仓库包含 `.github/workflows/server-ci.yml`（推送到 `main` 或 `feat/**`、PR 到 `main` 或手动触发；纯 `docs/**` 或 `**.md` 改动通过 `paths-ignore` 跳过），包含三个独立 job。最近一次全绿运行：<https://github.com/htmambo/hoping-sync/actions/runs/51261193609>。
+仓库包含 `.github/workflows/server-ci.yml`（推送到 `main` 或 `feat/**`、PR 到 `main` 或手动触发；纯 `docs/**` 或 `**.md` 改动通过 `paths-ignore` 跳过），包含三个独立 job。最近一次全绿运行：<https://github.com/htmambo/hoping-sync/actions/runs/51266478149>。
 
 - **`rust-tests`（`ubuntu-24.04`）**：安装 Tauri Linux 依赖与 rsync 并先运行 `check_environment.py`（固定 Ubuntu 24.04 是因为其 rsync 为 3.2.7，满足 `--secluded-args` 要求）。依次跑全工作区 `cargo test --all-targets`、双模式严格 clippy（含 `--no-default-features`）、桌面打包 dry-run、`test_package_server.py` 和 `test_check_environment.py`，最后构建无头客户端并运行 `scripts/smoke_server_e2e.py` 真实二进制冒烟（其中也会执行 Linux 专属的 Agent/inotify/本地 rsync 测试分支）。
 - **`musl-release`（`ubuntu-24.04`）**：安装 `musl-tools` 并设置 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc` 与 `CC_x86_64_unknown_linux_musl`，真实编译 `x86_64-unknown-linux-musl` 静态服务端二进制；用 `readelf -l` 断言无 `INTERP` 动态加载段、直接在本机执行二进制，再用 `package_server.py` 打包并 `--verify`、解包后用 `install.sh --no-systemd` 做沙箱安装，最后上传 7 天有效期的 CI 构建产物。

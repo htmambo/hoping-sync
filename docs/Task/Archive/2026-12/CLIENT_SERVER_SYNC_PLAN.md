@@ -39,8 +39,8 @@
 
 验收环境：macOS Intel 开发机本地验证 + GitHub Actions `ubuntu-24.04`（x86_64）CI 验证。
 
-- **GitHub Actions 全绿证据**：运行 `51261193609`（对应提交 `e7786dfed496a6cd806983e266c9e3416190b532`）三个 job 全部 `success`：
-  <https://github.com/htmambo/hoping-sync/actions/runs/51261193609>
+- **GitHub Actions 全绿证据**：运行 `51261193609`（对应提交 `e7786df`）与最新文档/脚本对齐提交 `b9b3824` 触发的运行 `51266478149` 均为三个 job 全部 `success`：
+  <https://github.com/htmambo/hoping-sync/actions/runs/51266478149>
   - `rust-tests`：Linux 全工作区 `cargo test --workspace --locked --all-targets`（含 Linux 专属 Agent/inotify/rsync 测试）、Rust 1.100.1 两种 feature 模式严格 clippy `-D warnings`、桌面 `package.py --dry-run`、`test_package_server.py`、真实二进制主机 E2E `smoke_server_e2e.py`。
   - `musl-release`：`x86_64-unknown-linux-musl` 静态编译、`readelf` 无 `INTERP` 校验、打包与 `--verify`、沙箱 `install.sh --no-systemd` 安装并运行 `status --json`、上传 7 天 Artifact `hoping-sync-server-x86_64-musl`。
   - `docker-e2e`：原生 amd64 `buildx --load` 构建 `packaging/server/Dockerfile` musl 镜像、容器内二进制静态 ELF 检查、`smoke_server_container.py` 通过（映射端口同步、bind mount 外部直写触发 watcher 推送在线客户端、`docker stop` SIGTERM 退出码 `0`、容器重启 `/data` 卷 CA/数据库保持）。
