@@ -235,6 +235,12 @@ fn agent_install_upgrade_restart_and_independent_incremental_queries() {
     let newer = fs::read(&agent).unwrap();
     assert_eq!(query(Some(&restarted)).unwrap().0, restarted);
     assert_eq!(fs::read(&agent).unwrap(), newer);
+    // The live watcher was started through the wrapper via exec saved, so its current_exe
+    // tracks the saved inode. Rotate saved's inode to trigger its normal self-exit before
+    // endpoint.sh reinstalls a fresh $agent inode, avoiding two inode identities deadlocking.
+    let saved_path = temp.path().join("bin/saved");
+    fs::copy(&saved_path, temp.path().join("bin/saved.next")).unwrap();
+    fs::rename(temp.path().join("bin/saved.next"), &saved_path).unwrap();
     fs::write(&agent, "#!/bin/sh\nexit 1\n").unwrap();
     assert_eq!(query(Some(&restarted)).unwrap().0, restarted);
     replace("99.0.0", "99");
@@ -292,6 +298,7 @@ fn incremental_removal_cleans_up_the_nas_tree() {
     let (local_peer, mut local_snap) = Local::open(&job.local, None, &mut scan).unwrap();
     let local_paths: Vec<String> = local_snap.files.keys().cloned().collect();
     local_peer.ensure_hashes(&mut local_snap, &local_paths, &mut scan).unwrap();
+    drop(local_peer);
     let mut remote_peer = connect(&mut scan);
     let mut remote_snap = remote_peer.snapshot(None, &mut scan).unwrap();
     let remote_paths: Vec<String> = remote_snap.files.keys().cloned().collect();

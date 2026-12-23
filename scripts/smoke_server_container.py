@@ -132,10 +132,17 @@ def main():
         ca_after = subprocess.run(["docker", "exec", name, "cat", "/data/ca.pem"], check=True, capture_output=True).stdout
         (sync_dir / "after-restart.txt").write_text("persisted after container restart", encoding="utf-8")
         # Old bundle (pinned old CA) still trusted after container restart because /data volume persisted CA.
-        run([client_bin, "sync-once", "--bundle", str(bundles[1]), "--local-root", str(b_root),
-             "--data-dir", str(tmp / "db")])
-        assert (b_root / "after-restart.txt").is_file()
-        assert ca_after == ca_before
+        # Server performs initial external-root reconcile asynchronously after serve starts, so poll sync-once.
+        delivered = False
+        for _ in range(25):
+            run([client_bin, "sync-once", "--bundle", str(bundles[1]), "--local-root", str(b_root),
+                 "--data-dir", str(tmp / "db")])
+            if (b_root / "after-restart.txt").is_file():
+                delivered = True
+                break
+            time.sleep(0.3)
+        assert delivered, f"重启后外部文件未同步到客户端，B 目录内容：{list(b_root.iterdir())}"
+        assert ca_after == ca_before, "重启前后 CA 证书发生变化，说明 /data 卷未持久化"
         print("[OK] container restart preserves /data CA and SQLite volume state", flush=True)
         print(json.dumps({"ok": True}, indent=2), flush=True)
         return 0
