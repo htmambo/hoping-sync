@@ -1,0 +1,22 @@
+[Unit]
+Description=hoping-sync-server (hoping-sync high-speed sync server)
+Documentation=https://github.com/htmambo/hoping-sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+@USER_LINES@
+ExecStart=@BIN@ --data-dir @DATA_DIR@ serve
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+LimitNOFILE=1048576
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+# For stricter confinement create an override with:
+#   ProtectSystem=strict, ProtectHome=true and ReadWritePaths=<data_dir> <space_root>...
+
+[Install]
+WantedBy=multi-user.target

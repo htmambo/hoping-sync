@@ -137,6 +137,20 @@ ssh-add -l
 - `Permission denied (publickey)` 时，核对 NAS 账号和公钥。手动配置时，NAS 上的 `~/.ssh` 和 `authorized_keys` 应归该账号所有，权限分别为 `700` 和 `600`。
 - 终端验证通过但后台失败时，检查桌面应用是否能通过 `SSH_AUTH_SOCK` 访问同一个 `ssh-agent`。先从托盘「安全退出」，再从验证成功的终端启动应用。重新登录系统后如需再次解锁密钥，可重新执行 `ssh-add`。
 
+### 服务端独立打包与部署（NAS / VPS）
+
+`hoping-sync-server` 不依赖 Tauri、GTK/WebKit 或 rsync，可单独构建发布包（含二进制、`install.sh`、systemd 单元和配置示例，产出确定性 `.tar.gz` 与 `.sha256`）：
+
+```sh
+python3 scripts/package_server.py --dry-run   # 只读检查模板、bash 语法和版本
+python3 scripts/package_server.py             # 本机目标 release 构建并打包到 dist/server/
+python3 scripts/package_server.py --musl-both # 交叉构建 x86_64 / aarch64 musl 包（需 musl C 交叉链）
+python3 scripts/package_server.py --verify    # 校验归档哈希与内部结构
+python3 scripts/test_package_server.py        # 打包与安装脚本自动化测试（含 SIGTERM 优雅退出）
+```
+
+systemd 安装与升级（`SIGTERM` 优雅停机、原子替换二进制、`PrivateTmp` 安全兼容）、Docker / 多架构 buildx 镜像构建、防火墙端口（当前 TCP 8443）、NAS Tailscale 直连及备份说明见 [服务端部署指南](docs/SERVER_DEPLOY.md)。
+
 ## 自动打包
 
 在目标系统的项目根目录运行同一份脚本。需要 Python 3.10+、Rust、下节列出的平台构建依赖和 Tauri CLI 2.13 或更高的 2.x 版本。可用 `cargo install tauri-cli --version "^2.13" --locked` 安装。脚本依次查找 `cargo tauri` 和 `tauri`，均未安装时通过 `npx` 获取并运行 `@tauri-apps/cli@2.13.1`。首次打包可能需要联网下载平台工具。

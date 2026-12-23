@@ -10,6 +10,7 @@ pub const DEFAULT_LISTEN: &str = "0.0.0.0:8443";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServerConfig {
+    #[serde(default)]
     pub data_dir: PathBuf,
     #[serde(default = "default_listen")]
     pub listen: String,

@@ -131,7 +131,7 @@ pub fn execute(command: HeadlessCommand) -> Result<String, String> {
             rt.block_on(async move {
                 let (tx, rx) = tokio::sync::watch::channel(false);
                 tokio::spawn(async move {
-                    let _ = tokio::signal::ctrl_c().await;
+                    hoping_sync_net::shutdown_signal().await;
                     let _ = tx.send(true);
                 });
                 engine.run_loop(rx).await

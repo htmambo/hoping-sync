@@ -1,0 +1,150 @@
+# hoping-sync-server 部署指南（NAS / VPS）
+
+`hoping-sync-server` 是单文件 Rust 守护进程：元数据索引、版本日志、上传暂存会话、自签 CA 与客户端令牌哈希统一保存在数据目录 `server.sqlite3` 与数据目录文件中；同步目录本身落盘为**普通真实文件**，可直接通过 SMB/文件管理访问（外部直写会被监听并自动广播给在线客户端）。
+
+## 1. 网络、端口与加密认证
+
+- **传输通道**：当前线上引擎为 **TLS 1.3 over TCP**（Rustls + ring），长轮询即时推送复用同一条持久 TCP/TLS 连接。默认监听端口 `8443`（TCP）。Docker/防火墙只需放行 **TCP 8443**（QUIC/UDP 尚未接入线上监听）。
+- **服务端身份认证**：首次 `init` 在数据目录生成私有根 CA（`ca.pem`、`ca-key.pem`）与服务器证书（`server.pem`、`server-key.pem`）。客户端通过注册文件中的 `ca_pem` 钉住该 CA 证书（不依赖域名/IP 证书或公共 CA）。`ca-key.pem` 和客户端私钥/令牌务必保密。
+- **客户端访问令牌**：管理员用 `client invite` 按 Space 和设备签发高熵令牌，数据库只保存哈希。建议用 `--out bundle.json` 输出包含服务器地址、Space、令牌和 CA PEM 的注册文件（权限 `0600`），直接发给对应客户端使用。吊销用 `client revoke --client-id <id>`，新连接立即被拒。
+- **NAS 无公网 IP 场景**：客户端通过 Tailscale / ZeroTier 虚拟 IPv4/域名地址直连 NAS 上的服务端即可（客户端只拨出连接，NAT 无阻碍），注册文件的 `--server-addr` 填该地址与端口（如 `100.x.y.z:8443`）。
+
+## 2. 方式一：二进制安装包 + systemd（VPS 或支持 systemd 的 NAS）
+
+### 构建与打包
+
+脚本 `scripts/package_server.py` 与桌面 Tauri 打包解耦，只编译 `hoping-sync-server`，不需要 GTK/WebKit/rsync/MSYS。
+
+```sh
+# 1) 只读检查打包模板、bash 语法、TOML 与版本一致性（不编译）
+python3 scripts/package_server.py --dry-run
+
+# 2) 本机 Linux 原生构建并打包（产物在 dist/server/）
+python3 scripts/package_server.py
+
+# 3) 同时交叉构建 x86_64 与 aarch64 两个 musl 静态包（Linux 构建机需相应 musl C 工具链）
+#    例如 Debian/Ubuntu：sudo apt install musl-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+#    并配置对应 target linker（见下文）。
+python3 scripts/package_server.py --musl-both
+
+# 4) 校验产物目录所有 .tar.gz 的 SHA-256 与文件完整性
+python3 scripts/package_server.py --verify
+```
+
+交叉编译 `ring` 和内置 SQLite 需要对应架构的 C 编译器。可在环境变量或 `.cargo/config.toml` 指定 linker，例如：
+
+```sh
+# x86_64 musl（x86_64 Linux 通常有 musl-gcc）
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc
+# aarch64 musl（Debian 交叉链名称示例，按发行版实际安装路径填写）
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
+export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
+```
+
+如果交叉 C 工具链配置麻烦，推荐直接用下一节的 **Docker buildx** 构建对应架构镜像，或直接用下一节的 Dockerfile 方式在目标架构容器内编译 musl 二进制。
+
+每个归档 `hoping-sync-server-<版本>-<目标>.tar.gz` 内包含：
+
+- `hoping-sync-server`（可执行二进制）
+- `install.sh`（安装/升级/卸载脚本，兼容 bash 3.2+）
+- `hoping-sync-server.service`（systemd 模板，由安装脚本渲染）
+- `server.example.toml`（配置示例）
+- `README.txt`
+
+### 安装与升级
+
+```sh
+tar -xzf hoping-sync-server-*.tar.gz
+cd hoping-sync-server-*
+sudo ./install.sh --listen 0.0.0.0:8443
+```
+
+安装行为：
+
+- 将二进制先复制到临时文件再原子 `mv` 到 `/usr/local/bin/hoping-sync-server`，运行中替换安全。
+- 数据目录默认 `/var/lib/hoping-sync-server`（权限 `0700`）；首次自动执行 `init` 生成 `server.toml`、元数据库与 TLS CA（**重复执行 `init` 幂等，不会覆盖已有配置或 CA**）。
+- 生成并安装 `/etc/systemd/system/hoping-sync-server.service`（`ProtectSystem=full`、`NoNewPrivileges=yes`、`PrivateTmp=yes` 等加固项；暂存文件全部在 Space 同步根目录内而非 `/tmp`，因此 `PrivateTmp` 不影响同步）。
+- 默认非交互使用 root 运行；指定普通用户：`sudo ./install.sh --user syncuser`（自动渲染 `User=`/`Group=` 并 `chown -R` 数据目录，请确认该用户对 Space 同步目录也有读写权限）。
+- 升级：解压新版包再次执行同一 `./install.sh`。systemd 发送 `SIGTERM`，服务端已实现 SIGINT/SIGTERM 优雅退出（`TimeoutStopSec=20s`），中断的上传暂存与批次恢复日志在重启后自动恢复。
+- 预览安装动作不改动系统：`./install.sh --dry-run`；只装二进制不用 systemd：加 `--no-systemd`；卸载（保留数据）：`sudo ./install.sh --uninstall`。
+
+### 创建 Space 与签发客户端注册文件
+
+```sh
+# 路径必须是已存在的真实目录（例如 NAS 上 /vol1/1000/sync 或 VPS 上 /srv/sync）
+sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server space add \
+  --name docs --root /srv/sync/docs
+
+# 默认关闭删除传播（保护删除：误删会从服务端拉回）；如需传播删除加 --delete-propagation。
+# 也可在添加时指定过滤 JSON（与桌面过滤字段一致）：
+#   --filter-json '{"dot_files":true,"dot_dirs":true,"system":true,"temporary":true,"empty":false,"exclude":["node_modules"]}'
+
+sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server client invite \
+  --space docs --device office-pc --server-addr 203.0.113.10:8443 --out /tmp/office-pc.json
+# 安全地把 /tmp/office-pc.json 交给该台电脑（0400/0600 权限），在桌面「服务器同步」页导入。
+```
+
+## 3. 方式二：Docker / Docker Compose
+
+### 构建镜像（支持多架构 buildx）
+
+仓库根目录的 `Dockerfile`（位于 `packaging/server/Dockerfile`）采用 `rust:1-alpine` 多阶段构建，产出静态 musl 二进制，运行在精简 `alpine` 运行时中。构建上下文通过根目录 `.dockerignore` 排除了 `target/`、`dist/` 和 `.git/`。
+
+```sh
+# 本机架构构建
+docker build -f packaging/server/Dockerfile -t hoping-sync-server:latest .
+
+# 多架构构建并推送（每个平台在对应基础镜像内原生编译，无需手配交叉 C 链）
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -f packaging/server/Dockerfile -t <你的镜像仓库>/hoping-sync-server:latest --push .
+```
+
+### 使用 Compose
+
+参考 `packaging/server/docker-compose.yml`（复制到部署目录修改 volume 映射后 `docker compose up -d --build`）：
+
+- `/data` 保存 `server.toml`、`server.sqlite3`、CA 证书，属于**必须持久化**的卷。
+- 业务同步目录用 volume 映射进容器（例如 `- /vol1/1000/docs:/srv/sync/docs`），`space add --root` 时填**容器内路径** `/srv/sync/docs`：
+
+```sh
+docker exec hoping-sync-server hoping-sync-server --data-dir /data space add --name docs --root /srv/sync/docs
+docker exec hoping-sync-server hoping-sync-server --data-dir /data client invite --space docs --device pc1 --server-addr <NAS或VPS地址>:8443 --out /tmp/pc1.json
+# 把容器内生成的注册文件拷出：docker cp hoping-sync-server:/tmp/pc1.json ./pc1.json
+```
+
+注意：
+
+- 若容器以非 root 运行（`docker run --user` 或 compose `user:`），请确保容器内 `/data` 和映射的同步目录对该 UID 可写；默认 `init` 会将私钥权限设为 `0600`。
+- `stop`/`down` 默认发送 `SIGTERM`，入口脚本使用 `exec` 让服务端进程直接作为 PID 1 接收信号并优雅停机。
+- 容器重启后在线客户端自动断线重连；服务端启动会先做目录核对，覆盖容器停机期间的外部直写变更。
+
+## 4. 配置与运行参数
+
+`server.toml` 位于数据目录，字段如下：
+
+```toml
+listen = "0.0.0.0:8443"
+durability_strict = false
+```
+
+- `listen`：`serve` 默认读取该地址；命令行 `serve --bind 127.0.0.1:9443` 可临时覆盖（例如只监听本机 Tailscale 网卡或配合反向代理/隧道）。
+- `durability_strict`：`true` 使用 SQLite `synchronous=FULL`（每个事务额外 fsync，抗断电更强、写入吞吐略低）；默认 `false` 为 `synchronous=NORMAL`（WAL 下抗进程崩溃安全，断电由批次恢复日志与文件系统原子 rename 配合兜底）。
+
+## 5. 数据一致性、备份与当前边界
+
+- **多客户端并发**：服务端按 Space 短锁串行化提交、按路径 `entry_rev` 乐观并发检查、`processed_ops` 幂等去重，无跨整个网络传输的根目录 `flock`。
+- **备份**：`/data` 目录中的 `server.sqlite3`（含 `-wal`/`-shm`）是活跃 SQLite 库，不要在高频写入时直接 `cp` 单文件。推荐停机后快照，或用 SQLite 在线备份命令（`sqlite3 server.sqlite3 ".backup '/备份路径/server-backup.sqlite3'"`）并同时备份 `server.toml`、`ca.pem`、`ca-key.pem`、`server.pem`、`server-key.pem` 与各 Space 数据目录。只恢复数据库而丢失数据目录密钥/文件会导致哈希或 TLS 信任不一致。
+- **安全边界**：新引擎同步目录要求普通文件，遇到符号链接会报错提示（保护重定向）；路径严格拒绝 `..`、内部 `.hoping-sync-` 前缀、Windows 保留名及大小写/NFC 冲突。令牌目前通过 TLS 加密通道提交而非独立 mTLS 客户端证书（列入后续加固项）。
+- **空间膨胀**：历史版本目录暂未自动按容量清理（版本历史为后续异步增强项），回收目录 `.hoping-sync-trash` 和墓碑日志按保留策略增长，请定期关注磁盘空间并在客户端/服务端删除策略明确后维护。
+
+## 6. 自动化测试
+
+```sh
+# Python 打包/安装脚本测试（包含：确定性归档 sha256、篡改拒绝、dry-run 零副作用、
+# 真实沙箱安装与升级保留 CA、systemd 渲染、入口脚本透传、真实进程 SIGTERM 退出码 0）
+python3 scripts/test_package_server.py
+
+# Rust 全工作区测试与严格 clippy
+cargo test --workspace --locked
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+```

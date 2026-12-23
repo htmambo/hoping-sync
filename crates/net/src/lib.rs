@@ -1,5 +1,20 @@
 pub mod tls;
 
+/// Resolves on SIGINT (Ctrl+C) or SIGTERM on Unix, and Ctrl+C elsewhere.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 use bytes::Bytes;
 use hoping_sync_proto::{read_frame, write_frame, MAX_CONTROL_FRAME};
 use prost::Message;

@@ -1546,6 +1546,7 @@ dependencies = [
  "hoping-sync-agent",
  "hoping-sync-client-engine",
  "hoping-sync-core",
+ "hoping-sync-net",
  "hoping-sync-proto",
  "hoping-sync-server",
  "hostname",

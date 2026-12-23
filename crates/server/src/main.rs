@@ -100,7 +100,7 @@ fn run_serve(data_dir: &Path, bind: Option<String>) -> Result<(), String> {
         eprintln!("hoping-sync-server 正在监听 TLS 地址 {addr}（数据目录 {}）", data_dir.display());
         let (tx, rx) = watch::channel(false);
         tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            hoping_sync_net::shutdown_signal().await;
             let _ = tx.send(true);
         });
         serve_tcp(runtime, listener, rx).await.map(|_| ())
