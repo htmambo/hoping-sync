@@ -401,7 +401,7 @@ fn parse_leaf_hashes(bytes: &[u8], size: u64) -> Result<Vec<Digest>, String> {
     if !bytes.len().is_multiple_of(32) || bytes.len() / 32 != expected_leaves(size) as usize {
         return Err("上传块哈希清单长度与文件大小不符".into());
     }
-    bytes.chunks_exact(32).map(digest_from_slice).collect()
+    bytes.as_chunks::<32>().0.iter().map(|b| digest_from_slice(b)).collect()
 }
 
 fn load_basis_blocks(runtime: &ServerRuntime, basis_path: &Path, size: u64, expected_hash: Digest) -> Result<Option<Vec<Digest>>, String> {

@@ -16,7 +16,7 @@ pub fn digest_from_hex(text: &str) -> Result<Digest, String> {
         return Err("无效的 32 字节摘要编码".into());
     }
     let mut out = [0u8; 32];
-    for (index, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
+    for (index, chunk) in text.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = (chunk[0] as char).to_digit(16).unwrap() as u8;
         let lo = (chunk[1] as char).to_digit(16).unwrap() as u8;
         out[index] = (hi << 4) | lo;

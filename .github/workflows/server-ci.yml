@@ -57,8 +57,8 @@ jobs:
 
       - name: Clippy (all features and headless no-default-features)
         run: |
-          cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
-          cargo clippy -p hoping-sync-client --no-default-features --locked --all-targets -- -D warnings
+          cargo clippy --workspace --locked --all-targets --all-features --keep-going -- -D warnings
+          cargo clippy -p hoping-sync-client --no-default-features --locked --all-targets --keep-going -- -D warnings
 
       - name: Desktop packaging dry-run and server packaging script tests
         run: |

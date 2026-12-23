@@ -851,7 +851,7 @@ struct UploadWork {
 
 impl UploadWork {
     fn pending_bytes(&self) -> u64 {
-        self.missing_ranges.chunks_exact(2).map(|p| p[1].saturating_sub(p[0])).sum()
+        self.missing_ranges.as_chunks::<2>().0.iter().map(|p| p[1].saturating_sub(p[0])).sum()
     }
 }
 
@@ -890,7 +890,7 @@ fn upload_group(framed: &mut TlsFramed, root: &Path, items: &[UploadWork], rt: &
             return Err(format!("文件在上传前已变化：{}", w.path));
         }
         let mut reusable = vec![0u8; WIRE_CHUNK_SIZE as usize];
-        for pair in w.missing_ranges.chunks_exact(2) {
+        for pair in w.missing_ranges.as_chunks::<2>().0.iter() {
             let (start, end) = (pair[0], pair[1]);
             let mut offset = start;
             while offset < end {
@@ -1312,7 +1312,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 skip_upload_ids.insert(item.transfer_id.clone());
                 continue;
             }
-            let needed: u64 = item.missing_ranges.chunks_exact(2).map(|p| p[1].saturating_sub(p[0])).sum();
+            let needed: u64 = item.missing_ranges.as_chunks::<2>().0.iter().map(|p| p[1].saturating_sub(p[0])).sum();
             if let Some(op) = puts.iter().find(|op| op.transfer_id == item.transfer_id) {
                 report.reused_bytes += op.size.saturating_sub(needed.min(op.size));
             }
