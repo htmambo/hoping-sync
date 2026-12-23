@@ -79,20 +79,37 @@ void (async () => {
   if (!bulkSynced) throw new Error('批量 25 条同步记录未生成');
   await until('默认只加载前 20 条', () => {
     const b = element('serverTasks').querySelector('.srvRecent');
-    return b && b.querySelectorAll('tbody tr:not(.srvRecentMore)').length === 20 && b.querySelector('.srvRecentMore');
+    const more = b && b.querySelector('.srvRecentMore');
+    return b && b.querySelectorAll('.rtPathTable tbody tr').length === 20
+      && b.querySelectorAll('.rtMetaTable tbody tr').length === 20 && more && !more.hidden;
   });
-  const scrollBox = element('serverTasks').querySelector('.srvRecent');
+  const scrollBox = element('serverTasks').querySelector('.srvRecentBody');
   scrollBox.scrollTop = scrollBox.scrollHeight;
   scrollBox.dispatchEvent(new Event('scroll'));
-  await until('上下滚动加载更多记录', () => element('serverTasks').querySelectorAll('.srvRecent tbody tr:not(.srvRecentMore)').length >= 25);
-  await until('长路径触发表格横向滚动', () => {
-    const b = element('serverTasks').querySelector('.srvRecent');
-    return b && b.scrollWidth > b.clientWidth;
+  await until('上下滚动加载更多记录', () => element('serverTasks').querySelectorAll('.srvRecent .rtPathTable tbody tr').length >= 25
+    && element('serverTasks').querySelectorAll('.srvRecent .rtMetaTable tbody tr').length >= 25);
+  await until('长路径仅在文件路径列产生横向滚动', () => {
+    const outer = element('serverTasks').querySelector('.srvRecent');
+    const pathScroll = element('serverTasks').querySelector('.srvRecentPathScroll');
+    return outer && pathScroll && getComputedStyle(outer).overflowX === 'hidden'
+      && pathScroll.scrollWidth > pathScroll.clientWidth;
   });
-  const wideBox = element('serverTasks').querySelector('.srvRecent');
-  wideBox.scrollLeft = wideBox.scrollWidth;
-  wideBox.dispatchEvent(new Event('scroll'));
-  await until('横向滚动位置生效', () => element('serverTasks').querySelector('.srvRecent').scrollLeft > 0);
+  const pathScroller = element('serverTasks').querySelector('.srvRecentPathScroll');
+  pathScroller.scrollLeft = pathScroller.scrollWidth;
+  pathScroller.dispatchEvent(new Event('scroll'));
+  await until('文件路径横向滚动且其余列位置固定', () => {
+    const currentPath = element('serverTasks').querySelector('.srvRecentPathScroll');
+    const outer = element('serverTasks').querySelector('.srvRecent');
+    const metaTable = outer && outer.querySelector('.rtMetaTable');
+    const headInner = outer && outer.querySelector('.rtHeadPathInner');
+    const firstRow = currentPath && currentPath.querySelector('tbody tr');
+    if (!currentPath || !metaTable || !headInner || !firstRow || !(currentPath.scrollLeft > 0) || outer.scrollLeft !== 0) return false;
+    const metaGapRight = outer.getBoundingClientRect().right - metaTable.getBoundingClientRect().right;
+    const headShift = headInner.getBoundingClientRect().left - headInner.parentElement.getBoundingClientRect().left;
+    return Math.abs(metaGapRight - 1) <= 2
+      && firstRow.getBoundingClientRect().left < currentPath.getBoundingClientRect().left
+      && Math.abs(headShift + currentPath.scrollLeft) <= 1;
+  });
 
   document.body.dataset.smokeDeleteReady = '1';
   await until('本机测试文件删除', () => document.body.dataset.smokeFileDeleted === '1');
@@ -103,10 +120,16 @@ void (async () => {
     const list = await window.__TAURI__.core.invoke('list_server_tasks');
     const current = list.find(item => item.id === task.id);
     const del = current && current.recent_files.find(f => f.direction === 'del_up' && f.rev > 0 && f.time > 0 && f.source);
-    const table = element('serverTasks').querySelector('.srvRecentTable');
-    if (del && table && table.querySelectorAll('thead th').length === 6 && table.querySelector('tbody tr .rtAct.del') && table.querySelectorAll('tbody tr:first-child td').length === 6) {
-      const box = element('serverTasks').querySelector('.srvRecent');
-      if (box && getComputedStyle(box).overflowX === 'auto') break;
+    const box = element('serverTasks').querySelector('.srvRecent');
+    if (del && box && box.querySelectorAll('.rtMetaTable thead th').length === 5
+      && box.querySelector('.rtHeadPathInner')?.textContent === '文件路径'
+      && box.querySelector('.rtMetaTable tbody tr .rtAct.del')
+      && box.querySelectorAll('.rtMetaTable tbody tr').length === box.querySelectorAll('.rtPathTable tbody tr').length
+      && box.querySelectorAll('.rtPathTable tbody tr').length > 0
+      && box.querySelectorAll('.rtPathTable tbody tr:first-child td').length === 1
+      && box.querySelectorAll('.rtMetaTable tbody tr:first-child td').length === 5) {
+      const pathScroll = box.querySelector('.srvRecentPathScroll');
+      if (pathScroll && getComputedStyle(pathScroll).overflowX === 'auto' && getComputedStyle(box).overflowX === 'hidden') break;
     }
     await new Promise(resolve => setTimeout(resolve, 100));
     if (attempt === 99) throw new Error('未在最近记录中看到本机删除：' + element('serverTasks').textContent);

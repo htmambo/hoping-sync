@@ -43,7 +43,7 @@ h1 { font-size: 19px; }
 h2 { font-size: 16px; }
 small { color: var(--muted); font-size: 13px; }
 .badge { color: var(--badge-text); background: var(--badge-bg); border-radius: 20px; padding: 5px 14px; margin-left: auto; }
-main { max-width: 1120px; margin: auto; padding: 18px 4%; display: grid; gap: 16px; height: calc(100vh - 76px); grid-template-rows: minmax(205px,1fr) auto; }
+main { padding: 14px; display: grid; gap: 16px; height: calc(100vh - 76px); grid-template-rows: minmax(205px,1fr) auto; }
 main.form-open { grid-template-rows: auto minmax(205px,1fr) auto; }
 fieldset, section, dialog { min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px; box-shadow: 0 2px 5px #14393905; }
 fieldset { margin: 0; display: grid; gap: 14px; }
@@ -90,17 +90,26 @@ strong { color: var(--accent); font-size: 13px; }
 #srvPoll { width: 96px; }
 .srvHint { line-height: 1.5; }
 .srvPreview { font-size: 13px; background: var(--line); border-radius: 8px; padding: 8px 10px; }
-.srvRecent { border-radius: 8px; background: var(--line); max-height: 360px; overflow: auto; }
-.srvRecentTable { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; }
-.srvRecentTable th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--muted); font-size: 12px; font-weight: 600; text-align: left; padding: 6px 10px; white-space: nowrap; border-bottom: 1px solid var(--border); }
+.srvRecent { border-radius: 8px; border: 1px solid var(--line); background: var(--surface); max-height: 360px; display: flex; flex-direction: column; overflow: hidden; }
+.srvRecentHead { display: flex; align-items: stretch; flex-shrink: 0; }
+.rtHeadPathClip { flex: 1 1 auto; min-width: 0; overflow: hidden; border-bottom: 1px solid var(--border); background: var(--surface); }
+.rtHeadPathInner { display: inline-block; white-space: nowrap; color: var(--muted); font-size: 12px; font-weight: 600; line-height: 1.45; padding: 6px 10px; }
+.srvRecentBody { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.srvRecentBodyRow { display: flex; align-items: flex-start; }
+.srvRecentPathScroll { flex: 1 1 auto; min-width: 0; overflow-x: auto; }
+.srvRecentTable { border-collapse: separate; border-spacing: 0; font-size: 13px; }
+.rtPathTable { width: max-content; min-width: 100%; }
+.rtMetaTable { table-layout: fixed; width: 504px; flex: 0 0 auto; }
+.srvRecentTable th { background: var(--surface); color: var(--muted); font-size: 12px; font-weight: 600; line-height: 1.45; text-align: left; padding: 6px 10px; white-space: nowrap; border-bottom: 1px solid var(--border); }
 .srvRecentTable td { padding: 5px 10px; white-space: nowrap; line-height: 1.45; border-bottom: 1px solid var(--line); }
+.rtMetaTable td { overflow: hidden; text-overflow: ellipsis; }
 .srvRecentTable th.rtSize, .srvRecentTable td.rtSize { text-align: right; }
 .rtTime, .rtRev { font-variant-numeric: tabular-nums; }
 .rtAct { font-weight: 600; }
 .rtAct.up { color: var(--accent); }
 .rtAct.down { color: var(--muted); }
 .rtAct.del { color: var(--error); }
-.srvRecentMore td { text-align: center; color: var(--muted); font-size: 12px; }
+.srvRecentMore { padding: 6px 10px; text-align: center; color: var(--muted); font-size: 12px; }
 article { padding: 14px 0; display: grid; gap: 7px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 article button { padding: 5px 12px; font-size: 13px; }
 article p, details div { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }

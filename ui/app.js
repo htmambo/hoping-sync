@@ -219,69 +219,124 @@ function buildRecentBox(task, view) {
   const all = Array.isArray(task.recent_files) ? task.recent_files : [];
   const box = document.createElement('div');
   box.className = 'srvRecent';
-  const table = document.createElement('table');
-  table.className = 'srvRecentTable';
+
+  const makeColgroup = () => {
+    const colgroup = document.createElement('colgroup');
+    for (const width of [136, 74, 120, 92, 82]) {
+      const col = document.createElement('col');
+      col.style.width = `${width}px`;
+      colgroup.append(col);
+    }
+    return colgroup;
+  };
+
+  const head = document.createElement('div');
+  head.className = 'srvRecentHead';
+  const headPathClip = document.createElement('div');
+  headPathClip.className = 'rtHeadPathClip';
+  const headPathInner = node('div', '文件路径');
+  headPathInner.className = 'rtHeadPathInner';
+  headPathClip.append(headPathInner);
+  const headMetaTable = document.createElement('table');
+  headMetaTable.className = 'srvRecentTable rtMetaTable';
   const thead = document.createElement('thead');
   const headRow = document.createElement('tr');
-  for (const [label, cls] of [['文件路径', 'rtPath'], ['时间', 'rtTime'], ['版本', 'rtRev'], ['来源', 'rtSource'], ['大小', 'rtSize'], ['操作', 'rtActHead']]) {
+  for (const [label, cls] of [['时间', 'rtTime'], ['版本', 'rtRev'], ['来源', 'rtSource'], ['大小', 'rtSize'], ['操作', 'rtActHead']]) {
     const th = node('th', label);
     th.className = cls;
     th.scope = 'col';
     headRow.append(th);
   }
   thead.append(headRow);
-  const tbody = document.createElement('tbody');
+  headMetaTable.append(makeColgroup(), thead);
+  head.append(headPathClip, headMetaTable);
+
+  const body = document.createElement('div');
+  body.className = 'srvRecentBody';
+  const bodyRow = document.createElement('div');
+  bodyRow.className = 'srvRecentBodyRow';
+  const pathScroll = document.createElement('div');
+  pathScroll.className = 'srvRecentPathScroll';
+  const pathTable = document.createElement('table');
+  pathTable.className = 'srvRecentTable rtPathTable';
+  const pathBody = document.createElement('tbody');
+  pathTable.append(pathBody);
+  pathScroll.append(pathTable);
+
+  const metaTable = document.createElement('table');
+  metaTable.className = 'srvRecentTable rtMetaTable';
+  metaTable.append(makeColgroup());
+  const metaBody = document.createElement('tbody');
+  metaTable.append(metaBody);
+
+  bodyRow.append(pathScroll, metaTable);
+  const more = node('div', '');
+  more.className = 'srvRecentMore';
+  body.append(bodyRow, more);
+  box.append(head, body);
 
   const renderRows = () => {
     const slice = all.slice(0, view.count);
-    const rows = slice.map(item => {
-      const tr = document.createElement('tr');
+    const pathRows = [];
+    const metaRows = [];
+    for (const item of slice) {
+      const ptr = document.createElement('tr');
       const nameTd = node('td', item.name);
       nameTd.className = 'rtPath';
-      const timeText = formatRecentTime(item.time);
-      const revText = Number(item.rev) > 0 ? `rev ${item.rev}` : '—';
-      nameTd.title = `${item.name}\n时间：${timeText || '—'} · 版本：${revText} · 来源：${item.source || '—'}`;
+      nameTd.title = item.name;
+      ptr.append(nameTd);
+      pathRows.push(ptr);
+
+      const mtr = document.createElement('tr');
+      const timeTd = node('td', formatRecentTime(item.time) || '—');
+      timeTd.className = 'rtTime';
+      const revTd = node('td', Number(item.rev) > 0 ? `rev ${item.rev}` : '—');
+      revTd.className = 'rtRev';
+      const sourceTd = node('td', item.source || '—');
+      sourceTd.className = 'rtSource';
+      sourceTd.title = item.source || '';
+      const sizeTd = node('td', describe(Number(item.size) || 0));
+      sizeTd.className = 'rtSize';
       const action = recentAction(item);
       const actTd = node('td', action.text);
       actTd.className = `rtAct ${action.cls}`;
       actTd.title = action.title;
-      const sizeTd = node('td', describe(Number(item.size) || 0));
-      sizeTd.className = 'rtSize';
-      tr.append(nameTd, node('td', timeText || '—'), node('td', revText), node('td', item.source || '—'), sizeTd, actTd);
-      return tr;
-    });
-    if (slice.length < all.length) {
-      const moreRow = document.createElement('tr');
-      moreRow.className = 'srvRecentMore';
-      const td = node('td', `向下滚动加载更多（已加载 ${slice.length} / ${all.length} 条）`);
-      td.colSpan = 6;
-      moreRow.append(td);
-      rows.push(moreRow);
+      mtr.append(timeTd, revTd, sourceTd, sizeTd, actTd);
+      metaRows.push(mtr);
     }
-    tbody.replaceChildren(...rows);
+    pathBody.replaceChildren(...pathRows);
+    metaBody.replaceChildren(...metaRows);
+    more.hidden = slice.length >= all.length;
+    more.textContent = more.hidden ? '' : `向下滚动加载更多（已加载 ${slice.length} / ${all.length} 条）`;
   };
 
+  const syncPathHead = () => {
+    headPathInner.style.transform = `translateX(${-pathScroll.scrollLeft}px)`;
+  };
   renderRows();
-  table.append(thead, tbody);
-  box.append(table);
   let loadingMore = false;
-  box.addEventListener('scroll', () => {
-    view.scrollTop = box.scrollTop;
-    view.scrollLeft = box.scrollLeft;
-    if (!loadingMore && view.count < all.length && box.scrollTop + box.clientHeight >= box.scrollHeight - 48) {
+  pathScroll.addEventListener('scroll', () => {
+    view.scrollLeft = pathScroll.scrollLeft;
+    syncPathHead();
+  }, { passive: true });
+  body.addEventListener('scroll', () => {
+    view.scrollTop = body.scrollTop;
+    if (!loadingMore && view.count < all.length && body.scrollTop + body.clientHeight >= body.scrollHeight - 48) {
       loadingMore = true;
       view.count = Math.min(all.length, view.count + RECENT_PAGE_SIZE);
-      const top = box.scrollTop;
-      const left = box.scrollLeft;
+      const top = body.scrollTop;
+      const left = pathScroll.scrollLeft;
       renderRows();
-      box.scrollTop = top;
-      box.scrollLeft = left;
+      body.scrollTop = top;
+      pathScroll.scrollLeft = left;
+      syncPathHead();
       loadingMore = false;
     }
   }, { passive: true });
   requestAnimationFrame(() => {
-    box.scrollTop = view.scrollTop;
-    box.scrollLeft = view.scrollLeft;
+    body.scrollTop = view.scrollTop;
+    pathScroll.scrollLeft = view.scrollLeft;
+    syncPathHead();
   });
   return box;
 }
