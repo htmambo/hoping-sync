@@ -111,6 +111,9 @@ def main():
             time.sleep(0.05)
         print("[OK] bind-mount external write observed by container watcher and pushed to client B", flush=True)
 
+        # Read CA bytes through container exec (file inside is root:0600).
+        ca_before = subprocess.run(["docker", "exec", name, "cat", "/data/ca.pem"], check=True, capture_output=True).stdout
+
         # 3. docker stop (SIGTERM to PID 1) must exit cleanly with code 0; state persists across restart.
         run(["docker", "stop", "--time", "10", name], timeout=30)
         exit_code = run(["docker", "inspect", "-f", "{{.State.ExitCode}}", name]).stdout.strip()
@@ -124,15 +127,15 @@ def main():
         procs.remove(daemon_b)
         print("[OK] docker stop sends SIGTERM -> PID1 exits with code 0", flush=True)
 
-        ca_before = (data_dir / "ca.pem").read_bytes()
         run(["docker", "start", name])
         wait_port(port)
+        ca_after = subprocess.run(["docker", "exec", name, "cat", "/data/ca.pem"], check=True, capture_output=True).stdout
         (sync_dir / "after-restart.txt").write_text("persisted after container restart", encoding="utf-8")
         # Old bundle (pinned old CA) still trusted after container restart because /data volume persisted CA.
         run([client_bin, "sync-once", "--bundle", str(bundles[1]), "--local-root", str(b_root),
              "--data-dir", str(tmp / "db")])
         assert (b_root / "after-restart.txt").is_file()
-        assert (data_dir / "ca.pem").read_bytes() == ca_before
+        assert ca_after == ca_before
         print("[OK] container restart preserves /data CA and SQLite volume state", flush=True)
         print(json.dumps({"ok": True}, indent=2), flush=True)
         return 0

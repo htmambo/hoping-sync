@@ -292,7 +292,7 @@ fn incremental_removal_cleans_up_the_nas_tree() {
     let (local_peer, mut local_snap) = Local::open(&job.local, None, &mut scan).unwrap();
     let local_paths: Vec<String> = local_snap.files.keys().cloned().collect();
     local_peer.ensure_hashes(&mut local_snap, &local_paths, &mut scan).unwrap();
-    let remote_peer = connect(&mut scan);
+    let mut remote_peer = connect(&mut scan);
     let mut remote_snap = remote_peer.snapshot(None, &mut scan).unwrap();
     let remote_paths: Vec<String> = remote_snap.files.keys().cloned().collect();
     remote_peer.ensure_hashes(&mut remote_snap, &remote_paths, &mut scan).unwrap();
