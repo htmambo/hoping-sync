@@ -276,6 +276,7 @@ impl RemoteTasks {
             space_name: bundle.space_name,
             device_name: if bundle.device_name.is_empty() { entry.status.job.name.clone() } else { bundle.device_name },
             poll_interval_ms: entry.status.job.poll_ms,
+            transfer_streams: 4,
             long_poll_ms,
         })
     }
@@ -398,14 +399,18 @@ impl RemoteTasks {
                         entry.status.updated = now();
                         match result {
                             Ok(report) => {
+                                let non_idle = report.uploaded_files + report.downloaded_files + report.deleted_files + report.conflicts > 0
+                                    || report.bytes_uploaded > 0 || report.bytes_downloaded > 0;
                                 let summary = summarize(&report);
                                 entry.status.initialized = true;
-                                entry.status.summary = summary.clone();
+                                if non_idle || entry.status.summary.is_empty() {
+                                    entry.status.summary = summary.clone();
+                                }
                                 self.last_error.remove(&id);
                                 entry.status.message = if entry.auto_running() { "自动同步中 · 长轮询实时推送".into() } else { "同步完成".into() };
                                 entry.status.previewed = false;
                                 entry.status.preview = None;
-                                if report.uploaded_files + report.downloaded_files + report.deleted_files + report.conflicts > 0 {
+                                if non_idle {
                                     log_payload = Some((entry.status.job.name.clone(), Ok(report), summary));
                                 }
                             }

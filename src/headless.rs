@@ -75,6 +75,7 @@ fn load_engine_config(bundle: &Path, local_root: PathBuf, data_dir: PathBuf, pol
         space_name: file.space_name,
         device_name: file.device_name,
         poll_interval_ms: poll_ms,
+        transfer_streams: 4,
         long_poll_ms: if poll_ms > 0 { poll_ms.clamp(50, 15_000) } else { 0 },
     })
 }

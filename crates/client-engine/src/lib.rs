@@ -2,17 +2,21 @@ use hoping_sync_core::client_store::{
     BaseEntryUpdate, ClientStore, LocalEntryRecord, LocalOutboxOp,
 };
 use hoping_sync_core::hash::{content_hash_from_leaves, digest_from_hex, digest_from_slice, hex_digest, leaf_hash, ContentHasher, Digest, LEAF_SIZE};
+use hoping_sync_core::rules::is_reserved;
 use hoping_sync_core::rules::{
     ensure_parent_dirs, system_time_from_nanos, system_time_to_nanos, validate_relative_path, CompiledFilters, FilterRules,
 };
 use hoping_sync_core::store::{EntryRecord, EntryValue, KIND_DELETED, KIND_DIR, KIND_FILE};
 use hoping_sync_net::tls::{client_connector, connect_tls};
+use notify::Watcher;
 use hoping_sync_net::FramedStream;
 use hoping_sync_proto::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -35,6 +39,7 @@ pub struct ClientEngineConfig {
     pub device_name: String,
     pub poll_interval_ms: u64,
     pub long_poll_ms: u64,
+    pub transfer_streams: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -86,6 +91,8 @@ pub struct ClientEngine {
     local_identity: String,
     session: Option<Session>,
     failed_cooldown: HashMap<String, (String, Instant)>,
+    local_notify: Option<Arc<tokio::sync::Notify>>,
+    local_stop: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,7 +109,56 @@ struct DownloadTask {
     hash: Digest,
 }
 
-pub fn local_root_identity(root: &Path) -> Result<String, String> {
+fn idle_long_poll_sync(
+    store: &ClientStore,
+    cfg: &ClientEngineConfig,
+    local_identity: &str,
+    session_slot: &mut Option<Session>,
+    wait_ms: u32,
+    wakeup: Option<Arc<tokio::sync::Notify>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let rt = Handle::current();
+    if session_slot.is_none() {
+        match connect_session(store, cfg, local_identity, &rt) {
+            Ok(s) => *session_slot = Some(s),
+            Err(_) => return,
+        }
+    }
+    let Some(session) = session_slot.as_mut() else { return };
+    let key = session.space_key.clone();
+    let cursor = store.space_state(&key).ok().flatten().map_or(0, |s| s.last_server_rev);
+    let fv = session.filter_version;
+    if send_req(&mut session.framed, ClientPayload::ClientBatch(ClientBatch {
+        client_cursor: cursor,
+        filter_version: fv,
+        ops: Vec::new(),
+        wait_ms,
+    }), &rt).is_err() {
+        *session_slot = None;
+        return;
+    }
+    let recv_fut = session.framed.recv::<ServerEnvelope>();
+    let full_response = rt.block_on(async move {
+        tokio::time::timeout(Duration::from_millis(u64::from(wait_ms) + 5_000), async {
+            tokio::select! {
+                r = recv_fut => r.ok().flatten().is_some(),
+                _ = async {
+                    match wakeup {
+                        Some(w) => w.notified().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => false,
+                _ = shutdown_rx.changed() => false,
+            }
+        }).await.unwrap_or(false)
+    });
+    if !full_response {
+        *session_slot = None;
+    }
+}
+
+fn local_root_identity(root: &Path) -> Result<String, String> {
     let meta = root.metadata().map_err(|err| err.to_string())?;
     #[cfg(unix)]
     {
@@ -124,7 +180,10 @@ impl ClientEngine {
         let local_identity = local_root_identity(&root)?;
         std::fs::create_dir_all(&config.data_dir).map_err(|err| err.to_string())?;
         let store = ClientStore::open(&config.data_dir.join("client_index.sqlite3"))?;
-        Ok(Self { config, store, root, local_identity, session: None, failed_cooldown: HashMap::new() })
+        Ok(Self {
+            config, store, root, local_identity, session: None, failed_cooldown: HashMap::new(),
+            local_notify: None, local_stop: None,
+        })
     }
 
     pub fn store(&self) -> &ClientStore {
@@ -132,14 +191,77 @@ impl ClientEngine {
     }
 
     pub async fn sync_once(&mut self) -> Result<SyncReport, String> {
-        tokio::task::block_in_place(|| self.sync_with_wait_sync(0))
+        tokio::task::block_in_place(|| self.sync_once_sync())
     }
 
     pub fn sync_once_sync(&mut self) -> Result<SyncReport, String> {
-        self.sync_with_wait_sync(0)
+        self.sync_once_inner()
     }
 
-    fn sync_with_wait_sync(&mut self, wait_ms: u32) -> Result<SyncReport, String> {
+    fn ensure_local_watcher(&mut self) {
+        if self.local_notify.is_some() {
+            return;
+        }
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<notify::Result<notify::Event>>(4096);
+        let root = self.root.clone();
+        let signal = notify.clone();
+        let stop_thread = stop.clone();
+        std::thread::spawn(move || {
+            let mut watcher = match notify_watcher::create(tx) {
+                Some(w) => w,
+                None => return,
+            };
+            if watcher.watch(&root, notify::RecursiveMode::Recursive).is_err() {
+                return;
+            }
+            let mut pending = false;
+            let mut last = Instant::now();
+            loop {
+                if stop_thread.load(Ordering::Relaxed) {
+                    return;
+                }
+                let wait = if pending { Duration::from_millis(40) } else { Duration::from_millis(150) };
+                match rx.recv_timeout(wait) {
+                    Ok(ev) => {
+                        let relevant = match &ev {
+                            Ok(e) => e.paths.iter().any(|p| {
+                                !p.components().any(|c| matches!(c, std::path::Component::Normal(os) if is_reserved(&os.to_string_lossy())))
+                            }),
+                            Err(_) => true,
+                        };
+                        if relevant {
+                            pending = true;
+                            last = Instant::now();
+                        }
+                        for other in rx.try_iter() {
+                            if let Ok(e) = &other {
+                                if e.paths.iter().any(|p| !p.components().any(|c| matches!(c, std::path::Component::Normal(os) if is_reserved(&os.to_string_lossy())))) {
+                                    pending = true;
+                                    last = Instant::now();
+                                }
+                            } else {
+                                pending = true;
+                                last = Instant::now();
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if pending && last.elapsed() >= Duration::from_millis(120) {
+                            pending = false;
+                            signal.notify_one();
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        self.local_notify = Some(notify);
+        self.local_stop = Some(stop);
+    }
+
+    fn sync_once_inner(&mut self) -> Result<SyncReport, String> {
         let rt = Handle::current();
         if self.session.is_none() {
             match connect_session(&self.store, &self.config, &self.local_identity, &rt) {
@@ -152,7 +274,13 @@ impl ClientEngine {
         }
         let result = {
             let session = self.session.as_mut().unwrap();
-            run_round(&mut self.store, &self.root, session, &mut self.failed_cooldown, wait_ms, &rt)
+            run_round(session, RoundContext {
+                store: &mut self.store,
+                root: &self.root,
+                cfg: &self.config,
+                failed_cooldown: &mut self.failed_cooldown,
+                rt: &rt,
+            })
         };
         if result.is_err() {
             self.session = None;
@@ -168,13 +296,13 @@ impl ClientEngine {
     where
         F: FnMut(&Result<SyncReport, String>),
     {
+        self.ensure_local_watcher();
         let mut backoff_ms = 500u64;
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            let wait_ms = self.config.long_poll_ms.min(25_000) as u32;
-            let result = tokio::task::block_in_place(|| self.sync_with_wait_sync(wait_ms));
+            let result = tokio::task::block_in_place(|| self.sync_once_sync());
             on_round(&result);
             match result {
                 Ok(_) => backoff_ms = 500,
@@ -191,15 +319,18 @@ impl ClientEngine {
                     continue;
                 }
             }
-            if wait_ms == 0 {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let wait_ms = self.config.long_poll_ms.min(25_000) as u32;
+            if wait_ms > 0 {
+                let wakeup = self.local_notify.clone();
+                let stop_rx = shutdown.clone();
+                tokio::task::block_in_place(|| idle_long_poll_sync(&self.store, &self.config, &self.local_identity, &mut self.session, wait_ms, wakeup, stop_rx));
+            } else {
                 let interval = Duration::from_millis(self.config.poll_interval_ms.max(50));
                 tokio::select! {
                     _ = tokio::time::sleep(interval) => {},
-                    _ = shutdown.changed() => return Ok(()),
-                }
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(5)) => {},
                     _ = shutdown.changed() => return Ok(()),
                 }
             }
@@ -287,6 +418,23 @@ impl ClientEngine {
     }
 }
 
+
+impl Drop for ClientEngine {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.local_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+mod notify_watcher {
+    use notify::{Config, RecommendedWatcher, Watcher};
+    use std::sync::mpsc::SyncSender;
+
+    pub fn create(tx: SyncSender<notify::Result<notify::Event>>) -> Option<RecommendedWatcher> {
+        RecommendedWatcher::new(move |ev| { let _ = tx.send(ev); }, Config::default().with_follow_symlinks(false)).ok()
+    }
+}
 
 const CLIENT_DELTA_MIN_SIZE: u64 = 4 * 1024 * 1024;
 
@@ -458,7 +606,12 @@ fn make_outbox_put(space_key: &str, local: &LocalFile, base: Option<&EntryRecord
     id_material.extend_from_slice(&size.to_le_bytes());
     id_material.extend_from_slice(&mtime.to_le_bytes());
     let op_id = format!("op-{}", hex_digest(blake3::hash(&id_material).as_bytes()));
-    let transfer_id = format!("tr-{}", hex_digest(blake3::hash(hash_hex(hash).as_bytes()).as_bytes()));
+    let mut tr_material = Vec::new();
+    tr_material.extend_from_slice(space_key.as_bytes());
+    tr_material.push(0);
+    tr_material.extend_from_slice(local.record.path.as_bytes());
+    tr_material.extend_from_slice(&hash);
+    let transfer_id = format!("tr-{}", hex_digest(blake3::hash(&tr_material).as_bytes()));
     LocalOutboxOp {
         op_id,
         space_id: space_key.to_string(),
@@ -497,7 +650,7 @@ fn make_outbox_remove(space_key: &str, path: &str, base: &EntryRecord) -> LocalO
     }
 }
 
-fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity: &str, rt: &Handle) -> Result<Session, String> {
+fn open_stream_hello(cfg: &ClientEngineConfig, client_id: String, rt: &Handle) -> Result<(TlsFramed, Welcome), String> {
     let tcp = rt.block_on(TcpStream::connect(&cfg.server_addr)).map_err(|err| format!("连接服务端 {} 失败：{err}", cfg.server_addr))?;
     tcp.set_nodelay(true).ok();
     let connector = client_connector(&cfg.server_ca_pem)?;
@@ -507,7 +660,7 @@ fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity
         min_major: PROTOCOL_MAJOR,
         max_major: PROTOCOL_MAJOR,
         max_minor: PROTOCOL_MINOR,
-        client_id: store.client_id()?,
+        client_id,
         device_name: cfg.device_name.clone(),
         space_name: cfg.space_name.clone(),
         last_server_rev: 0,
@@ -518,25 +671,29 @@ fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity
     rt.block_on(framed.send(&ClientEnvelope { payload: Some(ClientPayload::Hello(hello)) })).map_err(|err| err.to_string())?;
     let env: ServerEnvelope = rt.block_on(framed.recv()).map_err(|err| err.to_string())?.ok_or("服务端在握手时关闭连接")?;
     match env.payload {
-        Some(ServerPayload::Welcome(w)) => {
-            let space_key = format!("{}#{}", cfg.server_addr, w.space_id);
-            store.ensure_space(&space_key, w.filter_version as i64, local_identity)?;
-            if let Some(state) = store.space_state(&space_key)? {
-                if state.root_identity != local_identity {
-                    return Err("本机同步目录标识已变化，请检查挂载或新建数据目录绑定".into());
-                }
-            }
-            Ok(Session {
-                framed,
-                space_key,
-                filter_version: w.filter_version,
-                filter_json: w.filter_json,
-                need_snapshot: false,
-            })
-        }
+        Some(ServerPayload::Welcome(w)) => Ok((framed, w)),
         Some(ServerPayload::Error(e)) => Err(format!("服务端拒绝连接（code={}）：{}", e.code, e.message)),
         _ => Err("服务端握手响应异常".into()),
     }
+}
+
+fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity: &str, rt: &Handle) -> Result<Session, String> {
+    let cid = store.client_id()?;
+    let (framed, w) = open_stream_hello(cfg, cid, rt)?;
+    let space_key = format!("{}#{}", cfg.server_addr, w.space_id);
+    store.ensure_space(&space_key, w.filter_version as i64, local_identity)?;
+    if let Some(state) = store.space_state(&space_key)? {
+        if state.root_identity != local_identity {
+            return Err("本机同步目录标识已变化，请检查挂载或新建数据目录绑定".into());
+        }
+    }
+    Ok(Session {
+        framed,
+        space_key,
+        filter_version: w.filter_version,
+        filter_json: w.filter_json,
+        need_snapshot: false,
+    })
 }
 
 fn send_req(framed: &mut TlsFramed, payload: ClientPayload, rt: &Handle) -> Result<(), String> {
@@ -680,6 +837,227 @@ fn local_trash_file(root: &Path, rel: &str) -> Result<(), String> {
     fs::rename(&src, &dest).map_err(|err| format!("移入本机回收目录失败 {rel}：{err}"))
 }
 
+
+#[derive(Clone)]
+struct UploadWork {
+    transfer_id: String,
+    path: String,
+    size: u64,
+    mtime_ns: i64,
+    content_hash: Vec<u8>,
+    block_hashes: Vec<u8>,
+    missing_ranges: Vec<u64>,
+}
+
+impl UploadWork {
+    fn pending_bytes(&self) -> u64 {
+        self.missing_ranges.chunks_exact(2).map(|p| p[1].saturating_sub(p[0])).sum()
+    }
+}
+
+fn lpt_partition<T: Clone>(items: &[T], weights: &[u64], max_groups: usize) -> Vec<Vec<T>> {
+    if items.is_empty() || max_groups <= 1 {
+        return if items.is_empty() { Vec::new() } else { vec![items.to_vec()] };
+    }
+    let k = max_groups.min(items.len());
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]));
+    let mut groups: Vec<Vec<T>> = vec![Vec::new(); k];
+    let mut loads = vec![0u64; k];
+    for idx in order {
+        let best = (0..k).min_by_key(|&g| loads[g]).unwrap_or(0);
+        groups[best].push(items[idx].clone());
+        loads[best] = loads[best].saturating_add(weights[idx]);
+    }
+    groups.into_iter().filter(|g| !g.is_empty()).collect()
+}
+
+type GroupUploadResult = (Vec<String>, Vec<(String, String)>, u64);
+type UploadGroupOut = (Vec<String>, Result<GroupUploadResult, String>);
+type UploadSummary = (HashSet<String>, HashMap<String, String>, u64);
+
+fn upload_group(framed: &mut TlsFramed, root: &Path, items: &[UploadWork], rt: &Handle) -> Result<GroupUploadResult, String> {
+    let finish_ids: Vec<String> = items.iter().map(|w| w.transfer_id.clone()).collect();
+    let mut bytes_uploaded = 0u64;
+    for w in items {
+        if w.missing_ranges.is_empty() {
+            continue;
+        }
+        let full = root.join(&w.path);
+        let mut file = File::open(&full).map_err(|err| format!("打开待上传文件失败 {}：{err}", w.path))?;
+        let before = file.metadata().map_err(|err| err.to_string())?;
+        if before.len() != w.size || system_time_to_nanos(before.modified().map_err(|err| err.to_string())?) != w.mtime_ns {
+            return Err(format!("文件在上传前已变化：{}", w.path));
+        }
+        let mut reusable = vec![0u8; WIRE_CHUNK_SIZE as usize];
+        for pair in w.missing_ranges.chunks_exact(2) {
+            let (start, end) = (pair[0], pair[1]);
+            let mut offset = start;
+            while offset < end {
+                let len = ((end - offset) as usize).min(WIRE_CHUNK_SIZE as usize);
+                let data = &mut reusable[..len];
+                file.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
+                file.read_exact(data).map_err(|err| err.to_string())?;
+                bytes_uploaded += len as u64;
+                send_req(framed, ClientPayload::UploadChunk(UploadChunk {
+                    transfer_id: w.transfer_id.clone(), offset, data: data.to_vec(),
+                }), rt)?;
+                offset += len as u64;
+            }
+        }
+        let after = file.metadata().map_err(|err| err.to_string())?;
+        if after.len() != w.size || system_time_to_nanos(after.modified().map_err(|err| err.to_string())?) != w.mtime_ns {
+            return Err(format!("文件在上传读取期间发生变化：{}", w.path));
+        }
+    }
+    send_req(framed, ClientPayload::FinishUploads(FinishUploadsRequest { transfer_ids: finish_ids }), rt)?;
+    match recv_res(framed, rt)? {
+        ServerPayload::UploadsFinished(fin) => {
+            let mut ok = Vec::new();
+            let mut failed = Vec::new();
+            for r in fin.results {
+                if r.ok { ok.push(r.transfer_id); } else { failed.push((r.transfer_id, r.error)); }
+            }
+            Ok((ok, failed, bytes_uploaded))
+        }
+        _ => Err("上传完成响应类型错误".into()),
+    }
+}
+
+fn upload_multi(
+    session_framed: &mut TlsFramed,
+    cfg: &ClientEngineConfig,
+    root: &Path,
+    work: Vec<UploadWork>,
+    rt: &Handle,
+) -> Result<UploadSummary, String> {
+    if work.is_empty() {
+        return Ok((HashSet::new(), HashMap::new(), 0));
+    }
+    let weights: Vec<u64> = work.iter().map(|w| w.pending_bytes().max(1)).collect();
+    let groups = lpt_partition(&work, &weights, cfg.transfer_streams.clamp(1, 8));
+    if groups.len() <= 1 {
+        let (ok, failed, bytes) = upload_group(session_framed, root, &work, rt)?;
+        return Ok((ok.into_iter().collect(), failed.into_iter().collect(), bytes));
+    }
+
+    let (first_group, rest_groups) = groups.split_first().unwrap();
+    let mut ok_set = HashSet::new();
+    let mut fail_map = HashMap::new();
+    let mut total_bytes = 0u64;
+
+    std::thread::scope(|scope| -> Result<(), String> {
+        let mut handles: Vec<std::thread::ScopedJoinHandle<'_, UploadGroupOut>> = Vec::new();
+        for g in rest_groups {
+            handles.push(scope.spawn(move || {
+                let tids: Vec<String> = g.iter().map(|w| w.transfer_id.clone()).collect();
+                let outcome = (|| {
+                    let mut helper = open_stream_hello(cfg, format!("multi-{}", std::process::id()), rt)?.0;
+                    let prep_req: Vec<PrepareItem> = g.iter().map(|w| PrepareItem {
+                        transfer_id: w.transfer_id.clone(), path: w.path.clone(), size: w.size,
+                        mtime_ns: w.mtime_ns, content_hash: w.content_hash.clone(), block_hashes: w.block_hashes.clone(),
+                    }).collect();
+                    send_req(&mut helper, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: prep_req }), rt)?;
+                    let ServerPayload::PreparedUploads(prep_res) = recv_res(&mut helper, rt)? else {
+                        return Err("辅助上传准备响应类型错误".into());
+                    };
+                    let mut helper_work = Vec::new();
+                    for item in prep_res.items {
+                        if item.skip_upload {
+                            continue;
+                        }
+                        if let Some(w) = g.iter().find(|w| w.transfer_id == item.transfer_id) {
+                            let mut w2 = w.clone();
+                            w2.missing_ranges = item.missing_ranges;
+                            helper_work.push(w2);
+                        }
+                    }
+                    upload_group(&mut helper, root, &helper_work, rt)
+                })();
+                (tids, outcome)
+            }));
+        }
+        // Main thread uploads group 0 concurrently over the session connection.
+        let main_outcome = upload_group(session_framed, root, first_group, rt);
+        match main_outcome {
+            Ok((ok, failed, bytes)) => {
+                ok_set.extend(ok);
+                fail_map.extend(failed);
+                total_bytes += bytes;
+            }
+            Err(err) => {
+                for h in handles {
+                    let _ = h.join();
+                }
+                return Err(err);
+            }
+        }
+        for handle in handles {
+            let (tids, outcome) = handle.join().map_err(|_| "并行上传线程异常".to_string())?;
+            match outcome {
+                Ok((ok, failed, bytes)) => {
+                    ok_set.extend(ok);
+                    fail_map.extend(failed);
+                    total_bytes += bytes;
+                }
+                Err(err) => {
+                    for tid in tids {
+                        fail_map.entry(tid).or_insert_with(|| err.clone());
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok((ok_set, fail_map, total_bytes))
+}
+
+fn download_multi(
+    session_framed: &mut TlsFramed,
+    cfg: &ClientEngineConfig,
+    root: &Path,
+    tasks: Vec<DownloadTask>,
+    rt: &Handle,
+) -> Result<(u64, usize), String> {
+    if tasks.is_empty() {
+        return Ok((0, 0));
+    }
+    if tasks.len() < 2 || cfg.transfer_streams <= 1 {
+        let n = tasks.len();
+        let bytes = download_files(session_framed, root, &tasks, rt)?;
+        return Ok((bytes, n));
+    }
+    let weights: Vec<u64> = tasks.iter().map(|t| t.size.max(1)).collect();
+    let groups = lpt_partition(&tasks, &weights, cfg.transfer_streams.clamp(1, 8));
+    if groups.len() <= 1 {
+        let n = tasks.len();
+        let bytes = download_files(session_framed, root, &tasks, rt)?;
+        return Ok((bytes, n));
+    }
+    let (first_group, rest_groups) = groups.split_first().unwrap();
+    std::thread::scope(|scope| -> Result<(u64, usize), String> {
+        let mut handles = Vec::new();
+        for g in rest_groups {
+            handles.push(scope.spawn(move || -> Result<(u64, usize), String> {
+                let mut helper = open_stream_hello(cfg, format!("multi-dl-{}", std::process::id()), rt)?.0;
+                let n = g.len();
+                let bytes = download_files(&mut helper, root, g, rt)?;
+                Ok((bytes, n))
+            }));
+        }
+        let (mut total_bytes, mut total_n) = {
+            let b = download_files(session_framed, root, first_group, rt)?;
+            (b, first_group.len())
+        };
+        for h in handles {
+            let (b, n) = h.join().map_err(|_| "并行下载线程异常".to_string())??;
+            total_bytes += b;
+            total_n += n;
+        }
+        Ok((total_bytes, total_n))
+    })
+}
+
 fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], rt: &Handle) -> Result<u64, String> {
     if tasks.is_empty() {
         return Ok(0);
@@ -709,7 +1087,8 @@ fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], r
         if start.content_hash != task.hash.to_vec() || start.size != task.size {
             return Err(format!("下载文件头与请求不符：{}", task.path));
         }
-        let stage_path = stage_dir.join(format!("dl-{index}-{}.part", uuid_like()));
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_path = stage_dir.join(format!("dl-{}-{seq}-{index}.part", std::process::id()));
         let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&stage_path).map_err(|err| err.to_string())?;
         let mut hasher = ContentHasher::new(task.size);
         let mut received = 0u64;
@@ -753,25 +1132,23 @@ fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], r
     Ok(bytes)
 }
 
-fn uuid_like() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    format!("{:x}", n ^ std::process::id() as u128)
-}
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn set_mtime(path: &Path, mtime_ns: i64) -> Result<(), String> {
     let file = OpenOptions::new().write(true).open(path).map_err(|err| err.to_string())?;
     file.set_times(FileTimes::new().set_modified(system_time_from_nanos(mtime_ns))).map_err(|err| err.to_string())
 }
 
-fn run_round(
-    store: &mut ClientStore,
-    root: &Path,
-    session: &mut Session,
-    failed_cooldown: &mut HashMap<String, (String, Instant)>,
-    wait_ms: u32,
-    rt: &Handle,
-) -> Result<SyncReport, String> {
+struct RoundContext<'a> {
+    store: &'a mut ClientStore,
+    root: &'a Path,
+    cfg: &'a ClientEngineConfig,
+    failed_cooldown: &'a mut HashMap<String, (String, Instant)>,
+    rt: &'a Handle,
+}
+
+fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport, String> {
+    let RoundContext { store, root, cfg, failed_cooldown, rt } = ctx;
     let mut report = SyncReport::default();
     let space_key = session.space_key.clone();
     let mut state = store.space_state(&space_key)?.ok_or("本地 Space 状态未初始化")?;
@@ -827,8 +1204,9 @@ fn run_round(
                 stamp: String::new(), content_hash: Some(dl.hash), dirty: false,
             }));
         }
-        report.bytes_downloaded += download_files(&mut session.framed, root, &downloads, rt)?;
-        report.downloaded_files += downloads.len();
+        let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.clone(), rt)?;
+        report.bytes_downloaded += dl_bytes;
+        report.downloaded_files += dl_count;
 
         // Fix stamp on downloaded entries so cached hashes are reused next scan.
         for (path, rec) in local_updates.iter_mut() {
@@ -920,12 +1298,12 @@ fn run_round(
                 block_hashes,
             });
         }
-        send_req(&mut session.framed, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: prep_items }), rt)?;
+        send_req(&mut session.framed, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: prep_items.clone() }), rt)?;
         let prepared = match recv_res(&mut session.framed, rt)? {
             ServerPayload::PreparedUploads(p) => p,
             _ => return Err("上传准备响应类型错误".into()),
         };
-        let mut finish_ids = Vec::new();
+        let mut work = Vec::new();
         for item in prepared.items {
             if item.skip_upload {
                 if let Some(op) = puts.iter().find(|op| op.transfer_id == item.transfer_id) {
@@ -934,59 +1312,26 @@ fn run_round(
                 skip_upload_ids.insert(item.transfer_id.clone());
                 continue;
             }
-            let mut needed: u64 = item.missing_ranges.chunks_exact(2).map(|p| p[1].saturating_sub(p[0])).sum();
+            let needed: u64 = item.missing_ranges.chunks_exact(2).map(|p| p[1].saturating_sub(p[0])).sum();
             if let Some(op) = puts.iter().find(|op| op.transfer_id == item.transfer_id) {
-                needed = needed.min(op.size);
-                report.reused_bytes += op.size - needed;
+                report.reused_bytes += op.size.saturating_sub(needed.min(op.size));
             }
-            finish_ids.push(item.transfer_id.clone());
-            if item.missing_ranges.is_empty() {
-                continue;
-            }
-            let local_op = puts.iter().find(|op| op.transfer_id == item.transfer_id).copied();
-            let Some(op) = local_op else { continue };
-            let full = root.join(&op.path);
-            let mut file = File::open(&full).map_err(|err| format!("打开待上传文件失败 {}：{err}", op.path))?;
-            let before = file.metadata().map_err(|err| err.to_string())?;
-            let before_mtime = system_time_to_nanos(before.modified().map_err(|err| err.to_string())?);
-            if before.len() != op.size || before_mtime != op.mtime_ns {
-                return Err(format!("文件在上传前已变化：{}", op.path));
-            }
-            for pair in item.missing_ranges.chunks_exact(2) {
-                let (start, end) = (pair[0], pair[1]);
-                let mut offset = start;
-                while offset < end {
-                    let len = ((end - offset) as usize).min(WIRE_CHUNK_SIZE as usize);
-                    let mut data = vec![0u8; len];
-                    file.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
-                    file.read_exact(&mut data).map_err(|err| err.to_string())?;
-                    report.bytes_uploaded += len as u64;
-                    send_req(&mut session.framed, ClientPayload::UploadChunk(UploadChunk {
-                        transfer_id: item.transfer_id.clone(),
-                        offset,
-                        data,
-                    }), rt)?;
-                    offset += len as u64;
-                }
-            }
-            let after = file.metadata().map_err(|err| err.to_string())?;
-            if after.len() != op.size || system_time_to_nanos(after.modified().map_err(|err| err.to_string())?) != op.mtime_ns {
-                return Err(format!("文件在上传读取期间发生变化：{}", op.path));
+            if let Some(prep) = prep_items.iter().find(|p| p.transfer_id == item.transfer_id) {
+                work.push(UploadWork {
+                    transfer_id: item.transfer_id.clone(),
+                    path: prep.path.clone(),
+                    size: prep.size,
+                    mtime_ns: prep.mtime_ns,
+                    content_hash: prep.content_hash.clone(),
+                    block_hashes: prep.block_hashes.clone(),
+                    missing_ranges: item.missing_ranges,
+                });
             }
         }
-        send_req(&mut session.framed, ClientPayload::FinishUploads(FinishUploadsRequest { transfer_ids: finish_ids }), rt)?;
-        match recv_res(&mut session.framed, rt)? {
-            ServerPayload::UploadsFinished(fin) => {
-                for r in fin.results {
-                    if r.ok {
-                        ok_transfers.insert(r.transfer_id);
-                    } else {
-                        failed_transfers.insert(r.transfer_id, r.error);
-                    }
-                }
-            }
-            _ => return Err("上传完成响应类型错误".into()),
-        }
+        let (ok_set, fail_map, sent_bytes) = upload_multi(&mut session.framed, cfg, root, work, rt)?;
+        report.bytes_uploaded += sent_bytes;
+        ok_transfers.extend(ok_set);
+        failed_transfers.extend(fail_map);
     }
 
     let mut client_ops = Vec::new();
@@ -1033,9 +1378,10 @@ fn run_round(
         client_cursor: state.last_server_rev,
         filter_version: session.filter_version,
         ops: client_ops,
-        wait_ms,
+        wait_ms: 0,
     }), rt)?;
-    let result = match recv_res(&mut session.framed, rt)? {
+    let recv_out = recv_res(&mut session.framed, rt);
+    let result = match recv_out? {
         ServerPayload::ClientBatchResult(r) => r,
         _ => return Err("同步提交响应类型错误".into()),
     };
@@ -1167,8 +1513,9 @@ fn run_round(
     }
 
     // Snapshot and base updates for downloads happen only after every byte is verified.
-    report.bytes_downloaded += download_files(&mut session.framed, root, &downloads.values().cloned().collect::<Vec<_>>(), rt)?;
-    report.downloaded_files += downloads.len();
+    let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt)?;
+    report.bytes_downloaded += dl_bytes;
+    report.downloaded_files += dl_count;
     for dl in downloads.values() {
         if let Ok(meta) = fs::symlink_metadata(root.join(&dl.path)) {
             let mtime_ns = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);

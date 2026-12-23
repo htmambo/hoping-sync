@@ -1573,6 +1573,7 @@ dependencies = [
  "hoping-sync-net",
  "hoping-sync-proto",
  "hoping-sync-server",
+ "notify",
  "serde",
  "serde_json",
  "sha2",

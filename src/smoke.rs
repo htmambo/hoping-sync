@@ -113,7 +113,11 @@ pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
                 view.eval_with_callback(
                     "document.getElementById('status')?.textContent",
                     move |message| {
-                        if result && message.contains("单向和双向同步完成") {
+                        if message.contains("SMOKE-ERR") {
+                        eprintln!("UI smoke JS error: {message}");
+                        handle.exit(3);
+                    }
+                    if result && message.contains("单向和双向同步完成") {
                             println!("UI smoke OK: {message}");
                             handle.exit(0);
                         }
@@ -122,6 +126,9 @@ pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
                 .unwrap();
             }
             eprintln!("UI smoke timeout");
+            view.eval_with_callback("document.getElementById('status')?.textContent", |m| {
+                eprintln!("UI smoke last status: {m}");
+            }).unwrap();
             view.app_handle().exit(1);
         });
     })

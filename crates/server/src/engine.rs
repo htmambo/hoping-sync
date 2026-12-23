@@ -356,7 +356,7 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
                 }
             }
             ClientPayload::ClientBatch(batch) => {
-                let result = handle_client_batch(&runtime, &canonical_root, space.id, &identity.client_id, &identity.device_name, batch).await;
+                let result = handle_client_batch(&mut framed, &runtime, &canonical_root, space.id, &identity.client_id, &identity.device_name, batch).await;
                 match result {
                     Ok(msg) => send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::ClientBatchResult(msg)) }).await?,
                     Err(err) => send_msg(&mut framed, &err_envelope(ErrorCode::BatchStale, err)).await?,
@@ -661,6 +661,7 @@ fn finish_one_upload(runtime: &ServerRuntime, space_id: i64, tid: &str) -> Resul
 }
 
 async fn handle_client_batch(
+    framed: &mut SyncFramed,
     runtime: &ServerRuntime,
     root: &Path,
     session_space_id: i64,
@@ -676,7 +677,16 @@ async fn handle_client_batch(
         let head_now = runtime.store().space_by_id(session_space_id)?.map_or(0, |s| s.head_rev);
         if head_now <= batch.client_cursor {
             let wait = std::time::Duration::from_millis(u64::from(batch.wait_ms.min(25_000)));
-            let _ = tokio::time::timeout(wait, rx.changed()).await;
+            let client_closed = tokio::select! {
+                _ = tokio::time::timeout(wait, rx.changed()) => false,
+                incoming = framed.recv::<ClientEnvelope>() => {
+                    let _ = incoming;
+                    true
+                }
+            };
+            if client_closed {
+                return Err("长轮询期间客户端连接已断开".into());
+            }
         }
     }
     runtime.recover_space(session_space_id)?;

@@ -75,6 +75,7 @@ fn make_client(temp: &TempDir, name: &str, server: &TestServer, token: &str) -> 
         space_name: "docs".into(),
         device_name: name.into(),
         poll_interval_ms: 100,
+        transfer_streams: 4,
         long_poll_ms: 0,
     })
     .unwrap()
@@ -172,8 +173,13 @@ async fn upload_resumes_only_missing_ranges_and_enforces_tokens() {
     let mut hasher = ContentHasher::new(total_size);
     hasher.update(&data).unwrap();
     let expected_hash = hasher.finalize().unwrap();
-    let hash_hex = hex_digest(&expected_hash);
-    let transfer_id = format!("tr-{}", hex_digest(blake3::hash(hash_hex.as_bytes()).as_bytes()));
+    let space_key_prefix = format!("{}#1", server.addr);
+    let mut tr_material = Vec::new();
+    tr_material.extend_from_slice(space_key_prefix.as_bytes());
+    tr_material.push(0);
+    tr_material.extend_from_slice(b"video-like.bin");
+    tr_material.extend_from_slice(&expected_hash);
+    let transfer_id = format!("tr-{}", hex_digest(blake3::hash(&tr_material).as_bytes()));
 
     // Seed the first 3 leaves on the server as if a previous attempt wrote them.
     let seed_leaves = 3usize;
@@ -290,6 +296,7 @@ async fn daemon_run_loop_auto_syncs_and_survives_server_restart() {
             space_name: "docs".into(),
             device_name: name.into(),
             poll_interval_ms: 50,
+        transfer_streams: 4,
             long_poll_ms: 2_000,
         }).unwrap()
     };
@@ -384,6 +391,7 @@ async fn external_smb_changes_push_via_long_poll_to_online_client() {
         space_name: "docs".into(),
         device_name: "pc-a".into(),
         poll_interval_ms: 50,
+        transfer_streams: 4,
         long_poll_ms: 2_000,
     }).unwrap();
 
@@ -499,5 +507,95 @@ async fn large_file_block_delta_and_cross_path_instant_upload() {
     assert_eq!(cross_client.bytes_uploaded, 0, "{cross_client:?}");
     assert_eq!(fs::read(server.sync_root.join("copy2/from-b.bin")).unwrap(), data);
 
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn same_batch_duplicate_content_paths_and_multi_stream_transfer() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token_a = server.issue_token("multi-a");
+    let mut a = make_client(&temp, "multi-a", &server, &token_a);
+    let a_root = temp.path().join("multi-a-root");
+
+    // Three different paths with identical brand-new content in ONE batch.
+    let shared: Vec<u8> = (0..(2 * 1024 * 1024 + 99)).map(|i| (i % 239) as u8).collect();
+    for p in ["dup/a.bin", "dup/sub/b.bin", "c.bin"] {
+        let full = a_root.join(p);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, &shared).unwrap();
+    }
+    let first = a.sync_once().await.unwrap();
+    assert_eq!(first.uploaded_files, 3, "{first:?}");
+    for p in ["dup/a.bin", "dup/sub/b.bin", "c.bin"] {
+        assert_eq!(fs::read(server.sync_root.join(p)).unwrap(), shared);
+    }
+
+    // Add 16 distinct files to exercise multi-stream parallel upload and download.
+    let mut expected_files = tree_files(&server.sync_root);
+    let mut expected_bytes = 0u64;
+    for idx in 0..16 {
+        let size = if idx % 3 == 0 { 2 * 1024 * 1024 + idx * 37 } else { 64 * 1024 + idx * 101 };
+        let bytes: Vec<u8> = (0..size).map(|i| ((i + idx * 17) % 251) as u8).collect();
+        expected_bytes += size as u64;
+        let rel = format!("parallel/f-{idx:02}.dat");
+        fs::create_dir_all(a_root.join("parallel")).unwrap();
+        fs::write(a_root.join(&rel), &bytes).unwrap();
+        expected_files.insert(rel, bytes);
+    }
+    let up = a.sync_once().await.unwrap();
+    assert_eq!(up.uploaded_files, 16, "{up:?}");
+    assert_eq!(up.bytes_uploaded, expected_bytes, "{up:?}");
+    for (rel, bytes) in &expected_files {
+        assert_eq!(&fs::read(server.sync_root.join(rel)).unwrap(), bytes);
+    }
+
+    // Second client pulls all distinct files via multi-stream downloads.
+    let token_b = server.issue_token("multi-b");
+    let mut b = make_client(&temp, "multi-b", &server, &token_b);
+    let down = b.sync_once().await.unwrap();
+    assert_eq!(down.downloaded_files, expected_files.len(), "{down:?}");
+    assert_eq!(tree_files(&temp.path().join("multi-b-root")), expected_files);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn local_watcher_interrupts_long_long_poll_for_fast_local_upload() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("local-wake");
+    let local_root = temp.path().join("wake-root");
+    fs::create_dir_all(&local_root).unwrap();
+    let mut client = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("wake-data"),
+        local_root: local_root.clone(),
+        server_addr: server.addr.to_string(),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: token,
+        space_name: "docs".into(),
+        device_name: "wake-pc".into(),
+        poll_interval_ms: 50,
+        long_poll_ms: 15_000, // Without local watcher wakeup this would block ~15s.
+        transfer_streams: 4,
+    }).unwrap();
+    client.sync_once().await.unwrap();
+
+    let (stop, rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { client.run_loop(rx).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(700)).await; // Let loop enter idle long-poll.
+
+    let t0 = Instant::now();
+    fs::write(local_root.join("instant-local.txt"), b"instant local upload via watcher").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fs::read(server.sync_root.join("instant-local.txt")).ok().as_deref() != Some(b"instant local upload via watcher") {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.expect("local watcher must interrupt 15s long-poll and upload within 5s");
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(elapsed_ms < 4000, "local upload took {elapsed_ms}ms; expected well under long-poll cap");
+
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap();
     server.stop().await;
 }
