@@ -43,7 +43,9 @@ fn metadata_ino(meta: &fs::Metadata) -> u64 {
 pub fn expect_present(map: &Arc<Mutex<SelfExpectMap>>, space_id: i64, rel: &str, path: &Path, mtime_ns: i64) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, v| v.expires > Instant::now());
+        if guard.len() >= 4096 {
+            guard.retain(|_, v| v.expires > Instant::now());
+        }
         guard.insert((space_id, rel.to_string()), ExpectedState {
             expected: Some((metadata_ino(&meta), meta.len(), mtime_ns)),
             expires: Instant::now() + EXPECT_TTL,
@@ -53,7 +55,9 @@ pub fn expect_present(map: &Arc<Mutex<SelfExpectMap>>, space_id: i64, rel: &str,
 
 pub fn expect_absent(map: &Arc<Mutex<SelfExpectMap>>, space_id: i64, rel: &str) {
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|_, v| v.expires > Instant::now());
+    if guard.len() >= 4096 {
+        guard.retain(|_, v| v.expires > Instant::now());
+    }
     guard.insert((space_id, rel.to_string()), ExpectedState { expected: None, expires: Instant::now() + EXPECT_TTL });
 }
 
@@ -169,8 +173,10 @@ fn reconcile(runtime: &Arc<ServerRuntime>, space_id: i64, root: &Path, filters: 
     if runtime.space_root_checked(space_id).is_err() {
         return Err("同步根目录不可用，跳过本轮外部变更提交".into());
     }
-    let mut candidates: Vec<ExternalUpsert> = Vec::new();
-    let mut deletes: Vec<String> = Vec::new();
+    // Track entry_rev observed during scan so CAS re-check under space_lock can
+    // drop entries concurrently modified by a ClientBatch commit after the scan.
+    let mut candidates: Vec<(ExternalUpsert, Option<i64>)> = Vec::new();
+    let mut deletes: Vec<(String, Option<i64>)> = Vec::new();
     let mut retry_paths: BTreeSet<String> = BTreeSet::new();
 
     for root_rel in roots {
@@ -183,7 +189,7 @@ fn reconcile(runtime: &Arc<ServerRuntime>, space_id: i64, root: &Path, filters: 
                 if matches_expectation(self_map, space_id, root_rel, None, 0) {
                     continue;
                 }
-                deletes.extend(db_entries.keys().cloned());
+                deletes.extend(db_entries.iter().map(|(k, e)| (k.clone(), Some(e.entry_rev))));
                 continue;
             }
         }
@@ -205,20 +211,23 @@ fn reconcile(runtime: &Arc<ServerRuntime>, space_id: i64, root: &Path, filters: 
                 }
             }
             match hash_stable(&root.join(&rel), m.len(), mtime_ns) {
-                Some(hash) => candidates.push(ExternalUpsert { path: rel, size: m.len(), mtime_ns, hash }),
+                Some(hash) => {
+                    let rev = db_entries.get(&rel).map(|e| e.entry_rev);
+                    candidates.push((ExternalUpsert { path: rel, size: m.len(), mtime_ns, hash }, rev));
+                }
                 None => {
                     retry_paths.insert(rel);
                 }
             }
         }
-        for path in db_entries.keys() {
+        for (path, db_entry) in &db_entries {
             if !seen.contains(path) {
                 let full = root.join(path);
                 if full.exists() && full.is_file() {
                     continue;
                 }
                 if !matches_expectation(self_map, space_id, path, None, 0) {
-                    deletes.push(path.clone());
+                    deletes.push((path.clone(), Some(db_entry.entry_rev)));
                 }
             }
         }
@@ -229,14 +238,33 @@ fn reconcile(runtime: &Arc<ServerRuntime>, space_id: i64, root: &Path, filters: 
     }
     let lock = runtime.lock_space_for_watcher(space_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    candidates.retain(|c| {
-        let p = root.join(&c.path);
-        fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() == c.size && m.modified().ok().is_some_and(|t| system_time_to_nanos(t) == c.mtime_ns))
-    });
-    deletes.retain(|path| !root.join(path).is_file());
+    let (fresh_candidates, fresh_deletes): (Vec<ExternalUpsert>, Vec<String>) = {
+        let store = runtime.store();
+        let candidates = candidates
+            .into_iter()
+            .filter(|(c, expected_rev)| {
+                let db_rev = store.entry_at(space_id, &c.path).ok().flatten().map(|e| e.entry_rev);
+                if db_rev != *expected_rev {
+                    return false;
+                }
+                let p = root.join(&c.path);
+                fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() == c.size && m.modified().ok().is_some_and(|t| system_time_to_nanos(t) == c.mtime_ns))
+            })
+            .map(|(c, _)| c)
+            .collect();
+        let deletes = deletes
+            .into_iter()
+            .filter(|(path, expected_rev)| {
+                let db_rev = store.entry_at(space_id, path).ok().flatten().map(|e| e.entry_rev);
+                db_rev == *expected_rev && !root.join(path).is_file()
+            })
+            .map(|(p, _)| p)
+            .collect();
+        (candidates, deletes)
+    };
     let changed = {
         let mut store = runtime.store();
-        let (_, changed) = store.apply_external_changes(space_id, &candidates, &deletes)?;
+        let (_, changed) = store.apply_external_changes(space_id, &fresh_candidates, &fresh_deletes)?;
         changed
     };
     if changed > 0 {

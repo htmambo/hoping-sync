@@ -6,6 +6,7 @@ use hoping_sync_core::rules::{
     checked_join, ensure_parent_dirs, system_time_from_nanos, system_time_to_nanos, validate_relative_path,
 };
 use hoping_sync_core::store::{
+    ClientBatchCommit,
     ClientChangeInput, CommitOutcome, EntryRecord, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf,
     ServerStore, ServerStoreReader,
     KIND_DELETED, KIND_DIR, KIND_FILE,
@@ -14,13 +15,14 @@ use hoping_sync_net::tls::{accept_tls, server_acceptor};
 use hoping_sync_net::FramedStream;
 use hoping_sync_proto::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -29,6 +31,7 @@ pub const STAGE_DIR_NAME: &str = ".hoping-sync-stage-srv";
 const TRASH_DIR_NAME: &str = ".hoping-sync-trash";
 const SNAPSHOT_PAGE_SIZE: usize = 1_000;
 const MAX_BATCH_OPS: usize = 2_000;
+const ORPHAN_INGEST_AGE_SECS: i64 = 24 * 60 * 60;
 
 type SyncFramed = FramedStream<tokio_rustls::TlsStream<TcpStream>>;
 
@@ -39,9 +42,11 @@ pub struct ServerRuntime {
     pub self_expected: Arc<Mutex<SelfExpectMap>>,
     space_signals: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::watch::Sender<u64>>>>,
     watcher_stops: std::sync::Mutex<HashMap<i64, Arc<AtomicBool>>>,
-    /// Query-only reader that opens fresh connections, bypassing the store mutex.
+    /// Pooled query-only reader bypassing the store mutex.
     /// `None` for in-memory stores (tests).
     reader: Option<Arc<ServerStoreReader>>,
+    next_conn_id: AtomicU64,
+    ingest_owners: Mutex<HashMap<String, HashSet<u64>>>,
 }
 
 impl ServerRuntime {
@@ -56,9 +61,12 @@ impl ServerRuntime {
             space_signals: std::sync::Mutex::new(HashMap::new()),
             watcher_stops: std::sync::Mutex::new(HashMap::new()),
             reader,
+            next_conn_id: AtomicU64::new(1),
+            ingest_owners: Mutex::new(HashMap::new()),
         });
         runtime.recover_pending_batches(None)?;
         runtime.store().prune_file_blocks()?;
+        runtime.sweep_orphan_ingest();
         let space_ids: Vec<i64> = runtime.store().list_spaces()?.into_iter().map(|s| s.id).collect();
         for id in space_ids {
             runtime.ensure_space_watcher(id);
@@ -112,6 +120,107 @@ impl ServerRuntime {
         map.entry(space_id).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 
+    fn alloc_conn_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn register_ingest_owner(&self, tid: &str, conn_id: u64) {
+        let mut map = self.ingest_owners.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(tid.to_string()).or_default().insert(conn_id);
+    }
+
+    fn remove_connection_owners(&self, conn_id: u64, tids: &[String]) -> HashSet<String> {
+        let mut map = self.ingest_owners.lock().unwrap_or_else(|e| e.into_inner());
+        let mut still_owned = HashSet::new();
+        for tid in tids {
+            if let Some(set) = map.get_mut(tid) {
+                set.remove(&conn_id);
+                if set.is_empty() {
+                    map.remove(tid);
+                } else {
+                    still_owned.insert(tid.clone());
+                }
+            }
+        }
+        still_owned
+    }
+
+    fn has_ingest_owners(&self, tid: &str) -> bool {
+        let map = self.ingest_owners.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(tid).is_some_and(|s| !s.is_empty())
+    }
+
+    /// Removes stale `state=0` ingest sessions and abandoned `.part` files older
+    /// than 24h that are not owned by any live connection. Crash-safe and
+    /// concurrency-guarded by `space_lock` plus owner refcount checks.
+    pub fn sweep_orphan_ingest(&self) {
+        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let cutoff = now_secs - ORPHAN_INGEST_AGE_SECS;
+        let stale = self.store().stale_ingest_sessions(cutoff).unwrap_or_default();
+        for info in stale {
+            if self.has_ingest_owners(&info.transfer_id) {
+                continue;
+            }
+            let lock = self.space_lock(info.space_id);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.has_ingest_owners(&info.transfer_id) {
+                continue;
+            }
+            let temp_path = PathBuf::from(&info.temp_path);
+            self.store().cleanup_ingest(&info.transfer_id).ok();
+            if is_expected_stage_part(&temp_path, &info.transfer_id) {
+                let _ = fs::remove_file(&temp_path);
+            }
+        }
+
+        let spaces = match self.store().list_spaces() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        for space in spaces {
+            let root = match self.space_root_checked(space.id) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let stage = root.join(STAGE_DIR_NAME);
+            let entries = match fs::read_dir(&stage) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+                let Some(stem) = name.strip_suffix(".part") else { continue };
+                if !valid_transfer_id(stem) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                    continue;
+                }
+                let age_ok = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .is_some_and(|d| (d.as_secs() as i64) < cutoff);
+                if !age_ok {
+                    continue;
+                }
+                if self.has_ingest_owners(stem) {
+                    continue;
+                }
+                let has_session = self.store().ingest_info(stem).ok().flatten().is_some();
+                if !has_session {
+                    let lock = self.space_lock(space.id);
+                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.has_ingest_owners(stem) && self.store().ingest_info(stem).ok().flatten().is_none() {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn issue_token(&self, space_name: &str, device_name: &str) -> Result<String, String> {
         let space_id = self
             .store()
@@ -156,15 +265,26 @@ impl ServerRuntime {
             };
             apply_batch_fs(&root, &fs_batch, batch.space_id, &self.self_expected)?;
             let mut store = self.store();
-            store.commit_planned(batch.space_id, &batch.client_id, batch.filter_version, &batch.planned)?;
-            for tid in &batch.consumed_transfers {
-                store.cleanup_ingest(tid)?;
-            }
-            store.delete_pending_op(&journal_id)?;
+            store.commit_client_batch(&ClientBatchCommit {
+                space_id: batch.space_id,
+                client_id: &batch.client_id,
+                filter_version: batch.filter_version,
+                planned: &batch.planned,
+                consumed_tids: &batch.consumed_transfers,
+                retain_tids: &HashSet::new(),
+                journal_id: &journal_id,
+            })?;
             drop(store);
             self.signal_commit_for(batch.space_id);
         }
         Ok(())
+    }
+
+    fn has_space_journals(&self, space_id: i64) -> Result<bool, String> {
+        match self.reader() {
+            Some(r) => r.has_space_journals(space_id),
+            None => self.store().has_space_journals(space_id),
+        }
     }
 
     pub(crate) fn space_root_checked(&self, space_id: i64) -> Result<PathBuf, String> {
@@ -218,10 +338,132 @@ struct RecoveryBatch {
 }
 
 fn set_file_mtime(path: &Path, mtime_ns: i64) -> Result<(), String> {
+    #[cfg(unix)]
+    let file = OpenOptions::new().read(true).open(path).map_err(|err| format!("打开文件设置时间失败 {}：{err}", path.display()))?;
+    #[cfg(not(unix))]
     let file = OpenOptions::new().write(true).open(path).map_err(|err| format!("打开文件设置时间失败 {}：{err}", path.display()))?;
     file.set_times(FileTimes::new().set_modified(system_time_from_nanos(mtime_ns))).map_err(|err| err.to_string())
 }
 
+fn valid_transfer_id(tid: &str) -> bool {
+    !tid.is_empty() && tid.len() <= 128 && tid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_expected_stage_part(path: &Path, tid: &str) -> bool {
+    valid_transfer_id(tid)
+        && path.file_name().and_then(|s| s.to_str()) == Some(format!("{tid}.part").as_str())
+        && path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()) == Some(STAGE_DIR_NAME)
+        && fs::symlink_metadata(path).map(|m| m.is_file() && !m.file_type().is_symlink()).unwrap_or(false)
+}
+
+fn write_at_pos(file: &File, mut offset: u64, mut data: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !data.is_empty() {
+            match file.write_at(data, offset) {
+                Ok(0) => return Err("暂存文件位置写入返回 0 字节".into()),
+                Ok(n) => {
+                    offset += n as u64;
+                    data = &data[n..];
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(format!("写入暂存文件失败：{err}")),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset)).map_err(|err| format!("定位暂存文件失败：{err}"))?;
+        f.write_all(data).map_err(|err| format!("写入暂存文件失败：{err}"))
+    }
+}
+
+fn buffered_copy(src: &File, dst: &File, len: u64) -> Result<(), String> {
+    let mut reader = src;
+    let mut writer = dst;
+    let mut remaining = len;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = reader.read(&mut buf[..want]).map_err(|err| format!("读取源文件失败：{err}"))?;
+        if n == 0 {
+            return Err("复制过程中源文件提前结束".into());
+        }
+        writer.write_all(&buf[..n]).map_err(|err| format!("写入克隆文件失败：{err}"))?;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+/// Creates an independent-inode copy of `src` at `dst` using copy-on-write clone
+/// (macOS `clonefile` / Linux `FICLONE`) when supported, falling back to a large
+/// buffered copy via a temporary file + atomic rename. Never uses hard links so
+/// setting mtime or replacing the destination never mutates the basis file.
+#[cfg(target_os = "macos")]
+fn try_cow_clone(src: &Path, tmp: &Path) -> bool {
+    let tmp_file = match OpenOptions::new().read(true).write(true).create_new(true).open(tmp) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    drop(tmp_file);
+    let mut c_src = src.as_os_str().as_encoded_bytes().to_vec();
+    c_src.push(0);
+    let mut c_dst = tmp.as_os_str().as_encoded_bytes().to_vec();
+    c_dst.push(0);
+    let rc = unsafe { libc::clonefile(c_src.as_ptr() as *const libc::c_char, c_dst.as_ptr() as *const libc::c_char, 0) };
+    if rc != 0 {
+        let _ = fs::remove_file(tmp);
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn try_cow_clone(src: &Path, tmp: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let dst_file = match OpenOptions::new().read(true).write(true).create(true).truncate(true).open(tmp) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let Ok(src_file) = File::open(src) else { return false };
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    drop(dst_file);
+    if rc != 0 {
+        let _ = fs::remove_file(tmp);
+        return false;
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn try_cow_clone(_src: &Path, _tmp: &Path) -> bool {
+    false
+}
+
+fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<(), String> {
+    static CLONE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = CLONE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("stage.part");
+    let tmp = dst.with_file_name(format!(".{file_name}.clone-{}-{seq}", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        let src_file = File::open(src).map_err(|err| format!("打开秒传基础文件失败：{err}"))?;
+        let size = src_file.metadata().map_err(|err| err.to_string())?.len();
+        if !try_cow_clone(src, &tmp) {
+            let dst_file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp)
+                .map_err(|err| format!("创建复制目标失败：{err}"))?;
+            buffered_copy(&src_file, &dst_file, size)?;
+        }
+        fs::rename(&tmp, dst).map_err(|err| format!("原子替换暂存副本失败：{err}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
 fn apply_batch_fs(root: &Path, batch: &RecoveryBatch, space_id: i64, self_map: &Arc<Mutex<SelfExpectMap>>) -> Result<(), String> {
     for p in &batch.planned {
         if let PlannedKind::PutEntry { value, .. } = &p.kind {
@@ -274,6 +516,22 @@ pub async fn serve_tcp(runtime: Arc<ServerRuntime>, listener: TcpListener, mut s
     let addr = listener.local_addr().map_err(|err| err.to_string())?;
     let acceptor = server_acceptor(&runtime.data_dir)?;
     let mut tasks = JoinSet::new();
+    let weak_runtime = Arc::downgrade(&runtime);
+    let mut maintenance_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if let Some(rt) = weak_runtime.upgrade() {
+                        tokio::task::spawn_blocking(move || rt.sweep_orphan_ingest());
+                    }
+                }
+                _ = maintenance_shutdown.changed() => break,
+            }
+        }
+    });
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -336,7 +594,23 @@ fn opt_digest(bytes: &[u8]) -> Result<Option<Digest>, String> {
     if bytes.is_empty() { Ok(None) } else { digest_from_slice(bytes).map(Some) }
 }
 
+struct ConnectionOwnerGuard {
+    runtime: Arc<ServerRuntime>,
+    conn_id: u64,
+    owned_tids: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for ConnectionOwnerGuard {
+    fn drop(&mut self) {
+        let tids: Vec<String> = self.owned_tids.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        self.runtime.remove_connection_owners(self.conn_id, &tids);
+    }
+}
+
 async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: Arc<ServerRuntime>) -> Result<(), String> {
+    let conn_id = runtime.alloc_conn_id();
+    let owned_tids = Arc::new(Mutex::new(HashSet::new()));
+    let _owner_guard = ConnectionOwnerGuard { runtime: runtime.clone(), conn_id, owned_tids: owned_tids.clone() };
     let mut framed = FramedStream::with_max_frame(stream, MAX_STREAM_FRAME);
     let first = recv_msg(&mut framed).await?.ok_or("客户端未发送 Hello 即断开")?;
     let ClientPayload::Hello(hello) = first.payload.ok_or("空握手消息")? else {
@@ -384,10 +658,18 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
         let Some(payload) = env.payload else { continue };
         match payload {
             ClientPayload::PrepareUploads(req) => {
-                match handle_prepare_uploads(&runtime, &canonical_root, space.id, req) {
+                let rt = runtime.clone();
+                let root = canonical_root.clone();
+                let owned_for_call = owned_tids.clone();
+                let prep_result = tokio::task::spawn_blocking(move || {
+                    handle_prepare_uploads(&rt, &root, space.id, conn_id, &owned_for_call, req)
+                })
+                .await
+                .map_err(|err| format!("准备上传任务异常：{err}"))?;
+                match prep_result {
                     Ok(msg) => {
                         send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::PreparedUploads(msg)) }).await?;
-                        match recv_upload_stream(&mut framed, &runtime, space.id).await {
+                        match recv_upload_stream(&mut framed, &runtime, space.id, conn_id).await {
                             Ok(finished) => {
                                 send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::UploadsFinished(finished)) }).await?;
                             }
@@ -400,8 +682,42 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
                     }
                 }
             }
-            ClientPayload::ClientBatch(batch) => {
-                let result = handle_client_batch(&mut framed, &runtime, &canonical_root, space.id, &identity.client_id, &identity.device_name, batch).await;
+            ClientPayload::ClientBatch(mut batch) => {
+                // Long-poll wait stays on the async task so it never occupies a worker or blocking thread.
+                if batch.wait_ms > 0 && batch.ops.is_empty() {
+                    let mut rx = runtime.subscribe_space_commits(space.id);
+                    let head_now = match runtime.reader() {
+                        Some(r) => r.space_by_id(space.id)?.map_or(0, |s| s.head_rev),
+                        None => runtime.store().space_by_id(space.id)?.map_or(0, |s| s.head_rev),
+                    };
+                    if head_now <= batch.client_cursor {
+                        let wait = std::time::Duration::from_millis(u64::from(batch.wait_ms.min(25_000)));
+                        let client_closed = tokio::select! {
+                            _ = tokio::time::timeout(wait, rx.changed()) => false,
+                            incoming = framed.recv::<ClientEnvelope>() => {
+                                match incoming {
+                                    Ok(None) | Err(_) => true,
+                                    // Never silently swallow a pipelined request: fail explicitly so
+                                    // client reconnects cleanly rather than losing its request frame.
+                                    Ok(Some(_)) => true,
+                                }
+                            }
+                        };
+                        if client_closed {
+                            return Err("长轮询期间客户端连接已断开或发送了非预期请求".into());
+                        }
+                    }
+                }
+                batch.wait_ms = 0;
+                let rt = runtime.clone();
+                let root = canonical_root.clone();
+                let cid = identity.client_id.clone();
+                let device = identity.device_name.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    handle_client_batch_sync(&rt, &root, space.id, &cid, &device, batch, conn_id)
+                })
+                .await
+                .map_err(|err| format!("批次提交任务异常：{err}"))?;
                 match result {
                     Ok(msg) => send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::ClientBatchResult(msg)) }).await?,
                     Err(err) => send_msg(&mut framed, &err_envelope(ErrorCode::BatchStale, err)).await?,
@@ -539,49 +855,70 @@ fn flatten_ranges(ranges: Vec<(u64, u64)>) -> Vec<u64> {
     flat
 }
 
-fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, req: PrepareUploadsRequest) -> Result<PreparedUploads, String> {
+fn handle_prepare_uploads(
+    runtime: &ServerRuntime,
+    root: &Path,
+    space_id: i64,
+    conn_id: u64,
+    conn_owned_tids: &Arc<Mutex<HashSet<String>>>,
+    req: PrepareUploadsRequest,
+) -> Result<PreparedUploads, String> {
     if req.items.len() > MAX_BATCH_OPS {
         return Err("单批准备上传文件数超过上限".into());
     }
+    // Serialize prepare/prefill against concurrent ClientBatch commits on this
+    // Space so basis files cannot be replaced mid-clone. Held inside spawn_blocking.
+    let space_lock = runtime.space_lock(space_id);
+    let _space_guard = space_lock.lock().unwrap_or_else(|e| e.into_inner());
     let staging = stage_dir(root)?;
     let mut out: Vec<Option<PreparedItem>> = vec![None; req.items.len()];
     let mut specs = Vec::new();
     let mut spec_slots = Vec::new();
 
-    for (slot, item) in req.items.iter().enumerate() {
-        validate_relative_path(&item.path)?;
-        let hash = digest_from_slice(&item.content_hash)?;
-        if item.transfer_id.is_empty() || item.transfer_id.len() > 128 || !item.transfer_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            return Err("transfer_id 格式非法".into());
-        }
-        let live_entry = runtime.store().entry_at(space_id, &item.path)?;
-        if let Some(live) = live_entry {
-            if live.kind == KIND_FILE && live.size >= 0 && live.size as u64 == item.size && live.content_hash == Some(hash) {
-                out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: true });
-                continue;
+    {
+        let store = runtime.store();
+        for (slot, item) in req.items.iter().enumerate() {
+            validate_relative_path(&item.path)?;
+            let hash = digest_from_slice(&item.content_hash)?;
+            if !valid_transfer_id(&item.transfer_id) {
+                return Err("transfer_id 格式非法".into());
             }
-        }
-        let temp_path = staging.join(format!("{}.part", item.transfer_id));
-        {
-            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&temp_path).map_err(|err| err.to_string())?;
-            if file.metadata().map_err(|err| err.to_string())?.len() != item.size {
-                file.set_len(item.size).map_err(|err| err.to_string())?;
+            let live_entry = store.entry_at(space_id, &item.path)?;
+            if let Some(live) = live_entry {
+                if live.kind == KIND_FILE && live.size >= 0 && live.size as u64 == item.size && live.content_hash == Some(hash) {
+                    out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: true });
+                    continue;
+                }
             }
+            let temp_path = staging.join(format!("{}.part", item.transfer_id));
+            specs.push(IngestSpec {
+                transfer_id: item.transfer_id.clone(),
+                space_id,
+                target_path: item.path.clone(),
+                expected_size: item.size,
+                expected_hash: hash,
+                mtime_ns: item.mtime_ns,
+                temp_path: temp_path.to_string_lossy().into_owned(),
+            });
+            spec_slots.push(slot);
         }
-        specs.push(IngestSpec {
-            transfer_id: item.transfer_id.clone(),
-            space_id,
-            target_path: item.path.clone(),
-            expected_size: item.size,
-            expected_hash: hash,
-            mtime_ns: item.mtime_ns,
-            temp_path: temp_path.to_string_lossy().into_owned(),
-        });
-        spec_slots.push(slot);
+        drop(store);
     }
 
     // Single transaction creates all ingest sessions instead of one per file.
     runtime.store().open_ingest_batch(&specs)?;
+
+    // Ensure sparse staging files exist with correct length and register connection owners.
+    for spec in &specs {
+        {
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&spec.temp_path).map_err(|err| err.to_string())?;
+            if file.metadata().map_err(|err| err.to_string())?.len() != spec.expected_size {
+                file.set_len(spec.expected_size).map_err(|err| err.to_string())?;
+            }
+        }
+        runtime.register_ingest_owner(&spec.transfer_id, conn_id);
+        conn_owned_tids.lock().unwrap_or_else(|e| e.into_inner()).insert(spec.transfer_id.clone());
+    }
 
     for (&slot, spec) in spec_slots.iter().zip(&specs) {
         let item = &req.items[slot];
@@ -592,7 +929,8 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
         }.is_some_and(|info| info.received_bytes == 0);
 
         // 1) Whole-file cross-path dedup ("instant upload"): server already stores identical content elsewhere.
-        if fresh && item.size > 0 {
+        //    Materialize via CoW clone / buffered copy (no per-leaf DB rows!) and record one full range.
+        if fresh {
             let other = match runtime.reader() {
                 Some(r) => r.find_live_file_by_hash(space_id, item.size, hash)?,
                 None => runtime.store().find_live_file_by_hash(space_id, item.size, hash)?,
@@ -601,19 +939,10 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
                 if other.path != item.path {
                     let basis_abs = checked_join(root, &other.path)?;
                     if basis_abs.is_file() {
-                        let blocks = if !item.block_hashes.is_empty() {
-                            parse_leaf_hashes(&item.block_hashes, item.size).ok().filter(|l| content_hash_from_leaves(item.size, l).ok() == Some(hash))
-                        } else {
-                            load_basis_blocks(runtime, &basis_abs, item.size, hash)?
-                        };
-                        if let Some(leaves) = blocks {
-                            let all_indices: Vec<u64> = (0..expected_leaves(item.size)).collect();
-                            if let Ok(records) = verified_copy_leaves(&basis_abs, &PathBuf::from(&spec.temp_path), item.size, &leaves, &all_indices) {
-                                if runtime.store().prefill_ingest_leaves(&item.transfer_id, &records).is_ok() {
-                                    out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: false });
-                                    continue;
-                                }
-                            }
+                        let temp_path = PathBuf::from(&spec.temp_path);
+                        if clone_or_copy_file(&basis_abs, &temp_path).is_ok() && runtime.store().mark_ingest_full_range(&item.transfer_id).is_ok() {
+                            out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: false });
+                            continue;
                         }
                     }
                 }
@@ -665,61 +994,110 @@ fn handle_prepare_uploads(runtime: &ServerRuntime, root: &Path, space_id: i64, r
     Ok(PreparedUploads { items: out.into_iter().flatten().collect() })
 }
 
-async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, space_id: i64) -> Result<UploadsFinished, String> {
-    const FLUSH_BYTES: u64 = 8 * 1024 * 1024;
-    // Per-transfer pending leaf records: (offset, size, leaf_hash).
-    // Data bytes are discarded after hash + file write; only compact records are kept.
-    let mut pending: std::collections::HashMap<String, Vec<(u64, u64, Digest)>> = std::collections::HashMap::new();
-    let mut pending_bytes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, space_id: i64, conn_id: u64) -> Result<UploadsFinished, String> {
+    const FLUSH_BYTES: u64 = 32 * 1024 * 1024;
+    const GLOBAL_FLUSH_BYTES: u64 = 128 * 1024 * 1024;
+    // Cache opened file handles and expected sizes for this connection's session
+    // so each 1 MiB chunk does not reopen SQLite + `.part` from scratch.
+    let mut open_files: HashMap<String, (File, u64)> = HashMap::new();
+    let mut pending: HashMap<String, Vec<hoping_sync_core::store::IngestLeafItem>> = HashMap::new();
+    let mut pending_bytes: HashMap<String, u64> = HashMap::new();
+    let mut global_pending_bytes: u64 = 0;
 
     loop {
         let env = recv_msg(framed).await?.ok_or("上传流中途断开")?;
         match env.payload {
             Some(ClientPayload::UploadChunk(chunk)) => {
-                let info = match runtime.reader() {
-                    Some(r) => r.ingest_info(&chunk.transfer_id)?,
-                    None => runtime.store().ingest_info(&chunk.transfer_id)?,
-                }.ok_or("上传会话不存在")?;
-                if info.space_id != space_id {
-                    return Err("上传会话不属于当前 Space".into());
+                if chunk.data.is_empty() {
+                    continue;
                 }
-                // Write to file first (invariant: file write precedes SQLite commit).
-                let mut file = OpenOptions::new().read(true).write(true).open(&info.temp_path).map_err(|err| err.to_string())?;
-                file.seek(SeekFrom::Start(chunk.offset)).map_err(|err| err.to_string())?;
-                file.write_all(&chunk.data).map_err(|err| err.to_string())?;
-                // Compute leaf hash while data is in memory, then accumulate.
+                if !open_files.contains_key(&chunk.transfer_id) {
+                    let info = match runtime.reader() {
+                        Some(r) => r.ingest_info(&chunk.transfer_id)?,
+                        None => runtime.store().ingest_info(&chunk.transfer_id)?,
+                    }.ok_or("上传会话不存在")?;
+                    if info.space_id != space_id {
+                        return Err("上传会话不属于当前 Space".into());
+                    }
+                    {
+                        let owners = runtime.ingest_owners.lock().unwrap_or_else(|e| e.into_inner());
+                        let allowed = owners.get(&chunk.transfer_id).is_some_and(|set| set.contains(&conn_id));
+                        if !allowed {
+                            return Err("上传会话未在当前连接注册 PrepareUploads".into());
+                        }
+                    }
+                    let file = OpenOptions::new().read(true).write(true).open(&info.temp_path).map_err(|err| err.to_string())?;
+                    open_files.insert(chunk.transfer_id.clone(), (file, info.expected_size));
+                }
+                let chunk_len = chunk.data.len() as u64;
+                let end = chunk.offset.checked_add(chunk_len).ok_or("块偏移溢出")?;
+                {
+                    let (file, expected_size) = open_files.get(&chunk.transfer_id).unwrap();
+                    if end > *expected_size {
+                        return Err("上传块超出文件声明大小".into());
+                    }
+                    // File write strictly precedes SQLite batch commit.
+                    write_at_pos(file, chunk.offset, &chunk.data)?;
+                }
                 let lhash = leaf_hash(&chunk.data);
-                let chunk_size = chunk.data.len() as u64;
                 let tid = chunk.transfer_id.clone();
-                pending.entry(tid.clone()).or_default().push((chunk.offset, chunk_size, lhash));
-                let total = pending_bytes.entry(tid.clone()).or_insert(0);
-                *total += chunk_size;
-                // Flush this transfer's batch when threshold is reached.
-                if *total >= FLUSH_BYTES {
-                    let batch = pending.remove(&tid).unwrap_or_default();
-                    runtime.store().record_ingest_leaf_batch(&tid, &batch)?;
-                    pending_bytes.remove(&tid);
+                pending.entry(tid.clone()).or_default().push((chunk.offset, chunk_len, lhash));
+                *pending_bytes.entry(tid.clone()).or_insert(0) += chunk_len;
+                global_pending_bytes += chunk_len;
+                if pending_bytes.get(&tid).copied().unwrap_or(0) >= FLUSH_BYTES || global_pending_bytes >= GLOBAL_FLUSH_BYTES {
+                    let drained: Vec<hoping_sync_core::store::IngestLeafBatch> = pending.drain().collect();
+                    pending_bytes.clear();
+                    global_pending_bytes = 0;
+                    runtime.store().record_ingest_leaf_batches_multi(&drained)?;
                 }
             }
             Some(ClientPayload::FinishUploads(req)) => {
-                // Flush all remaining pending records before finishing.
-                for (tid, batch) in pending.drain() {
-                    runtime.store().record_ingest_leaf_batch(&tid, &batch)?;
+                // Close cached handles before sync_all in finish_one_upload.
+                for tid in &req.transfer_ids {
+                    open_files.remove(tid);
+                }
+                drop(open_files);
+                if !pending.is_empty() {
+                    let drained: Vec<hoping_sync_core::store::IngestLeafBatch> = pending.drain().collect();
+                    runtime.store().record_ingest_leaf_batches_multi(&drained)?;
                 }
                 pending_bytes.clear();
                 let mut results = Vec::with_capacity(req.transfer_ids.len());
-                for tid in req.transfer_ids {
-                    match finish_one_upload(runtime, space_id, &tid) {
-                        Ok(()) => results.push(UploadResult { transfer_id: tid, ok: true, error: String::new() }),
-                        Err(err) => {
-                            if let Ok(Some(info)) = match runtime.reader() {
-                                Some(r) => r.ingest_info(&tid),
-                                None => runtime.store().ingest_info(&tid),
-                            } {
-                                let _ = fs::remove_file(&info.temp_path);
+                // Parallelize fsync + hashing in blocking threads in bounded waves of 16.
+                for wave in req.transfer_ids.chunks(16) {
+                    let mut handles = Vec::with_capacity(wave.len());
+                    for tid in wave {
+                        let rt = runtime.store.clone();
+                        let reader = runtime.reader();
+                        let space_id_c = space_id;
+                        let tid_c = tid.clone();
+                        handles.push((tid.clone(), tokio::task::spawn_blocking(move || {
+                            finish_one_upload_via(&rt, reader.as_deref(), space_id_c, &tid_c)
+                        })));
+                    }
+                    for (tid, handle) in handles {
+                        match handle.await.map_err(|e| format!("上传收尾任务异常：{e}"))? {
+                            Ok(()) => results.push(UploadResult { transfer_id: tid, ok: true, error: String::new() }),
+                            Err(err) => {
+                                // A failed finish must not leave a "complete" range table with
+                                // corrupt content, or the next PrepareUploads would return
+                                // missing_ranges=[] and loop forever. Detach this connection's
+                                // ownership first, then clean session + `.part` only when no
+                                // OTHER active connection still owns the session.
+                                runtime.remove_connection_owners(conn_id, std::slice::from_ref(&tid));
+                                if !runtime.has_ingest_owners(&tid) {
+                                    if let Ok(Some(info)) = match runtime.reader() {
+                                        Some(r) => r.ingest_info(&tid),
+                                        None => runtime.store().ingest_info(&tid),
+                                    } {
+                                        if is_expected_stage_part(Path::new(&info.temp_path), &tid) {
+                                            let _ = fs::remove_file(&info.temp_path);
+                                        }
+                                    }
+                                    let _ = runtime.store().cleanup_ingest(&tid);
+                                }
+                                results.push(UploadResult { transfer_id: tid, ok: false, error: err });
                             }
-                            let _ = runtime.store().cleanup_ingest(&tid);
-                            results.push(UploadResult { transfer_id: tid, ok: false, error: err });
                         }
                     }
                 }
@@ -730,18 +1108,42 @@ async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, sp
     }
 }
 
-fn finish_one_upload(runtime: &ServerRuntime, space_id: i64, tid: &str) -> Result<(), String> {
-    let info = match runtime.reader() {
+fn hash_staged_file_leaves(path: &Path, expected_size: u64) -> Result<(Digest, Vec<Digest>), String> {
+    let mut file = File::open(path).map_err(|err| err.to_string())?;
+    let mut leaves = Vec::new();
+    let mut buf = vec![0u8; LEAF_SIZE as usize];
+    let mut left = expected_size;
+    while left > 0 {
+        let want = left.min(LEAF_SIZE) as usize;
+        file.read_exact(&mut buf[..want]).map_err(|err| err.to_string())?;
+        leaves.push(leaf_hash(&buf[..want]));
+        left -= want as u64;
+    }
+    if expected_size == 0 {
+        leaves.push(leaf_hash(&[]));
+    }
+    let hash = content_hash_from_leaves(expected_size, &leaves)?;
+    Ok((hash, leaves))
+}
+
+fn finish_one_upload_via(
+    store_arc: &Arc<Mutex<ServerStore>>,
+    reader: Option<&ServerStoreReader>,
+    space_id: i64,
+    tid: &str,
+) -> Result<(), String> {
+    let info = match reader {
         Some(r) => r.ingest_info(tid)?,
-        None => runtime.store().ingest_info(tid)?,
+        None => store_arc.lock().unwrap_or_else(|e| e.into_inner()).ingest_info(tid)?,
     }.ok_or("上传会话不存在")?;
     if info.space_id != space_id {
         return Err("上传会话不属于当前 Space".into());
     }
-    if !(match runtime.reader() {
+    let missing = match reader {
         Some(r) => r.missing_ingest_ranges(tid)?,
-        None => runtime.store().missing_ingest_ranges(tid)?,
-    }).is_empty() {
+        None => store_arc.lock().unwrap_or_else(|e| e.into_inner()).missing_ingest_ranges(tid)?,
+    };
+    if !missing.is_empty() {
         return Err("仍有未上传的字节区间".into());
     }
     let path = Path::new(&info.temp_path);
@@ -754,45 +1156,40 @@ fn finish_one_upload(runtime: &ServerRuntime, space_id: i64, tid: &str) -> Resul
     }
     file.set_times(FileTimes::new().set_modified(system_time_from_nanos(info.mtime_ns))).map_err(|err| err.to_string())?;
     file.sync_all().map_err(|err| err.to_string())?;
-    let computed = runtime.store().complete_ingest_hash(tid)?;
+    drop(file);
+
+    let cached_leaves = store_arc.lock().unwrap_or_else(|e| e.into_inner()).ingest_leaf_hashes_if_complete(tid)?;
+    let (computed, leaves_for_cache) = match cached_leaves {
+        Some(leaves) => {
+            let h = content_hash_from_leaves(info.expected_size, &leaves)?;
+            (h, leaves)
+        }
+        None => hash_staged_file_leaves(path, info.expected_size)?,
+    };
     if computed != info.expected_hash {
         return Err("暂存内容摘要与声明不符".into());
     }
-    runtime.store().mark_ingest_ready(tid)
+    store_arc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .complete_ingest_with_cache(tid, info.expected_size, &leaves_for_cache)
 }
 
-async fn handle_client_batch(
-    framed: &mut SyncFramed,
+fn handle_client_batch_sync(
     runtime: &ServerRuntime,
     root: &Path,
     session_space_id: i64,
     client_id: &str,
     device_name: &str,
     batch: ClientBatch,
+    conn_id: u64,
 ) -> Result<ClientBatchResult, String> {
     if batch.ops.len() > MAX_BATCH_OPS {
         return Err("单批操作数超过上限".into());
     }
-    if batch.wait_ms > 0 && batch.ops.is_empty() {
-        let mut rx = runtime.subscribe_space_commits(session_space_id);
-        let head_now = runtime.store().space_by_id(session_space_id)?.map_or(0, |s| s.head_rev);
-        if head_now <= batch.client_cursor {
-            let wait = std::time::Duration::from_millis(u64::from(batch.wait_ms.min(25_000)));
-            let client_closed = tokio::select! {
-                _ = tokio::time::timeout(wait, rx.changed()) => false,
-                incoming = framed.recv::<ClientEnvelope>() => {
-                    match incoming {
-                        Ok(None) | Err(_) => true,
-                        Ok(Some(_)) => false,
-                    }
-                }
-            };
-            if client_closed {
-                return Err("长轮询期间客户端连接已断开".into());
-            }
-        }
+    if runtime.has_space_journals(session_space_id)? {
+        runtime.recover_space(session_space_id)?;
     }
-    runtime.recover_space(session_space_id)?;
     let space_lock = runtime.space_lock(session_space_id);
     let _guard = space_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -886,12 +1283,20 @@ async fn handle_client_batch(
 
     let outcome: CommitOutcome = if let Some(rb) = &recovery_batch {
         apply_batch_fs(root, rb, space_id, &runtime.self_expected)?;
+        // Detach this connection from consumed ingest ownership; if another live
+        // connection still shares a legacy transfer_id, retain its DB session.
+        let owned_vec: Vec<String> = consumed_transfers.clone();
+        let retain_tids = runtime.remove_connection_owners(conn_id, &owned_vec);
         let mut store = runtime.store();
-        let committed = store.commit_planned(space_id, client_id, batch.filter_version, &planned)?;
-        for tid in &consumed_transfers {
-            store.cleanup_ingest(tid)?;
-        }
-        store.delete_pending_op(&batch_id)?;
+        let committed = store.commit_client_batch(&ClientBatchCommit {
+            space_id,
+            client_id,
+            filter_version: batch.filter_version,
+            planned: &planned,
+            consumed_tids: &consumed_transfers,
+            retain_tids: &retain_tids,
+            journal_id: &batch_id,
+        })?;
         drop(store);
         runtime.signal_commit_for(space_id);
         committed
@@ -908,6 +1313,20 @@ async fn handle_client_batch(
             .zip(outcome.results.iter())
             .map(|(p, r)| (p.op_id.as_str(), (p, r)))
             .collect();
+        let mut lookup_paths = Vec::new();
+        for op in &batch.ops {
+            lookup_paths.push(op.path.clone());
+        }
+        for (p, r) in planned.iter().zip(outcome.results.iter()) {
+            lookup_paths.push(p.path.clone());
+            lookup_paths.push(r.detail_path.clone());
+        }
+        for r in cached_results.values() {
+            lookup_paths.push(r.detail_path.clone());
+        }
+        lookup_paths.sort();
+        lookup_paths.dedup();
+        let entries_map = store.entries_at_many(space_id, &lookup_paths)?;
         let mut ack_items = Vec::with_capacity(batch.ops.len());
         for op in &batch.ops {
             let (r, detail_path): (&hoping_sync_core::store::OpResult, String) =
@@ -918,21 +1337,21 @@ async fn handle_client_batch(
                 } else {
                     continue;
                 };
-            let current = store.entry_at(space_id, &detail_path)?;
-            let server_original = store.entry_at(space_id, &op.path)?;
+            let current = entries_map.get(&detail_path);
+            let server_original = entries_map.get(&op.path);
             ack_items.push(AckItem {
                 op_id: r.op_id.clone(),
                 outcome: r.outcome.clone(),
                 server_entry_rev: current.as_ref().map_or(r.entry_rev, |e| e.entry_rev),
                 detail_path,
-                entry: current.as_ref().map(entry_to_proto),
+                entry: current.map(entry_to_proto),
                 request_path: op.path.clone(),
-                server_entry: server_original.as_ref().map(entry_to_proto),
+                server_entry: server_original.map(entry_to_proto),
             });
         }
         let span = space_now.head_rev - batch.client_cursor;
         let need_snapshot = batch.client_cursor > space_now.head_rev || batch.client_cursor < 0 || span > 50_000;
-        let events = if need_snapshot {
+        let events = if need_snapshot || space_now.head_rev <= batch.client_cursor {
             Vec::new()
         } else {
             store.changes_since(space_id, batch.client_cursor, 50_001)?

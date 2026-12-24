@@ -75,6 +75,51 @@ impl RangeSet {
         }
         missing
     }
+
+    /// Batch equivalent of calling [`RangeSet::insert`] for every pair, merging
+    /// sorted batches in linear time instead of O(n) shifting per insertion.
+    pub fn insert_sorted_batch<I: IntoIterator<Item = (u64, u64)>>(&mut self, ranges: I) {
+        let mut incoming: Vec<(u64, u64)> = ranges.into_iter().filter(|(s, e)| s < e).collect();
+        if incoming.is_empty() {
+            return;
+        }
+        incoming.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut merged_incoming: Vec<(u64, u64)> = Vec::with_capacity(incoming.len());
+        for (s, e) in incoming {
+            if let Some(last) = merged_incoming.last_mut() {
+                if s <= last.1 {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    continue;
+                }
+            }
+            merged_incoming.push((s, e));
+        }
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(self.ranges.len() + merged_incoming.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.ranges.len() || j < merged_incoming.len() {
+            let next = if i < self.ranges.len() && (j >= merged_incoming.len() || self.ranges[i].0 < merged_incoming[j].0) {
+                let r = self.ranges[i];
+                i += 1;
+                r
+            } else {
+                let r = merged_incoming[j];
+                j += 1;
+                r
+            };
+            if let Some(last) = out.last_mut() {
+                if next.0 <= last.1 {
+                    if next.1 > last.1 {
+                        last.1 = next.1;
+                    }
+                    continue;
+                }
+            }
+            out.push(next);
+        }
+        self.ranges = out;
+    }
 }
 
 #[cfg(test)]
@@ -126,5 +171,25 @@ mod tests {
             });
         assert_eq!(set.missing_ranges(total), expected_missing);
         assert_eq!(set.covered_bytes() as usize, bitmap.iter().filter(|b| **b).count());
+    }
+
+    #[test]
+    fn insert_sorted_batch_matches_sequential_insert() {
+        let mut a = RangeSet::new();
+        let mut b = RangeSet::new();
+        let initial = [(5, 10), (20, 30), (1, 3)];
+        for (s, e) in initial {
+            a.insert(s, e);
+            b.insert(s, e);
+        }
+        let batch = [(15, 20), (10, 15), (40, 50), (28, 45), (2, 2), (60, 80), (0, 1), (79, 85), (100, 90)];
+        for &(s, e) in &batch {
+            a.insert(s, e);
+        }
+        b.insert_sorted_batch(batch);
+        assert_eq!(a.ranges(), b.ranges());
+        let empty: [(u64, u64); 0] = [];
+        b.insert_sorted_batch(empty);
+        assert_eq!(a.ranges(), b.ranges());
     }
 }

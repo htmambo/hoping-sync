@@ -141,6 +141,10 @@ CREATE TABLE IF NOT EXISTS processed_ops (
     created_at INTEGER NOT NULL,
     PRIMARY KEY (client_id, op_id)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS entries_live_hash_size
+    ON entries(space_id, size, content_hash, entry_rev DESC) WHERE kind = 1;
+CREATE INDEX IF NOT EXISTS pending_ops_kind_created
+    ON pending_ops(kind, created_at);
 "#;
 
 fn now_secs() -> i64 {
@@ -250,6 +254,19 @@ pub struct CommitOutcome {
     pub results: Vec<OpResult>,
 }
 
+pub type IngestLeafItem = (u64, u64, Digest);
+pub type IngestLeafBatch = (String, Vec<IngestLeafItem>);
+
+pub struct ClientBatchCommit<'a> {
+    pub space_id: i64,
+    pub client_id: &'a str,
+    pub filter_version: u32,
+    pub planned: &'a [PlannedOp],
+    pub consumed_tids: &'a [String],
+    pub retain_tids: &'a std::collections::HashSet<String>,
+    pub journal_id: &'a str,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChangeRecord {
     pub rev: i64,
@@ -302,7 +319,7 @@ impl ServerStore {
 
     fn init(conn: Connection, strict_sync: bool, db_path: Option<PathBuf>) -> Result<Self, String> {
         conn.execute_batch(&format!(
-            "PRAGMA journal_mode=WAL;\nPRAGMA synchronous={};\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;\n",
+            "PRAGMA journal_mode=WAL;\nPRAGMA synchronous={};\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;\nPRAGMA cache_size=-32768;\nPRAGMA temp_store=MEMORY;\nPRAGMA mmap_size=268435456;\n",
             if strict_sync { "FULL" } else { "NORMAL" }
         ))
         .map_err(|err| err.to_string())?;
@@ -330,7 +347,10 @@ impl ServerStore {
     /// Returns a read-only view over this store's database. Only available
     /// when the store was opened from a file (not in-memory).
     pub fn reader(&self) -> Option<ServerStoreReader> {
-        self.db_path.as_ref().map(|p| ServerStoreReader { db_path: p.clone() })
+        self.db_path.as_ref().map(|p| ServerStoreReader {
+            db_path: p.clone(),
+            pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
     }
 
     pub fn create_space(
@@ -602,7 +622,33 @@ impl ServerStore {
         planned: &[PlannedOp],
     ) -> Result<CommitOutcome, String> {
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
-        let outcome = Self::commit_planned_in_tx(&tx, space_id, client_id, filter_version, planned)?;
+        let outcome = Self::commit_planned_in_tx(&tx, space_id, client_id, filter_version, planned, None)?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(outcome)
+    }
+
+    /// Commits a client batch and atomically cleans consumed ingest rows and the
+    /// recovery journal in the SAME SQLite transaction. `retain_tids` are ingest
+    /// sessions still owned by another active connection and must not be deleted.
+    pub fn commit_client_batch(&mut self, req: &ClientBatchCommit<'_>) -> Result<CommitOutcome, String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let all_ids: Vec<String> = req.planned.iter().map(|p| p.op_id.clone()).collect();
+        let prefetched = query_processed_results(&tx, req.client_id, &all_ids)?;
+        let outcome = Self::commit_planned_in_tx(&tx, req.space_id, req.client_id, req.filter_version, req.planned, Some(&prefetched))?;
+        {
+            let mut del_ranges = tx.prepare("DELETE FROM ingest_ranges WHERE transfer_id=?1").map_err(|err| err.to_string())?;
+            let mut del_chunks = tx.prepare("DELETE FROM ingest_chunks WHERE transfer_id=?1").map_err(|err| err.to_string())?;
+            let mut del_sessions = tx.prepare("DELETE FROM ingest_sessions WHERE transfer_id=?1").map_err(|err| err.to_string())?;
+            for tid in req.consumed_tids {
+                if req.retain_tids.contains(tid) {
+                    continue;
+                }
+                del_ranges.execute(params![tid]).map_err(|err| err.to_string())?;
+                del_chunks.execute(params![tid]).map_err(|err| err.to_string())?;
+                del_sessions.execute(params![tid]).map_err(|err| err.to_string())?;
+            }
+        }
+        tx.execute("DELETE FROM pending_ops WHERE op_id=?1", params![req.journal_id]).map_err(|err| err.to_string())?;
         tx.commit().map_err(|err| err.to_string())?;
         Ok(outcome)
     }
@@ -613,6 +659,7 @@ impl ServerStore {
         client_id: &str,
         filter_version: u32,
         planned: &[PlannedOp],
+        prefetched_cache: Option<&std::collections::HashMap<String, OpResult>>,
     ) -> Result<CommitOutcome, String> {
         let (mut head_rev, db_filter_version): (i64, i64) = tx
             .query_row(
@@ -626,19 +673,27 @@ impl ServerStore {
         }
         let mut results = Vec::with_capacity(planned.len());
         let mut mutated = false;
+        let batch_now = now_secs();
         for item in planned {
-            let cached: Option<String> = tx
-                .query_row(
-                    "SELECT result_json FROM processed_ops WHERE client_id=?1 AND op_id=?2",
-                    params![client_id, item.op_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| err.to_string())?;
-            if let Some(json) = cached {
-                let result: OpResult = serde_json::from_str(&json).map_err(|err| err.to_string())?;
-                results.push(result);
-                continue;
+            if let Some(map) = prefetched_cache {
+                if let Some(result) = map.get(&item.op_id) {
+                    results.push(result.clone());
+                    continue;
+                }
+            } else {
+                let cached: Option<String> = tx
+                    .query_row(
+                        "SELECT result_json FROM processed_ops WHERE client_id=?1 AND op_id=?2",
+                        params![client_id, item.op_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| err.to_string())?;
+                if let Some(json) = cached {
+                    let result: OpResult = serde_json::from_str(&json).map_err(|err| err.to_string())?;
+                    results.push(result);
+                    continue;
+                }
             }
 
             let (result, insert_entry): (OpResult, Option<(&EntryValue, u32)>) = match &item.kind {
@@ -674,7 +729,7 @@ impl ServerStore {
                         value.mtime_ns,
                         blob_opt(value.hash),
                         result.entry_rev,
-                        now_secs(),
+                        batch_now,
                     ],
                 )
                 .map_err(|err| format!("写入 entries 失败：{err}"))?;
@@ -691,7 +746,7 @@ impl ServerStore {
                         blob_opt(value.hash),
                         client_id,
                         filter_version,
-                        now_secs(),
+                        batch_now,
                     ],
                 )
                 .map_err(|err| format!("写入 changes 失败：{err}"))?;
@@ -700,7 +755,7 @@ impl ServerStore {
 
             tx.execute(
                 "INSERT INTO processed_ops(client_id,op_id,result_json,created_at) VALUES(?1,?2,?3,?4)",
-                params![client_id, item.op_id, serde_json::to_string(&result).map_err(|err| err.to_string())?, now_secs()],
+                params![client_id, item.op_id, serde_json::to_string(&result).map_err(|err| err.to_string())?, batch_now],
             )
             .map_err(|err| err.to_string())?;
             results.push(result);
@@ -980,12 +1035,7 @@ impl ServerStore {
     }
 
     pub fn batch_journals(&self) -> Result<Vec<(String, String)>, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT op_id, payload_json FROM pending_ops WHERE kind='client_batch' ORDER BY created_at, op_id")
-            .map_err(|err| err.to_string())?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|err| err.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
+        query_batch_journals(&self.conn)
     }
 
     pub fn ingest_info(&self, transfer_id: &str) -> Result<Option<IngestInfo>, String> {
@@ -1071,6 +1121,181 @@ impl ServerStore {
         tx.commit().map_err(|err| err.to_string())
     }
 
+    /// Flushes pending leaf records across many `transfer_id`s in a single
+    /// SQLite transaction, coalescing intervals in memory instead of running
+    /// per-leaf range SELECT/DELETE/INSERT + `SUM()` updates.
+    pub fn record_ingest_leaf_batches_multi(&mut self, batches: &[IngestLeafBatch]) -> Result<(), String> {
+        use crate::hash::{expected_leaves, LEAF_SIZE};
+        let non_empty: Vec<&IngestLeafBatch> = batches.iter().filter(|(_, v)| !v.is_empty()).collect();
+        if non_empty.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let now = now_secs();
+        for (tid, chunks) in non_empty {
+            let expected_size: i64 = tx
+                .query_row("SELECT expected_size FROM ingest_sessions WHERE transfer_id=?1", params![tid], |row| row.get(0))
+                .optional()
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| format!("上传会话不存在：{tid}"))?;
+            let expected_size = from_i64(expected_size)?;
+            let leaf_count = expected_leaves(expected_size);
+            for &(offset, size, _) in chunks {
+                if !offset.is_multiple_of(LEAF_SIZE) || size == 0 || size > LEAF_SIZE {
+                    return Err(format!("上传块未按 {LEAF_SIZE} 字节叶块对齐或尺寸非法"));
+                }
+                let end = offset.checked_add(size).ok_or("偏移溢出")?;
+                if end > expected_size {
+                    return Err("上传块超出文件声明大小".into());
+                }
+                let idx = offset / LEAF_SIZE;
+                if idx >= leaf_count {
+                    return Err("上传块叶序号超出范围".into());
+                }
+                let is_last = idx + 1 == leaf_count;
+                if !is_last && size != LEAF_SIZE {
+                    return Err("非末尾叶块必须为完整 1 MiB".into());
+                }
+            }
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO ingest_chunks(transfer_id,idx,offset,size,leaf_hash) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(transfer_id,idx) DO UPDATE SET offset=excluded.offset,size=excluded.size,leaf_hash=excluded.leaf_hash")
+                    .map_err(|err| err.to_string())?;
+                for &(offset, size, hash) in chunks {
+                    stmt.execute(params![tid, to_i64(offset / LEAF_SIZE)?, to_i64(offset)?, to_i64(size)?, hash.as_slice()])
+                        .map_err(|err| err.to_string())?;
+                }
+            }
+            let mut range_set = RangeSet::new();
+            {
+                let mut stmt = tx
+                    .prepare("SELECT start,end FROM ingest_ranges WHERE transfer_id=?1")
+                    .map_err(|err| err.to_string())?;
+                let rows = stmt
+                    .query_map(params![tid], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                    .map_err(|err| err.to_string())?;
+                for r in rows {
+                    let (s_i, e_i) = r.map_err(|err| err.to_string())?;
+                    range_set.insert(from_i64(s_i)?, from_i64(e_i)?);
+                }
+            }
+            range_set.insert_sorted_batch(chunks.iter().map(|(offset, size, _)| (*offset, *offset + *size)));
+            tx.execute("DELETE FROM ingest_ranges WHERE transfer_id=?1", params![tid]).map_err(|err| err.to_string())?;
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO ingest_ranges(transfer_id,start,end) VALUES(?1,?2,?3)")
+                    .map_err(|err| err.to_string())?;
+                for &(s, e) in range_set.ranges() {
+                    stmt.execute(params![tid, to_i64(s)?, to_i64(e)?]).map_err(|err| err.to_string())?;
+                }
+            }
+            tx.execute(
+                "UPDATE ingest_sessions SET received_bytes=?2, updated_at=?3 WHERE transfer_id=?1",
+                params![tid, to_i64(range_set.covered_bytes())?, now],
+            )
+            .map_err(|err| err.to_string())?;
+        }
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    /// Marks a server-materialized whole-file clone as fully received by writing
+    /// one `(0, expected_size)` range without per-leaf `ingest_chunks` rows.
+    pub fn mark_ingest_full_range(&mut self, transfer_id: &str) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let (expected_size, received_bytes): (i64, i64) = tx
+            .query_row(
+                "SELECT expected_size, received_bytes FROM ingest_sessions WHERE transfer_id=?1",
+                params![transfer_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| format!("上传会话不存在：{transfer_id}"))?;
+        if received_bytes != 0 {
+            return Err("上传会话已有进度，拒绝整文件预填覆盖".into());
+        }
+        tx.execute("DELETE FROM ingest_ranges WHERE transfer_id=?1", params![transfer_id]).map_err(|err| err.to_string())?;
+        tx.execute("INSERT INTO ingest_ranges(transfer_id,start,end) VALUES(?1,0,?2)", params![transfer_id, expected_size])
+            .map_err(|err| err.to_string())?;
+        tx.execute(
+            "UPDATE ingest_sessions SET received_bytes=?2, updated_at=?3 WHERE transfer_id=?1",
+            params![transfer_id, expected_size, now_secs()],
+        )
+        .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    /// Returns the ordered leaf hashes when every expected leaf chunk row is
+    /// present, or `None` when leaves must be hashed directly from the staged file.
+    pub fn ingest_leaf_hashes_if_complete(&self, transfer_id: &str) -> Result<Option<Vec<Digest>>, String> {
+        use crate::hash::{expected_leaves, leaf_hash};
+        let info = self.ingest_info(transfer_id)?.ok_or("上传会话不存在")?;
+        if info.expected_size == 0 {
+            return Ok(Some(vec![leaf_hash(&[])]));
+        }
+        let expected_count = expected_leaves(info.expected_size);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT idx, leaf_hash FROM ingest_chunks WHERE transfer_id=?1 ORDER BY idx")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![transfer_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+            .map_err(|err| err.to_string())?;
+        let mut hashes = Vec::new();
+        for (pos, row) in rows.enumerate() {
+            if pos as u64 >= expected_count {
+                return Ok(None);
+            }
+            let (idx, blob) = row.map_err(|err| err.to_string())?;
+            if idx as u64 != pos as u64 {
+                return Ok(None);
+            }
+            hashes.push(digest_from_slice(&blob)?);
+        }
+        if hashes.len() as u64 != expected_count {
+            return Ok(None);
+        }
+        Ok(Some(hashes))
+    }
+
+    pub fn stale_ingest_sessions(&self, before_ts: i64) -> Result<Vec<IngestInfo>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT transfer_id,space_id,target_path,expected_size,expected_hash,mtime_ns,temp_path,state,received_bytes FROM ingest_sessions WHERE state=0 AND updated_at<?1")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![before_ts], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i32>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (transfer_id, space_id, target_path, size, hash, mtime_ns, temp_path, state, received) = row.map_err(|err| err.to_string())?;
+            out.push(IngestInfo {
+                transfer_id,
+                space_id,
+                target_path,
+                expected_size: from_i64(size)?,
+                expected_hash: digest_from_slice(&hash)?,
+                mtime_ns,
+                temp_path,
+                state,
+                received_bytes: from_i64(received)?,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn complete_ingest_hash(&self, transfer_id: &str) -> Result<Digest, String> {
         use crate::hash::{content_hash_from_leaves, expected_leaves, leaf_hash};
         let info = self.ingest_info(transfer_id)?.ok_or("上传会话不存在")?;
@@ -1099,6 +1324,27 @@ impl ServerStore {
     pub fn mark_ingest_ready(&self, transfer_id: &str) -> Result<(), String> {
         self.conn.execute("UPDATE ingest_sessions SET state=1, updated_at=?2 WHERE transfer_id=?1", params![transfer_id, now_secs()]).map_err(|err| err.to_string())?;
         Ok(())
+    }
+
+    /// Marks an ingest session ready and caches its block hashes in a single transaction.
+    pub fn complete_ingest_with_cache(&mut self, transfer_id: &str, size: u64, leaves: &[Digest]) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let expected_hash: Option<Vec<u8>> = tx
+            .query_row("SELECT expected_hash FROM ingest_sessions WHERE transfer_id=?1", params![transfer_id], |row| row.get(0))
+            .optional()
+            .map_err(|err| err.to_string())?;
+        if let Some(hash) = expected_hash {
+            let mut stmt = tx
+                .prepare("INSERT OR IGNORE INTO file_blocks(content_hash,block_index,size,leaf_hash) VALUES(?1,?2,?3,?4)")
+                .map_err(|err| err.to_string())?;
+            for (idx, h) in leaves.iter().enumerate() {
+                stmt.execute(params![hash.as_slice(), to_i64(idx as u64)?, to_i64(size)?, h.as_slice()])
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        tx.execute("UPDATE ingest_sessions SET state=1, updated_at=?2 WHERE transfer_id=?1", params![transfer_id, now_secs()])
+            .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())
     }
 
     pub fn live_entries_page(&self, space_id: i64, after_path: &str, limit: usize) -> Result<Vec<EntryRecord>, String> {
@@ -1263,31 +1509,7 @@ impl ServerStore {
     }
 
     pub fn live_entries_under(&self, space_id: i64, root: &str) -> Result<Vec<EntryRecord>, String> {
-        let prefix = if root.is_empty() { String::new() } else { format!("{root}/") };
-        let sql = if root.is_empty() {
-            "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 ORDER BY path"
-        } else {
-            "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 AND (path=?2 OR substr(path,1,?3)=?4) ORDER BY path"
-        };
-        let mut stmt = self.conn.prepare(sql).map_err(|err| err.to_string())?;
-        let mapper = |row: &rusqlite::Row<'_>| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i32>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, Option<Vec<u8>>>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        };
-        let rows: Vec<_> = if root.is_empty() {
-            stmt.query_map(params![space_id], mapper).map_err(|err| err.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?
-        } else {
-            stmt.query_map(params![space_id, root, prefix.len() as i64, prefix], mapper).map_err(|err| err.to_string())?.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?
-        };
-        rows.into_iter().map(|(path, kind, size, mtime_ns, hash, entry_rev)| {
-            Ok(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev })
-        }).collect()
+        query_live_entries_under(&self.conn, space_id, root)
     }
 }
 
@@ -1360,10 +1582,13 @@ impl ServerStore {
     }
 
     pub fn save_block_hashes(&mut self, content_hash: Digest, size: u64, hashes: &[Digest]) -> Result<(), String> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
         {
             let mut stmt = tx
-                .prepare("INSERT OR REPLACE INTO file_blocks(content_hash,block_index,size,leaf_hash) VALUES(?1,?2,?3,?4)")
+                .prepare("INSERT OR IGNORE INTO file_blocks(content_hash,block_index,size,leaf_hash) VALUES(?1,?2,?3,?4)")
                 .map_err(|err| err.to_string())?;
             for (idx, h) in hashes.iter().enumerate() {
                 stmt.execute(params![content_hash.as_slice(), to_i64(idx as u64)?, to_i64(size)?, h.as_slice()]).map_err(|err| err.to_string())?;
@@ -1403,6 +1628,20 @@ impl ServerStore {
 impl ServerStore {
     pub fn processed_results(&self, client_id: &str, op_ids: &[String]) -> Result<std::collections::HashMap<String, OpResult>, String> {
         query_processed_results(&self.conn, client_id, op_ids)
+    }
+
+    pub fn entries_at_many(&self, space_id: i64, paths: &[String]) -> Result<std::collections::HashMap<String, EntryRecord>, String> {
+        query_entries_at_many(&self.conn, space_id, paths)
+    }
+
+    pub fn has_space_journals(&self, space_id: i64) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_ops WHERE kind='client_batch' AND space_id=?1)",
+                params![space_id],
+                |row| row.get(0),
+            )
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -1492,6 +1731,91 @@ fn query_snapshot_entries(conn: &Connection, space_id: i64) -> Result<(i64, Vec<
     Ok((head_rev, out))
 }
 
+fn query_batch_journals(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT op_id, payload_json FROM pending_ops WHERE kind='client_batch' ORDER BY created_at, op_id")
+        .map_err(|err| err.to_string())?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|err| err.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
+}
+
+fn query_live_entries_under(conn: &Connection, space_id: i64, root: &str) -> Result<Vec<EntryRecord>, String> {
+    let mapper = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i32>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<Vec<u8>>>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    };
+    let to_record = |(path, kind, size, mtime_ns, hash, entry_rev): (String, i32, i64, i64, Option<Vec<u8>>, i64)| -> Result<EntryRecord, String> {
+        Ok(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev })
+    };
+    if root.is_empty() {
+        let mut stmt = conn
+            .prepare("SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 ORDER BY path")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt.query_map(params![space_id], mapper).map_err(|err| err.to_string())?;
+        return rows.map(|r| r.map_err(|err| err.to_string()).and_then(to_record)).collect();
+    }
+    // Two primary-key queries (point lookup + B-Tree range scan) avoid the OR
+    // optimizer fallback and never scan unrelated prefixes like "dir2".
+    let mut by_path: std::collections::BTreeMap<String, EntryRecord> = std::collections::BTreeMap::new();
+    if let Some(row) = ServerStore::current_entry(conn, space_id, root)? {
+        if row.kind != KIND_DELETED {
+            by_path.insert(row.path.clone(), row);
+        }
+    }
+    // '/' (0x2F) + 1 == '0' (0x30): [root + "/", root + "0") is the exact subtree prefix range.
+    let lo = format!("{root}/");
+    let hi = format!("{root}0");
+    let mut stmt = conn
+        .prepare("SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 AND path>=?2 AND path<?3 ORDER BY path")
+        .map_err(|err| err.to_string())?;
+    let rows = stmt.query_map(params![space_id, lo, hi], mapper).map_err(|err| err.to_string())?;
+    for row in rows {
+        let rec = to_record(row.map_err(|err| err.to_string())?)?;
+        by_path.insert(rec.path.clone(), rec);
+    }
+    Ok(by_path.into_values().collect())
+}
+
+fn query_entries_at_many(conn: &Connection, space_id: i64, paths: &[String]) -> Result<std::collections::HashMap<String, EntryRecord>, String> {
+    let mut out = std::collections::HashMap::new();
+    if paths.is_empty() {
+        return Ok(out);
+    }
+    for chunk in paths.chunks(500) {
+        let placeholders = chunk.iter().enumerate().map(|(i, _)| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND path IN ({placeholders})");
+        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(chunk.len() + 1);
+        params_vec.push(Box::new(space_id));
+        for p in chunk {
+            params_vec.push(Box::new(p.clone()));
+        }
+        let mut stmt = conn.prepare(&sql).map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params_vec.iter().map(|b| b.as_ref())), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        for row in rows {
+            let (path, kind, size, mtime_ns, hash, entry_rev) = row.map_err(|err| err.to_string())?;
+            out.insert(path.clone(), EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev });
+        }
+    }
+    Ok(out)
+}
+
 fn query_find_live_file_by_hash(conn: &Connection, space_id: i64, size: u64, hash: Digest) -> Result<Option<EntryRecord>, String> {
     conn.query_row(
         "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind=1 AND size=?2 AND content_hash=?3 ORDER BY entry_rev DESC LIMIT 1",
@@ -1529,57 +1853,113 @@ fn query_processed_results(conn: &Connection, client_id: &str, op_ids: &[String]
     Ok(out)
 }
 
-/// Read-only view over a file-backed [`ServerStore`]. Each method opens a
-/// fresh query-only SQLite connection in WAL read mode, so reads never
-/// contend with the writer's exclusive connection mutex.
+/// Read-only view over a file-backed [`ServerStore`]. Borrows query-only SQLite
+/// connections from a small bounded pool in WAL read mode, so point lookups do
+/// not pay `sqlite3_open` + `PRAGMA` cost on every call and do not contend with
+/// the writer's exclusive connection mutex.
 pub struct ServerStoreReader {
     db_path: PathBuf,
+    pool: std::sync::Arc<std::sync::Mutex<Vec<Connection>>>,
+}
+
+impl Clone for ServerStoreReader {
+    fn clone(&self) -> Self {
+        Self { db_path: self.db_path.clone(), pool: self.pool.clone() }
+    }
 }
 
 impl ServerStoreReader {
     fn open_conn(&self) -> Result<Connection, String> {
         let conn = Connection::open(&self.db_path).map_err(|err| err.to_string())?;
-        conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;")
+        conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000; PRAGMA cache_size=-16384; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;")
             .map_err(|err| err.to_string())?;
         Ok(conn)
     }
 
+    fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        const MAX_IDLE: usize = 8;
+        let mut conn = {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop()
+        };
+        if conn.is_none() {
+            conn = Some(self.open_conn()?);
+        }
+        let conn = conn.unwrap();
+        match f(&conn) {
+            Ok(value) => {
+                let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.len() < MAX_IDLE {
+                    pool.push(conn);
+                }
+                Ok(value)
+            }
+            Err(err) => {
+                // Drop the connection on error so a poisoned/busy handle is never reused.
+                drop(conn);
+                Err(err)
+            }
+        }
+    }
+
     pub fn space_by_id(&self, id: i64) -> Result<Option<SpaceRecord>, String> {
-        query_space_by_id(&self.open_conn()?, id)
+        self.with_conn(|c| query_space_by_id(c, id))
     }
 
     pub fn entry_at(&self, space_id: i64, path: &str) -> Result<Option<EntryRecord>, String> {
-        ServerStore::current_entry(&self.open_conn()?, space_id, path)
+        self.with_conn(|c| ServerStore::current_entry(c, space_id, path))
     }
 
     pub fn authenticate_token(&self, token: &str, space_id: i64) -> Result<Option<TokenIdentity>, String> {
-        query_authenticate_token(&self.open_conn()?, token, space_id)
+        self.with_conn(|c| query_authenticate_token(c, token, space_id))
     }
 
     pub fn ingest_info(&self, transfer_id: &str) -> Result<Option<IngestInfo>, String> {
-        query_ingest_info(&self.open_conn()?, transfer_id)
+        self.with_conn(|c| query_ingest_info(c, transfer_id))
     }
 
     pub fn missing_ingest_ranges(&self, transfer_id: &str) -> Result<Vec<(u64, u64)>, String> {
-        query_missing_ingest_ranges(&self.open_conn()?, transfer_id)
+        self.with_conn(|c| query_missing_ingest_ranges(c, transfer_id))
     }
 
     pub fn snapshot_entries(&self, space_id: i64) -> Result<(i64, Vec<EntryRecord>), String> {
-        query_snapshot_entries(&self.open_conn()?, space_id)
+        self.with_conn(|c| query_snapshot_entries(c, space_id))
     }
 
     pub fn find_live_file_by_hash(&self, space_id: i64, size: u64, hash: Digest) -> Result<Option<EntryRecord>, String> {
-        query_find_live_file_by_hash(&self.open_conn()?, space_id, size, hash)
+        self.with_conn(|c| query_find_live_file_by_hash(c, space_id, size, hash))
     }
 
     pub fn processed_results(&self, client_id: &str, op_ids: &[String]) -> Result<std::collections::HashMap<String, OpResult>, String> {
-        query_processed_results(&self.open_conn()?, client_id, op_ids)
+        self.with_conn(|c| query_processed_results(c, client_id, op_ids))
+    }
+
+    pub fn batch_journals(&self) -> Result<Vec<(String, String)>, String> {
+        self.with_conn(query_batch_journals)
+    }
+
+    pub fn entries_at_many(&self, space_id: i64, paths: &[String]) -> Result<std::collections::HashMap<String, EntryRecord>, String> {
+        self.with_conn(|c| query_entries_at_many(c, space_id, paths))
+    }
+
+    pub fn has_space_journals(&self, space_id: i64) -> Result<bool, String> {
+        self.with_conn(|c| {
+            let found: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_ops WHERE kind='client_batch' AND space_id=?1)",
+                    params![space_id],
+                    |row| row.get(0),
+                )
+                .map_err(|err| err.to_string())?;
+            Ok(found)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::{leaf_hash, LEAF_SIZE};
 
     fn put_op(id: &str, path: &str, hash_id: u8, base: Option<(u64, u8)>) -> ClientChangeInput {
         let (base_size, base_hash) = match base {
@@ -1712,5 +2092,90 @@ mod tests {
         assert_eq!(store.pending_ops().unwrap()[0].state, 1);
         store.delete_pending_op("p1").unwrap();
         assert!(store.pending_ops().unwrap().is_empty());
+    }
+
+    #[test]
+    fn multi_ingest_batch_and_commit_client_batch_are_atomic() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("s", "/tmp/s", 1, 2, "{}", true).unwrap();
+        let data1 = vec![7u8; (2 * LEAF_SIZE) as usize];
+        let data2 = vec![9u8; 100];
+        for (tid, path, data) in [("t1", "a.bin", &data1), ("t2", "b.bin", &data2)] {
+            store.open_ingest(&IngestSpec {
+                transfer_id: tid.into(), space_id, target_path: path.into(), expected_size: data.len() as u64,
+                expected_hash: crate::hash::content_hash_bytes(data), mtime_ns: 11, temp_path: format!("/tmp/{tid}.part"),
+            }).unwrap();
+        }
+        // Feed t1 out of order and split across two flushes, plus t2 tail.
+        let mut leaf_hashes_1 = Vec::new();
+        for chunk in data1.chunks(LEAF_SIZE as usize) {
+            leaf_hashes_1.push(leaf_hash(chunk));
+        }
+        store.record_ingest_leaf_batches_multi(&[
+            ("t1".into(), vec![(LEAF_SIZE, LEAF_SIZE, leaf_hashes_1[1])]),
+            ("t2".into(), vec![(0, 100, leaf_hash(&data2))]),
+        ]).unwrap();
+        assert_eq!(store.missing_ingest_ranges("t1").unwrap(), vec![(0, LEAF_SIZE)]);
+        store.record_ingest_leaf_batches_multi(&[
+            ("t1".into(), vec![(0, LEAF_SIZE, leaf_hashes_1[0]), (0, LEAF_SIZE, leaf_hashes_1[0])]),
+        ]).unwrap();
+        assert!(store.missing_ingest_ranges("t1").unwrap().is_empty());
+        assert_eq!(store.ingest_info("t1").unwrap().unwrap().received_bytes, 2 * LEAF_SIZE);
+        assert_eq!(store.complete_ingest_hash("t1").unwrap(), crate::hash::content_hash_bytes(&data1));
+        assert!(store.ingest_leaf_hashes_if_complete("t1").unwrap().is_some());
+        assert!(store.ingest_leaf_hashes_if_complete("t2").unwrap().is_some());
+
+        let ops = vec![put_op("op-a", "a.bin", 7, None), put_op("op-b", "b.bin", 9, None)];
+        let planned = store.plan_client_batch(space_id, 1, "pc", &ops).unwrap();
+        store.save_batch_journal("j-1", space_id, "{}").unwrap();
+        let outcome = store.commit_client_batch(&ClientBatchCommit {
+            space_id, client_id: "client-a", filter_version: 1, planned: &planned,
+            consumed_tids: &["t1".into(), "t2".into()], retain_tids: &std::collections::HashSet::new(), journal_id: "j-1",
+        }).unwrap();
+        assert_eq!(outcome.results.len(), 2);
+        assert_eq!(outcome.head_rev, 2);
+        assert!(store.ingest_info("t1").unwrap().is_none() && store.ingest_info("t2").unwrap().is_none());
+        assert!(store.batch_journals().unwrap().is_empty());
+
+        // Replaying identical ops in commit_client_batch keeps head_rev unchanged and returns aligned results.
+        let planned2 = store.plan_client_batch(space_id, 1, "pc", &ops).unwrap();
+        let replay = store.commit_client_batch(&ClientBatchCommit {
+            space_id, client_id: "client-a", filter_version: 1, planned: &planned2,
+            consumed_tids: &[], retain_tids: &std::collections::HashSet::new(), journal_id: "j-nonexistent",
+        }).unwrap();
+        assert_eq!(replay, outcome);
+
+        // mark_ingest_full_range + finish via hash-from-file path (no ingest_chunks rows).
+        store.open_ingest(&IngestSpec {
+            transfer_id: "t-clone".into(), space_id, target_path: "c.bin".into(), expected_size: data2.len() as u64,
+            expected_hash: crate::hash::content_hash_bytes(&data2), mtime_ns: 1, temp_path: "/tmp/t-clone.part".into(),
+        }).unwrap();
+        store.mark_ingest_full_range("t-clone").unwrap();
+        assert!(store.missing_ingest_ranges("t-clone").unwrap().is_empty());
+        assert!(store.ingest_leaf_hashes_if_complete("t-clone").unwrap().is_none());
+    }
+
+    #[test]
+    fn entries_at_many_and_live_entries_under_ranges_are_exact() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("s", "/tmp/s", 1, 2, "{}", true).unwrap();
+        let mut ops = Vec::new();
+        for i in 0..620 {
+            ops.push(put_op(&format!("op{i}"), &format!("dir/sub/f{i:04}.txt"), 1, None));
+        }
+        ops.push(put_op("other", "dir2/keep.txt", 1, None));
+        ops.push(put_op("root-f", "dir.txt", 1, None));
+        let planned = store.plan_client_batch(space_id, 1, "pc", &ops).unwrap();
+        store.commit_planned(space_id, "c1", 1, &planned).unwrap();
+
+        let under = store.live_entries_under(space_id, "dir").unwrap();
+        assert_eq!(under.len(), 620, "dir must not match dir2 or dir.txt");
+        let under2 = store.live_entries_under(space_id, "dir/sub").unwrap();
+        assert_eq!(under2.len(), 620);
+
+        let paths: Vec<String> = (0..615).map(|i| format!("dir/sub/f{i:04}.txt")).collect();
+        let map = store.entries_at_many(space_id, &paths).unwrap();
+        assert_eq!(map.len(), 615);
+        assert!(map.contains_key("dir/sub/f0000.txt") && !map.contains_key("dir/sub/f0615.txt"));
     }
 }

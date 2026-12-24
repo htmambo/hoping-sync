@@ -144,7 +144,7 @@ impl ClientStore {
     }
 
     fn init(conn: Connection) -> Result<Self, String> {
-        conn.execute_batch("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=FULL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;")
+        conn.execute_batch("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;")
             .map_err(|err| err.to_string())?;
         let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(|err| err.to_string())?;
         if version > CLIENT_SCHEMA_VERSION {
@@ -271,14 +271,58 @@ impl ClientStore {
     }
 
     pub fn replace_local_cache(&mut self, space_id: &str, records: &[LocalEntryRecord]) -> Result<(), String> {
+        type LocalCacheSig = (i64, i64, String, Option<Vec<u8>>);
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
-        tx.execute("DELETE FROM local_entries WHERE space_id=?1", params![space_id]).map_err(|err| err.to_string())?;
-        for rec in records {
-            tx.execute(
-                "INSERT INTO local_entries(space_id,path,kind,size,mtime_ns,stamp,content_hash,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![space_id, rec.path, rec.kind, rec.size, rec.mtime_ns, rec.stamp, blob_opt(rec.content_hash), rec.dirty],
-            )
-            .map_err(|err| err.to_string())?;
+        let mut existing: std::collections::HashMap<String, LocalCacheSig> = std::collections::HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT path,size,mtime_ns,stamp,content_hash FROM local_entries WHERE space_id=?1")
+                .map_err(|err| err.to_string())?;
+            let rows = stmt
+                .query_map(params![space_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<Vec<u8>>>(4)?),
+                    ))
+                })
+                .map_err(|err| err.to_string())?;
+            for row in rows {
+                let (path, sig) = row.map_err(|err| err.to_string())?;
+                existing.insert(path, sig);
+            }
+        }
+        let mut seen = std::collections::HashSet::with_capacity(records.len());
+        {
+            let mut upsert = tx
+                .prepare(
+                    "INSERT INTO local_entries(space_id,path,kind,size,mtime_ns,stamp,content_hash,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                     ON CONFLICT(space_id,path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime_ns=excluded.mtime_ns,
+                     stamp=excluded.stamp,content_hash=excluded.content_hash,dirty=excluded.dirty",
+                )
+                .map_err(|err| err.to_string())?;
+            for rec in records {
+                seen.insert(rec.path.as_str());
+                let hash_blob = blob_opt(rec.content_hash);
+                let unchanged = existing
+                    .get(&rec.path)
+                    .is_some_and(|(size, mtime_ns, stamp, old_hash)| {
+                        *size == rec.size && *mtime_ns == rec.mtime_ns && *stamp == rec.stamp && *old_hash == hash_blob
+                    });
+                if unchanged {
+                    continue;
+                }
+                upsert
+                    .execute(params![space_id, rec.path, rec.kind, rec.size, rec.mtime_ns, rec.stamp, hash_blob, rec.dirty])
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        {
+            let mut del = tx.prepare("DELETE FROM local_entries WHERE space_id=?1 AND path=?2").map_err(|err| err.to_string())?;
+            for old_path in existing.keys() {
+                if !seen.contains(old_path.as_str()) {
+                    del.execute(params![space_id, old_path]).map_err(|err| err.to_string())?;
+                }
+            }
         }
         tx.commit().map_err(|err| err.to_string())
     }
@@ -336,31 +380,49 @@ impl ClientStore {
     }
 
     pub fn enqueue_outbox(&mut self, op: &LocalOutboxOp) -> Result<(), String> {
+        self.enqueue_outbox_batch(std::slice::from_ref(op))
+    }
+
+    pub fn enqueue_outbox_batch(&mut self, ops: &[LocalOutboxOp]) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
-        let existing: Option<String> = tx
-            .query_row("SELECT payload_json FROM outbox WHERE space_id=?1 AND path=?2", params![op.space_id, op.path], |row| row.get(0))
-            .optional()
-            .map_err(|err| err.to_string())?;
-        let mut chosen = op.clone();
-        let mut keep = false;
-        if let Some(json) = existing {
-            if let Ok(prev) = serde_json::from_str::<LocalOutboxOp>(&json) {
-                if prev.same_intent(op) {
-                    chosen.op_id = prev.op_id;
-                    keep = true;
+        let now = now_secs();
+        {
+            let mut select = tx
+                .prepare("SELECT payload_json FROM outbox WHERE space_id=?1 AND path=?2")
+                .map_err(|err| err.to_string())?;
+            let mut upsert = tx
+                .prepare(
+                    "INSERT INTO outbox(op_id,space_id,path,payload_json,created_at) VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(space_id,path) DO UPDATE SET op_id=excluded.op_id, payload_json=excluded.payload_json, created_at=excluded.created_at",
+                )
+                .map_err(|err| err.to_string())?;
+            for op in ops {
+                let existing: Option<String> = select
+                    .query_row(params![op.space_id, op.path], |row| row.get(0))
+                    .optional()
+                    .map_err(|err| err.to_string())?;
+                let mut chosen = op.clone();
+                let mut keep = false;
+                if let Some(json) = existing {
+                    if let Ok(prev) = serde_json::from_str::<LocalOutboxOp>(&json) {
+                        if prev.same_intent(op) {
+                            chosen.op_id = prev.op_id;
+                            keep = true;
+                        }
+                    }
                 }
+                if !keep {
+                    chosen.op_id = format!("op-{}", uuid::Uuid::new_v4().simple());
+                }
+                let payload = serde_json::to_string(&chosen).map_err(|err| err.to_string())?;
+                upsert
+                    .execute(params![chosen.op_id, chosen.space_id, chosen.path, payload, now])
+                    .map_err(|err| err.to_string())?;
             }
         }
-        if !keep {
-            chosen.op_id = format!("op-{}", uuid::Uuid::new_v4().simple());
-        }
-        let payload = serde_json::to_string(&chosen).map_err(|err| err.to_string())?;
-        tx.execute(
-            "INSERT INTO outbox(op_id,space_id,path,payload_json,created_at) VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(space_id,path) DO UPDATE SET op_id=excluded.op_id, payload_json=excluded.payload_json, created_at=excluded.created_at",
-            params![chosen.op_id, chosen.space_id, chosen.path, payload, now_secs()],
-        )
-        .map_err(|err| err.to_string())?;
         tx.commit().map_err(|err| err.to_string())
     }
 
@@ -376,6 +438,17 @@ impl ClientStore {
 
     pub fn outbox_all(&self) -> Result<Vec<LocalOutboxOp>, String> {
         self.outbox_batch(1_000_000)
+    }
+
+    pub fn outbox_path_pairs(&self, space_id: &str) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT op_id, path FROM outbox WHERE space_id=?1")
+            .map_err(|err| err.to_string())?;
+        let rows = stmt
+            .query_map(params![space_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
     }
 
     pub fn ack_outbox(&mut self, op_ids: &[String]) -> Result<(), String> {

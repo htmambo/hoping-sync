@@ -10,6 +10,7 @@
 
 ## 已完成（历史归档，保留当时记录）
 
+- 2026-12-24 [服务端同步性能第二轮优化与传输内核加固](Archive/2026-12/SERVER_SYNC_PERF_V2_PLAN.md)
 - 2026-12-23 [内置引擎性能优化](Archive/2026-12/SYNC_PERF_OPT_PLAN.md)
 - 2026-12-23 [自研客户端/服务端高速同步与桌面接入](Archive/2026-12/CLIENT_SERVER_SYNC_PLAN.md)
 - 2026-12-21 [桌面应用自动打包](Archive/2026-12/DESKTOP_PACKAGING_PLAN.md)

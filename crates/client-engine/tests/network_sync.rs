@@ -175,8 +175,11 @@ async fn upload_resumes_only_missing_ranges_and_enforces_tokens() {
     hasher.update(&data).unwrap();
     let expected_hash = hasher.finalize().unwrap();
     let space_key_prefix = format!("{}#1", server.addr);
+    let local_client_id = client.store().client_id().unwrap();
     let mut tr_material = Vec::new();
     tr_material.extend_from_slice(space_key_prefix.as_bytes());
+    tr_material.push(0);
+    tr_material.extend_from_slice(local_client_id.as_bytes());
     tr_material.push(0);
     tr_material.extend_from_slice(b"video-like.bin");
     tr_material.extend_from_slice(&expected_hash);
@@ -242,10 +245,13 @@ async fn repeated_prepare_after_instant_prefill_resumes_without_clobber_error() 
         hasher.update(bytes).unwrap();
         hasher.finalize().unwrap()
     };
+    let local_client_id = client.store().client_id().unwrap();
     let tid_for = |path: &str, hash: &[u8]| {
         let space_key = format!("{}#1", server.addr);
         let mut material = Vec::new();
         material.extend_from_slice(space_key.as_bytes());
+        material.push(0);
+        material.extend_from_slice(local_client_id.as_bytes());
         material.push(0);
         material.extend_from_slice(path.as_bytes());
         material.extend_from_slice(hash);
@@ -749,6 +755,48 @@ async fn delete_policy_change_takes_effect_on_running_server_without_restart() {
     b.sync_once().await.unwrap();
     assert!(!rb.join("shared.txt").exists(), "other clean client receives propagated deletion");
     assert!(server.sync_root.join(".hoping-sync-trash").exists(), "deleted file kept in trash, not permanently erased");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn concurrent_clients_uploading_identical_content_do_not_clobber_shared_sessions() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token_a = server.issue_token("pc-a");
+    let token_b = server.issue_token("pc-b");
+    let mut a = make_client(&temp, "pc-a", &server, &token_a);
+    let mut b = make_client(&temp, "pc-b", &server, &token_b);
+    let ra_root = temp.path().join("pc-a-root");
+    let rb_root = temp.path().join("pc-b-root");
+
+    // Large non-dedup-able identical file uploaded by two distinct clients concurrently.
+    let size = 5 * LEAF_SIZE as usize + 54321;
+    let data: Vec<u8> = (0..size).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    fs::create_dir_all(ra_root.join("shared")).unwrap();
+    fs::create_dir_all(rb_root.join("shared")).unwrap();
+    fs::write(ra_root.join("shared/same.bin"), &data).unwrap();
+    fs::write(rb_root.join("shared/same.bin"), &data).unwrap();
+
+    let (ra, rb) = tokio::join!(a.sync_once(), b.sync_once());
+    ra.unwrap();
+    rb.unwrap();
+    assert_eq!(fs::read(server.sync_root.join("shared/same.bin")).unwrap(), data);
+    assert_eq!(fs::read(ra_root.join("shared/same.bin")).unwrap(), data);
+    assert_eq!(fs::read(rb_root.join("shared/same.bin")).unwrap(), data);
+
+    let server_files = tree_files(&server.sync_root);
+    assert!(!server_files.keys().any(|k| k.contains("冲突")), "identical content must never create conflict copies: {server_files:?}");
+
+    // Also verify cross-path instant upload from B and subsequent delta edit with cache reuse.
+    let b_instant = b.sync_once().await.unwrap();
+    assert_eq!(b_instant.bytes_uploaded, 0, "already-converged second sync uploads nothing");
+    fs::create_dir_all(rb_root.join("copies")).unwrap();
+    fs::write(rb_root.join("copies/clone-of-same.bin"), &data).unwrap();
+    let b_copy = b.sync_once().await.unwrap();
+    assert_eq!(b_copy.bytes_uploaded, 0);
+    assert_eq!(b_copy.reused_bytes, size as u64);
+    assert_eq!(fs::read(server.sync_root.join("copies/clone-of-same.bin")).unwrap(), data);
 
     server.stop().await;
 }

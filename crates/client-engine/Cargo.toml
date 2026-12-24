@@ -13,6 +13,7 @@ hoping-sync-core = { path = "../core" }
 hoping-sync-net = { path = "../net" }
 hoping-sync-proto = { path = "../proto" }
 notify = { workspace = true }
+prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

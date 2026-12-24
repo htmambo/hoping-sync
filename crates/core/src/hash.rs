@@ -97,6 +97,14 @@ impl ContentHasher {
             return Err("输入字节超过声明的文件大小".into());
         }
         self.seen = seen;
+        if self.leaf_buf.is_empty() {
+            let leaf = LEAF_SIZE as usize;
+            while data.len() >= leaf {
+                self.outer.update(&leaf_hash(&data[..leaf]));
+                data = &data[leaf..];
+                self.completed_leaves += 1;
+            }
+        }
         while !data.is_empty() {
             let room = (LEAF_SIZE - self.leaf_buf.len() as u64) as usize;
             let take = room.min(data.len());
@@ -166,5 +174,35 @@ mod tests {
         assert!(hasher.finalize().is_err());
         assert!(digest_from_hex("abcd").is_err());
         assert_eq!(digest_from_hex(&hex_digest(&[0xabu8; 32])).unwrap(), [0xab; 32]);
+    }
+
+    #[test]
+    fn aligned_fast_path_matches_reference() {
+        let leaf = LEAF_SIZE as usize;
+        for size in [0usize, leaf - 1, leaf, 2 * leaf, 3 * leaf + 12345, 4 * leaf] {
+            let data: Vec<u8> = (0..size).map(|i| ((i * 31) % 251) as u8).collect();
+            let ref_hash = content_hash_bytes(&data);
+            let patterns = [
+                vec![size],
+                vec![leaf, size.saturating_sub(leaf)],
+                vec![777, 65536, size.saturating_sub(777 + 65536)],
+            ];
+            for pattern in patterns {
+                let mut h = ContentHasher::new(size as u64);
+                let mut pos = 0usize;
+                for step in pattern {
+                    if pos >= size {
+                        break;
+                    }
+                    let end = (pos + step).min(size);
+                    h.update(&data[pos..end]).unwrap();
+                    pos = end;
+                }
+                if pos < size {
+                    h.update(&data[pos..]).unwrap();
+                }
+                assert_eq!(h.finalize().unwrap(), ref_hash, "size={size}");
+            }
+        }
     }
 }

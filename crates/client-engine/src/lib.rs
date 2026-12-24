@@ -11,6 +11,7 @@ use hoping_sync_net::tls::{client_connector, connect_tls};
 use notify::Watcher;
 use hoping_sync_net::FramedStream;
 use hoping_sync_proto::*;
+use prost::Message as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -26,7 +27,8 @@ use walkdir::WalkDir;
 type TlsFramed = FramedStream<tokio_rustls::TlsStream<TcpStream>>;
 const LOCAL_STAGE_DIR: &str = ".hoping-sync-stage";
 const LOCAL_TRASH_DIR: &str = ".hoping-sync-trash";
-const OUTBOX_BATCH_LIMIT: usize = 400;
+const OUTBOX_BATCH_LIMIT: usize = 1_000;
+const PREP_FRAME_BUDGET: usize = 3 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ClientEngineConfig {
@@ -108,6 +110,8 @@ pub struct ClientEngine {
     local_identity: String,
     session: Option<Session>,
     failed_cooldown: HashMap<String, (String, Instant)>,
+    leaves_cache: HashMap<String, Vec<Digest>>,
+    self_writes: Arc<std::sync::Mutex<HashSet<String>>>,
     local_notify: Option<Arc<tokio::sync::Notify>>,
     local_stop: Option<Arc<AtomicBool>>,
 }
@@ -161,10 +165,13 @@ fn idle_long_poll_sync(
         return;
     }
     let recv_fut = session.framed.recv::<ServerEnvelope>();
-    let full_response = rt.block_on(async move {
+    // Keep the TLS session alive whenever the server actually replied (long-poll
+    // batch result or timeout reply) — only cancel/drop when local wakeup aborted
+    // our read or socket timed out/closed (avoiding half-consumed TLS frames).
+    let keep_session = rt.block_on(async move {
         tokio::time::timeout(Duration::from_millis(u64::from(wait_ms) + 5_000), async {
             tokio::select! {
-                r = recv_fut => r.ok().flatten().is_some(),
+                r = recv_fut => matches!(r, Ok(Some(_))),
                 _ = async {
                     match wakeup {
                         Some(w) => w.notified().await,
@@ -175,7 +182,7 @@ fn idle_long_poll_sync(
             }
         }).await.unwrap_or(false)
     });
-    if !full_response {
+    if !keep_session {
         *session_slot = None;
     }
 }
@@ -204,6 +211,7 @@ impl ClientEngine {
         let store = ClientStore::open(&config.data_dir.join("client_index.sqlite3"))?;
         Ok(Self {
             config, store, root, local_identity, session: None, failed_cooldown: HashMap::new(),
+            leaves_cache: HashMap::new(), self_writes: Arc::new(std::sync::Mutex::new(HashSet::new())),
             local_notify: None, local_stop: None,
         })
     }
@@ -228,6 +236,7 @@ impl ClientEngine {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::sync_channel::<notify::Result<notify::Event>>(4096);
         let root = self.root.clone();
+        let self_writes = self.self_writes.clone();
         let signal = notify.clone();
         let stop_thread = stop.clone();
         std::thread::spawn(move || {
@@ -238,6 +247,32 @@ impl ClientEngine {
             if watcher.watch(&root, notify::RecursiveMode::Recursive).is_err() {
                 return;
             }
+            // Returns true when the event carries at least one non-self-write path.
+            let is_relevant = |ev: &notify::Result<notify::Event>| -> bool {
+                match ev {
+                    Ok(e) => {
+                        let mut user_paths = false;
+                        for p in &e.paths {
+                            if p.components().any(|c| matches!(c, std::path::Component::Normal(os) if is_reserved(&os.to_string_lossy()))) {
+                                continue;
+                            }
+                            let rel = p.strip_prefix(&root).ok().map(|r| r.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
+                            let mut guard = self_writes.lock().unwrap_or_else(|e2| e2.into_inner());
+                            if guard.len() > 8192 {
+                                guard.clear();
+                            }
+                            if let Some(rel) = &rel {
+                                if guard.remove(rel) {
+                                    continue;
+                                }
+                            }
+                            user_paths = true;
+                        }
+                        user_paths
+                    }
+                    Err(_) => true,
+                }
+            };
             let mut pending = false;
             let mut last = Instant::now();
             loop {
@@ -247,23 +282,12 @@ impl ClientEngine {
                 let wait = if pending { Duration::from_millis(40) } else { Duration::from_millis(150) };
                 match rx.recv_timeout(wait) {
                     Ok(ev) => {
-                        let relevant = match &ev {
-                            Ok(e) => e.paths.iter().any(|p| {
-                                !p.components().any(|c| matches!(c, std::path::Component::Normal(os) if is_reserved(&os.to_string_lossy())))
-                            }),
-                            Err(_) => true,
-                        };
-                        if relevant {
+                        if is_relevant(&ev) {
                             pending = true;
                             last = Instant::now();
                         }
                         for other in rx.try_iter() {
-                            if let Ok(e) = &other {
-                                if e.paths.iter().any(|p| !p.components().any(|c| matches!(c, std::path::Component::Normal(os) if is_reserved(&os.to_string_lossy())))) {
-                                    pending = true;
-                                    last = Instant::now();
-                                }
-                            } else {
+                            if is_relevant(&other) {
                                 pending = true;
                                 last = Instant::now();
                             }
@@ -301,6 +325,8 @@ impl ClientEngine {
                 root: &self.root,
                 cfg: &self.config,
                 failed_cooldown: &mut self.failed_cooldown,
+                leaves_cache: &mut self.leaves_cache,
+                self_writes: &self.self_writes,
                 rt: &rt,
             })
         };
@@ -642,12 +668,14 @@ fn base_fields(base: Option<&EntryRecord>) -> (u32, u64, String) {
     }
 }
 
-fn make_outbox_put(space_key: &str, local: &LocalFile, base: Option<&EntryRecord>) -> LocalOutboxOp {
+fn make_outbox_put(space_key: &str, client_salt: &str, local: &LocalFile, base: Option<&EntryRecord>) -> LocalOutboxOp {
     let hash = local.hash;
     let size = local.record.size.max(0) as u64;
     let (base_kind, base_size, base_hex) = base_fields(base);
     let mut tr_material = Vec::new();
     tr_material.extend_from_slice(space_key.as_bytes());
+    tr_material.push(0);
+    tr_material.extend_from_slice(client_salt.as_bytes());
     tr_material.push(0);
     tr_material.extend_from_slice(local.record.path.as_bytes());
     tr_material.extend_from_slice(&hash);
@@ -740,6 +768,35 @@ fn send_req(framed: &mut TlsFramed, payload: ClientPayload, rt: &Handle) -> Resu
 /// `rt.block_on(framed.flush())` explicitly after the last chunk in a group.
 fn send_chunk_no_flush(framed: &mut TlsFramed, payload: ClientPayload, rt: &Handle) -> Result<(), String> {
     rt.block_on(framed.send_no_flush(&ClientEnvelope { payload: Some(payload) })).map_err(|err| err.to_string())
+}
+
+/// Sends `PrepareUploads` in sub-batches bounded below `MAX_STREAM_FRAME` (4 MiB)
+/// so large `block_hashes` manifests on 1 GiB+ files never exceed the frame cap.
+fn send_prepare_batched(framed: &mut TlsFramed, items: &[PrepareItem], rt: &Handle) -> Result<Vec<PreparedItem>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut cur = Vec::new();
+    let mut cur_size = 64usize;
+    for item in items {
+        let sz = item.encoded_len() + 8;
+        if !cur.is_empty() && cur_size + sz > PREP_FRAME_BUDGET {
+            send_req(framed, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: std::mem::take(&mut cur) }), rt)?;
+            match recv_res(framed, rt)? {
+                ServerPayload::PreparedUploads(p) => out.extend(p.items),
+                _ => return Err("服务端准备上传响应类型错误".into()),
+            }
+            cur_size = 64;
+        }
+        cur_size += sz;
+        cur.push(item.clone());
+    }
+    if !cur.is_empty() {
+        send_req(framed, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: cur }), rt)?;
+        match recv_res(framed, rt)? {
+            ServerPayload::PreparedUploads(p) => out.extend(p.items),
+            _ => return Err("服务端准备上传响应类型错误".into()),
+        }
+    }
+    Ok(out)
 }
 
 fn recv_res(framed: &mut TlsFramed, rt: &Handle) -> Result<ServerPayload, String> {
@@ -1003,12 +1060,9 @@ fn upload_multi(
                         transfer_id: w.transfer_id.clone(), path: w.path.clone(), size: w.size,
                         mtime_ns: w.mtime_ns, content_hash: w.content_hash.clone(), block_hashes: w.block_hashes.clone(),
                     }).collect();
-                    send_req(&mut helper, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: prep_req }), rt)?;
-                    let ServerPayload::PreparedUploads(prep_res) = recv_res(&mut helper, rt)? else {
-                        return Err("辅助上传准备响应类型错误".into());
-                    };
+                    let prep_items = send_prepare_batched(&mut helper, &prep_req, rt)?;
                     let mut helper_work = Vec::new();
-                    for item in prep_res.items {
+                    for item in prep_items {
                         if item.skip_upload {
                             continue;
                         }
@@ -1190,12 +1244,15 @@ struct RoundContext<'a> {
     root: &'a Path,
     cfg: &'a ClientEngineConfig,
     failed_cooldown: &'a mut HashMap<String, (String, Instant)>,
+    leaves_cache: &'a mut HashMap<String, Vec<Digest>>,
+    self_writes: &'a Arc<std::sync::Mutex<HashSet<String>>>,
     rt: &'a Handle,
 }
 
 fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport, String> {
-    let RoundContext { store, root, cfg, failed_cooldown, rt } = ctx;
+    let RoundContext { store, root, cfg, failed_cooldown, leaves_cache, self_writes, rt } = ctx;
     let mut report = SyncReport::default();
+    let client_salt = store.client_id()?;
     let space_key = session.space_key.clone();
     let mut state = store.space_state(&space_key)?.ok_or("本地 Space 状态未初始化")?;
 
@@ -1231,6 +1288,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 if clean_local || !local_map.contains_key(path) {
                     if clean_local {
                         local_trash_file(root, path)?;
+                        self_writes.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone());
                     }
                     report.deleted_files += 1;
                     report.items.push(SyncFileItem { path: path.clone(), size: old.size.max(0) as u64, direction: "del_down".into(), rev: snapshot_rev, source: "服务端快照".into() });
@@ -1255,6 +1313,12 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             }));
         }
         let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.clone(), rt)?;
+        {
+            let mut guard = self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            for dl in &downloads {
+                guard.insert(dl.path.clone());
+            }
+        }
         report.bytes_downloaded += dl_bytes;
         report.downloaded_files += dl_count;
         for dl in &downloads {
@@ -1290,34 +1354,44 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         session.need_snapshot = false;
     }
 
-    // Build local diff -> persistent per-path outbox.
+    // Build local diff -> persistent per-path outbox (enqueued in one transaction).
     let base_map: HashMap<String, EntryRecord> = store.all_base_entries(&space_key)?.into_iter().map(|e| (e.path.clone(), e)).collect();
     let mut dirty_paths = HashSet::new();
+    let mut to_enqueue: Vec<LocalOutboxOp> = Vec::new();
     for (path, local) in &local_map {
         let base = base_map.get(path);
         let same = base.is_some_and(|b| b.kind == KIND_FILE && b.content_hash == Some(local.hash) && b.size == local.record.size);
         if same {
             continue;
         }
-        let op = make_outbox_put(&space_key, local, base);
-        if let Some((last_op_id, when)) = failed_cooldown.get(&op.path) {
-            if last_op_id == &op.op_id && when.elapsed() < Duration::from_secs(30) {
+        let op = make_outbox_put(&space_key, &client_salt, local, base);
+        if let Some((last_key, when)) = failed_cooldown.get(&op.path) {
+            if last_key == &op.transfer_id && when.elapsed() < Duration::from_secs(30) {
+                dirty_paths.insert(path.clone());
                 continue;
             }
         }
         dirty_paths.insert(path.clone());
-        store.enqueue_outbox(&op)?;
+        to_enqueue.push(op);
     }
     for (path, base) in &base_map {
         if base.kind == KIND_FILE && !local_map.contains_key(path) {
             let op = make_outbox_remove(&space_key, path, base);
+            let cooldown_key = format!("rm:{path}");
+            if let Some((last_key, when)) = failed_cooldown.get(path) {
+                if last_key == &cooldown_key && when.elapsed() < Duration::from_secs(30) {
+                    dirty_paths.insert(path.clone());
+                    continue;
+                }
+            }
             dirty_paths.insert(path.clone());
-            store.enqueue_outbox(&op)?;
+            to_enqueue.push(op);
         }
     }
-    let stale_outbox: Vec<String> = store.outbox_all()?.into_iter()
-        .filter(|op| op.space_id == space_key && !dirty_paths.contains(&op.path))
-        .map(|op| op.op_id)
+    store.enqueue_outbox_batch(&to_enqueue)?;
+    let stale_outbox: Vec<String> = store.outbox_path_pairs(&space_key)?.into_iter()
+        .filter(|(_, path)| !dirty_paths.contains(path))
+        .map(|(op_id, _)| op_id)
         .collect();
     if !stale_outbox.is_empty() {
         store.ack_outbox(&stale_outbox)?;
@@ -1336,16 +1410,21 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             let expected_hash = digest_from_slice(&content_bytes).unwrap_or_default();
             let mut block_hashes = Vec::new();
             if op.size >= CLIENT_DELTA_MIN_SIZE {
-                let leaves_res: Result<Vec<Digest>, String> = match local_map
+                let from_mem = local_map
                     .get(&op.path)
                     .and_then(|lf| lf.leaves.clone())
-                {
+                    .or_else(|| leaves_cache.get(&op.hash_hex).cloned());
+                let leaves_res: Result<Vec<Digest>, String> = match from_mem {
                     Some(lv) => Ok(lv),
                     None => hash_file_leaves(&root.join(&op.path), op.size),
                 };
                 if let Ok(lv) = leaves_res {
                     if content_hash_from_leaves(op.size, &lv).ok() == Some(expected_hash) {
                         block_hashes = pack_hashes(&lv);
+                        if leaves_cache.len() >= 256 {
+                            leaves_cache.clear();
+                        }
+                        leaves_cache.insert(op.hash_hex.clone(), lv);
                     }
                 }
             }
@@ -1358,11 +1437,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 block_hashes,
             });
         }
-        send_req(&mut session.framed, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: prep_items.clone() }), rt)?;
-        let prepared = match recv_res(&mut session.framed, rt)? {
-            ServerPayload::PreparedUploads(p) => p,
-            _ => return Err("上传准备响应类型错误".into()),
-        };
+        let prepared = PreparedUploads { items: send_prepare_batched(&mut session.framed, &prep_items, rt)? };
         let mut work = Vec::new();
         for item in prepared.items {
             if item.skip_upload {
@@ -1544,7 +1619,11 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 }
                 other => {
                     report.messages.push(format!("路径 {} 未提交：{other}", item.request_path));
-                    failed_cooldown.insert(item.request_path.clone(), (item.op_id.clone(), Instant::now()));
+                    let cooldown_key = outbox.iter()
+                        .find(|o| o.op_id == item.op_id || o.path == item.request_path)
+                        .map(|o| if o.kind == "put" { o.transfer_id.clone() } else { format!("rm:{}", o.path) })
+                        .unwrap_or_else(|| item.op_id.clone());
+                    failed_cooldown.insert(item.request_path.clone(), (cooldown_key, Instant::now()));
                 }
             }
         }
@@ -1585,6 +1664,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             if clean_local || !local_map.contains_key(&path) {
                 if clean_local {
                     local_trash_file(root, &path)?;
+                    self_writes.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone());
                 }
                 report.deleted_files += 1;
                 report.items.push(SyncFileItem { path: path.clone(), size: meta.size, direction: "del_down".into(), rev: event.rev, source: origin_source.to_string() });
@@ -1613,6 +1693,12 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
 
     // Snapshot and base updates for downloads happen only after every byte is verified.
     let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt)?;
+    {
+        let mut guard = self_writes.lock().unwrap_or_else(|e| e.into_inner());
+        for dl in downloads.values() {
+            guard.insert(dl.path.clone());
+        }
+    }
     report.bytes_downloaded += dl_bytes;
     report.downloaded_files += dl_count;
     for dl in downloads.values() {

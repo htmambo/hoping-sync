@@ -68,13 +68,13 @@
 - 续传按半开字节区间 `[start, end)` 记录在 `ingest_ranges`，相邻或重叠区间在入库时合并；已接收叶的哈希单独存 `ingest_chunks(transfer_id, idx, offset, size, leaf_hash)`。`ingest_sessions` 记录 `state`（未完成 / `1` 已校验完成）、`expected_size`、`expected_hash` 等。
 - **`transfer_id` 实际生成公式**（客户端 `make_outbox_put`）：
   ```text
-  tr_material = space_key.as_bytes() || [0x00] || path.as_bytes() || content_hash(32 字节)
+  tr_material = space_key.as_bytes() || [0x00] || local_client_id.as_bytes() || [0x00] || path.as_bytes() || content_hash(32 字节)
   transfer_id = "tr-" || lowercase_hex(BLAKE3(tr_material))
   ```
-  注意它**不包含 `size` 字段本身**（由 `content_hash` 决定内容）也不含随机数：不同路径天然得到不同暂存 `.part` 文件；同一路径同一内容在客户端进程重启后重新生成相同 `transfer_id`，可命中服务端保留的 `ingest_sessions` 与 `ingest_ranges` 只补传缺失区间。
-- **落盘频率（按实际代码，非早期设计目标）**：`PrepareUploads` 批量创建/核对会话使用 `open_ingest_batch` 在**单个 SQLite 事务**中完成；但数据面 `record_ingest_leaf` 是**每收到一个 1 MiB 叶块就在一次 SQLite 事务中写入 `ingest_chunks` 并合并 `ingest_ranges`**（WAL 模式下 `synchronous=NORMAL`，`durability_strict=true` 时为 `FULL`），同时把叶字节写入打开的暂存文件对应 offset。并没有“每 4~8 MiB 或每 1 秒批量落盘”的聚合缓冲器；块越大、并发流越多时该逐叶事务开销在 WAL 下可控，但是未来小写入/慢盘场景的优化点。
-- `UploadChunk` 校验：`offset` 必须是 1 MiB 整数倍、块非空且不超过 1 MiB、末尾不得超出声明 `size`、非最后一个叶块必须满 1 MiB。
-- `FinishUploads` 核对全部叶块已齐（区间覆盖完整文件）后，由 `ingest_chunks` 中按序保存的已验证叶哈希计算外层 `content_hash` 并与 `expected_hash` 比对（不重新回读整个暂存文件），再 `sync_all` 并置 `state = 1`。哈希或尺寸不符的暂存文件被清理。
+  其中 `local_client_id` 是本机 `client_index.sqlite3` 持久化的 UUID（区分不同客户端安装，不随重连变化）。它**不包含随机数**：同客户端同路径同内容在进程重启后重新生成相同 `transfer_id`，可命中服务端保留的 `ingest_sessions` 与 `ingest_ranges` 只补传缺失区间；而不同客户端即使上传相同路径、相同内容也得到不同 `transfer_id`，不会共享暂存 `.part` 或互相清理对方会话。服务端另外按连接维护 `ingest_owners` 与 `conn_id` 注册表：只允许向当前连接 `PrepareUploads` 注册过的 `transfer_id` 写 `UploadChunk`；若旧格式 outbox 遗留的同名 `transfer_id` 被其他活跃连接持有，提交时保留其会话行（引用计数保护）；上传失败且无人共享时清理会话与 `.part` 避免带毒区间导致空重传死循环。服务端在启动时及每 1 小时清理超过 24 小时且无人持有的 `state=0` 孤儿 ingest 会话与孤立 `.part` 文件。
+- **落盘频率（按实际代码）**：`PrepareUploads` 批量创建/核对会话使用 `open_ingest_batch` 在**单个 SQLite 事务**中完成；数据面 `recv_upload_stream` 在当前连接缓存已打开的暂存文件句柄与 `expected_size`，用位置写 `write_at` 写块字节，计算叶哈希后在内存累积：单 tid 达到 **32 MiB** 或全部暂存 tid 合计达到 **128 MiB** 时通过 `record_ingest_leaf_batches_multi` **单事务批量写入所有 `ingest_chunks` 并用 `RangeSet` 内存合并区间后批量替换 `ingest_ranges` 与精确 `received_bytes`**；`FinishUploads` 前把所有剩余 pending 跨 tid 合并为一次单事务落库。全程保持“先写文件数据，后提交 SQLite 记录”的不变量。
+- `UploadChunk` 校验：非空、不超出声明 `expected_size`，落库批量接口统一校验 `offset` 为 1 MiB 整数倍、块 ≤ 1 MiB、非最后一个叶块满 1 MiB。
+- `FinishUploads` 先释放对应缓存文件句柄，再按最多 16 个一波并发在 `spawn_blocking` 线程中执行收尾：核对区间覆盖完整、设置 mtime 并 `sync_all`，优先用 `ingest_chunks` 已有叶哈希聚合计算 `content_hash`（缺叶清单时如跨路径克隆则直接顺序读暂存文件计算全部叶哈希）并与 `expected_hash` 比对，最后在单事务内把叶哈希缓存进 `file_blocks`（`INSERT OR IGNORE`）并置 `state=1`。哈希或尺寸不符且无人共享的暂存会话与 `.part` 会被清理。
 
 ## 7. 冲突与删除裁决（`hoping-sync-core::merge`）
 
@@ -180,7 +180,7 @@
 在不改变文件 `content_hash` 规范的前提下，上传准备阶段支持服务端本地块复用：
 
 - **`PrepareItem.block_hashes`（tag 6）**：客户端对 ≥ 4 MiB 的上传文件发送每个 1 MiB 叶的 32 字节 BLAKE3 哈希紧凑拼接（小文件该字段为空）。服务端校验叶数等于 `expected_leaves(size)` 且由叶列表算出的外层哈希等于 `content_hash` 后才使用。
-- **跨路径 / 跨客户端整文件秒传**：仅对 `received_bytes == 0` 的全新会话，若 `entries` 中已有同 `size` 且同 `content_hash` 的其他活文件（含本批前面刚落盘或同批已暂存校验的同哈希文件按实现可用基准），服务端从该基准文件**同一个打开的文件句柄**逐叶读取字节、在内存算 BLAKE3 并与期望叶哈希核对相等（`verified_copy_leaves`）后才写入稀疏暂存，再写入 `ingest_chunks` / `ingest_ranges`。客户端收到的 `missing_ranges` 为空，**网络传输 0 字节**即完成 `FinishUploads` 与原子落盘。非全新会话（含上次秒传预填后中断残留的会话，或多流辅助连接重复发来的 `PrepareUploads`）不再重复预填，直接返回该会话已有的 `missing_ranges` 续传/收尾。
+- **跨路径 / 跨客户端整文件秒传**：仅对 `received_bytes == 0` 的全新会话，若 `entries` 中已有同 `size` 且同 `content_hash` 的其他活文件，服务端通过 `clone_or_copy_file` 将基准文件克隆到暂存 `.part`：优先使用写时复制克隆（macOS `clonefile`、Linux `FICLONE` ioctl，零数据拷贝且 inode 独立，不使用硬链接以免 `set_times` 污染源文件 mtime），不支持 CoW 时回退 4 MiB 缓冲顺序复制并原子 `rename` 替换临时文件。随后只通过 `mark_ingest_full_range` 写入一行 `(0, expected_size)` 到 `ingest_ranges`（不写逐叶 `ingest_chunks`），在 `FinishUploads` 阶段对本地克隆文件顺序读盘算叶哈希与总摘要校验并回填 `file_blocks` 缓存。整个过程**网络传输 0 字节**；`PrepareUploads` 全程持有该 Space 的提交锁（在 `spawn_blocking` 线程内执行，不阻塞 Tokio async worker），保证克隆期间基准文件不被并发提交替换。非全新会话直接返回已有的 `missing_ranges` 续传/收尾。
 - **大文件固定叶块差分**：客户端发送了 `block_hashes` 且目标路径在服务端已有旧版本活文件时，服务端比较旧文件叶哈希与新文件 `block_hashes`（旧文件叶哈希缓存在 `file_blocks` 表，以基准 `content_hash` 为键；首次读取基准时校验其读前/读后 `size/mtime_ns` 不变且总哈希与索引一致；服务端启动时 `prune_file_blocks` 清理不再对应活文件的孤儿缓存），把相同下标的未变叶通过 `verified_copy_leaves` 从基准句柄读实际字节、验哈希后写入稀疏暂存，并只对全新会话调用 `prefill_ingest_leaves` 记录区间。客户端只收到变化叶的 `missing_ranges` 并仅上传这些字节。
   - 预填叶哈希来自服务端写暂存时实际验证过的内存字节，绝不直接采信客户端或缓存哈希；`FinishUploads` 再由 `ingest_chunks` 的已验证叶哈希算总哈希核对。
   - `prefill_ingest_leaves` 只允许写入 `received_bytes == 0`（尚无任何区间记录）的全新会话，防止覆盖已有续传进度。预填完成后未变区间已进入 `ingest_ranges`，若后续中断重连，缺失区间仍只含未上传的变化块。基准文件读取/校验异常或预填写入失败时在不写预填记录的前提下退回常规区间上传（返回当前缺失区间，不导致整批 `PrepareUploads` 失败）。
@@ -205,7 +205,7 @@
 以下能力在当前代码中**未实现**，不要误读前文中的预留常量或字段：
 
 1. 无 `.hoping-sync-versions` 历史版本归档：覆盖直接原子替换，只保留冲突副本和删除回收目录。
-2. 无自动垃圾回收：`tombstone_ttl_secs`（默认 30 天，`spaces` 表列）未被任何后台任务读取执行；墓碑行、`changes`、`processed_ops`、服务端/客户端 `.hoping-sync-trash` 持续增长，需手工维护。`file_blocks` 仅在服务端启动时清理孤儿缓存。
+2. 无墓碑/历史日志垃圾回收：`tombstone_ttl_secs`（默认 30 天，`spaces` 表列）未被墓碑清理任务读取执行；墓碑行、`changes`、`processed_ops`、服务端/客户端 `.hoping-sync-trash` 持续增长，需手工维护。`file_blocks` 在服务端启动时清理孤儿缓存并在每次上传完成时自动增量写入缓存（`INSERT OR IGNORE`）；超过 24 小时的孤儿 ingest 会话与孤立 `.part` 已有定期清理。
 3. 令牌 bundle 明文落盘（依赖文件权限 0600 保管）；无 mTLS 客户端证书；令牌吊销不主动踢掉已建立连接。
 4. 传输仅 TLS 1.3 over TCP，无 QUIC / 多路复用单连接多流；多流靠多条独立 TCP/TLS 连接。
 5. 差分是固定 1 MiB 偏移（非 FastCDC）；单个大文件上传/下载在一条连接内顺序传输（多流只按文件并行）。
