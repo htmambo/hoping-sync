@@ -7,7 +7,7 @@ use hoping_sync_core::rules::{
 };
 use hoping_sync_core::store::{
     ClientBatchCommit,
-    ClientChangeInput, CommitOutcome, EntryRecord, IngestReady, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf,
+    ClientChangeInput, CommitOutcome, EntryRecord, IngestReady, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf, RetentionStats,
     ServerStore, ServerStoreReader,
     KIND_DELETED, KIND_DIR, KIND_FILE,
 };
@@ -29,6 +29,20 @@ use tokio::task::JoinSet;
 
 pub const STAGE_DIR_NAME: &str = ".hoping-sync-stage-srv";
 const TRASH_DIR_NAME: &str = ".hoping-sync-trash";
+/// Retention for pruned change-log events and processed-operation records.
+/// 30 days; processed ops are what stops a reconnecting client from replaying an
+/// old operation, so this must stay far longer than any realistic offline time.
+const CHANGE_LOG_RETENTION_SECS: i64 = 30 * 86_400;
+/// Events / records removed per transaction while pruning, so a large backlog
+/// never holds the write lock for long.
+const PRUNE_BATCH: usize = 5_000;
+/// A client whose cursor is more than this many revisions behind gets a snapshot
+/// instead of a replay of the whole change log.
+const MAX_INCREMENTAL_SPAN: i64 = 50_000;
+/// Trash batches removed per retention pass and space. The pass holds the
+/// space's commit lock while deleting, so the work per pass is bounded; what is
+/// left over is picked up by the next hourly pass.
+const TRASH_PRUNE_BATCHES_PER_PASS: usize = 200;
 const SNAPSHOT_PAGE_SIZE: usize = 1_000;
 const ORPHAN_INGEST_AGE_SECS: i64 = 24 * 60 * 60;
 
@@ -69,7 +83,7 @@ impl ServerRuntime {
             reader,
             next_conn_id: AtomicU64::new(1),
             ingest_owners: Mutex::new(HashMap::new()),
-            advertised_caps: AtomicU64::new(CAP_ZSTD_SMALL),
+            advertised_caps: AtomicU64::new(CAP_ZSTD_SMALL | CAP_RANGE_DOWNLOAD),
         });
         runtime.recover_pending_batches(None)?;
         runtime.store().prune_file_blocks()?;
@@ -160,6 +174,84 @@ impl ServerRuntime {
     /// Removes stale `state=0` ingest sessions and abandoned `.part` files older
     /// than 24h that are not owned by any live connection. Crash-safe and
     /// concurrency-guarded by `space_lock` plus owner refcount checks.
+    /// Runs one retention pass over every space: prunes expired change-log events
+    /// and processed-operation records, and removes trash batches older than the
+    /// space's `tombstone_ttl_secs`. Each step is idempotent and crash-safe: the
+    /// database work is split into small transactions and the trash removal only
+    /// deletes files that are already unlinked from the live tree.
+    pub fn run_retention_pass(&self) -> Result<(), String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        let spaces = self.store().list_spaces()?;
+        for space in &spaces {
+            let keep_from = now - CHANGE_LOG_RETENTION_SECS;
+            // Drain in short transactions, releasing the write lock between batches.
+            // A space that fails (e.g. removed meanwhile) is logged and skipped so
+            // the other spaces are still pruned in this pass.
+            loop {
+                match self.store().prune_changes(space.id, keep_from, PRUNE_BATCH) {
+                    Ok(deleted) if deleted >= PRUNE_BATCH => continue,
+                    Ok(_) => break,
+                    Err(err) => {
+                        eprintln!("保留期清理失败（Space {}）：{err}", space.name);
+                        break;
+                    }
+                }
+            }
+        }
+        loop {
+            // Log and move on rather than aborting the pass: the trash stage below
+            // is independent and still needs to run this hour.
+            let deleted = match self.store().prune_processed_ops(now - CHANGE_LOG_RETENTION_SECS, PRUNE_BATCH) {
+                Ok(deleted) => deleted,
+                Err(err) => {
+                    eprintln!("保留期清理失败（已处理操作记录）：{err}");
+                    break;
+                }
+            };
+            if deleted < PRUNE_BATCH {
+                break;
+            }
+        }
+        for space in &spaces {
+            let root = match self.space_root_checked(space.id) {
+                Ok(root) => root,
+                Err(err) => {
+                    eprintln!("保留期清理跳过 Space {}：{err}", space.name);
+                    continue;
+                }
+            };
+            let ttl = space.tombstone_ttl_secs.max(0);
+            if ttl == 0 {
+                continue;
+            }
+            // Hold the space's commit lock while scanning and deleting, so a
+            // commit never moves a file into a batch that is being removed.
+            let lock = self.space_lock(space.id);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            // Errors from one space's trash must not stop the other spaces.
+            match prune_trash(&root, now - ttl, TRASH_PRUNE_BATCHES_PER_PASS) {
+                // Hit the per-pass bound: more expired batches remain for the next pass.
+                Ok(TRASH_PRUNE_BATCHES_PER_PASS) => eprintln!("回收目录仍有未清理完的过期批次，下一轮继续（{}）", space.name),
+                Ok(_) => {}
+                Err(err) => eprintln!("回收目录清理失败（{}）：{err}", space.name),
+            }
+        }
+        Ok(())
+    }
+
+    /// Change-log size and retention boundary of the first space, for tests and
+    /// diagnostics of the retention pass.
+    pub fn retention_stats(&self) -> Result<RetentionStats, String> {
+        self.store().retention_stats()
+    }
+
+    /// Test-only: backdates every change-log event by 90 days so the next
+    /// retention pass sees them as expired.
+    #[doc(hidden)]
+    pub fn age_all_changes_for_test(&self) -> Result<(), String> {
+        self.store().age_all_changes_for_test()
+    }
+
     pub fn sweep_orphan_ingest(&self) {
         let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
         let cutoff = now_secs - ORPHAN_INGEST_AGE_SECS;
@@ -518,6 +610,68 @@ fn apply_batch_fs(root: &Path, batch: &RecoveryBatch, space_id: i64, self_map: &
     Ok(())
 }
 
+/// Removes trash batch directories of `root` deleted before `cutoff`.
+///
+/// A batch is dated by ITS OWN directory mtime, which the server writes when it
+/// creates the directory to move deleted files in — i.e. the moment of the
+/// deletion. File mtimes inside are deliberately not used:
+/// - files moved into the trash keep the mtime of their content, so a file that
+///   was unchanged for months and deleted today must not count as months old;
+/// - that mtime comes from the client, and sync preserves it as is, so a file
+///   from a machine with a wrong clock can be dated years ahead. Letting it
+///   decide would keep such a batch forever.
+///
+/// A batch with no regular file is dated the same way. The caller holds the
+/// space's commit lock, and so do the commit and recovery paths that move files
+/// into the trash, so an empty batch cannot be a deletion in progress; it is
+/// what a crash between "create directory" and "move file" leaves behind.
+///
+/// Symbolic links are never followed: a link is skipped rather than used as a
+/// deletion target. At most `max_batches` expired batches are removed per call.
+fn prune_trash(root: &Path, cutoff: i64, max_batches: usize) -> Result<usize, String> {
+    let trash_root = root.join(TRASH_DIR_NAME);
+    let meta = match fs::symlink_metadata(&trash_root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.to_string()),
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("回收目录不是普通目录".into());
+    }
+    let mut stale: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&trash_root).map_err(|err| err.to_string())? {
+        let entry = entry.map_err(|err| err.to_string())?;
+        // symlink_metadata: a link in place of a batch directory is left alone.
+        let meta = fs::symlink_metadata(entry.path()).map_err(|err| err.to_string())?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let deleted_at = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64);
+        if deleted_at < cutoff {
+            stale.push(entry.path());
+            if stale.len() >= max_batches {
+                break;
+            }
+        }
+    }
+    let removed = stale.len();
+    for dir in stale {
+        // `dir` is `<trash_root>/<batch>`, built from a read_dir entry of the
+        // trash root, so it cannot escape the trash directory. remove_dir_all
+        // removes a symlink it meets without following it.
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("删除过期回收批次失败 {}：{err}", dir.display())),
+        }
+    }
+    Ok(removed)
+}
+
 pub async fn serve_tcp(runtime: Arc<ServerRuntime>, listener: TcpListener, mut shutdown: watch::Receiver<bool>) -> Result<SocketAddr, String> {
     let addr = listener.local_addr().map_err(|err| err.to_string())?;
     let acceptor = server_acceptor(&runtime.data_dir)?;
@@ -531,7 +685,12 @@ pub async fn serve_tcp(runtime: Arc<ServerRuntime>, listener: TcpListener, mut s
             tokio::select! {
                 _ = ticker.tick() => {
                     if let Some(rt) = weak_runtime.upgrade() {
-                        tokio::task::spawn_blocking(move || rt.sweep_orphan_ingest());
+                        tokio::task::spawn_blocking(move || {
+                            rt.sweep_orphan_ingest();
+                            if let Err(err) = rt.run_retention_pass() {
+                                eprintln!("保留期清理失败：{err}");
+                            }
+                        });
                     }
                 }
                 _ = maintenance_shutdown.changed() => break,
@@ -1481,11 +1640,15 @@ fn handle_client_batch_sync(
             });
         }
         let span = space_now.head_rev - batch.client_cursor;
-        let need_snapshot = batch.client_cursor > space_now.head_rev || batch.client_cursor < 0 || span > 50_000;
-        let events = if need_snapshot || space_now.head_rev <= batch.client_cursor {
+        // A cursor below the oldest retained event means the client missed pruned
+        // changes; only a snapshot can bring it back in step. The check is cheap
+        // (primary-key lookup) and only reports `true` once pruning has happened.
+        let missed_pruned = batch.client_cursor < store.min_change_rev(space_id)?;
+        let mut need_snapshot = batch.client_cursor > space_now.head_rev || batch.client_cursor < 0 || span > MAX_INCREMENTAL_SPAN || missed_pruned;
+        let mut events = if need_snapshot || space_now.head_rev <= batch.client_cursor {
             Vec::new()
         } else {
-            store.changes_since(space_id, batch.client_cursor, 50_001)?
+            store.changes_since(space_id, batch.client_cursor, MAX_INCREMENTAL_SPAN as usize + 1)?
                 .into_iter()
                 .map(|c| EventOp {
                     rev: c.rev,
@@ -1498,6 +1661,22 @@ fn handle_client_batch_sync(
                 })
                 .collect()
         };
+        // Invariant: `space_now` (the head), the boundary and the events must all
+        // be read while this one store guard is held. A head read outside the
+        // guard could be stale enough to make an up-to-date client look ahead of
+        // the server and force a snapshot on every round.
+        // The boundary, the head and the events were all read under this same
+        // store guard, so pruning cannot have interleaved. Re-check anyway: the
+        // guard is what makes this safe today, and this keeps it safe if the reads
+        // are ever restructured. More rows than the span allows means the head
+        // moved between the two reads, so the tail may have been cut off.
+        if !need_snapshot {
+            let boundary_now = store.min_change_rev(space_id)?;
+            need_snapshot = batch.client_cursor < boundary_now || events.len() as i64 > span.max(0);
+            if need_snapshot {
+                events = Vec::new();
+            }
+        }
         (ack_items, events, space_now.head_rev, need_snapshot, space_now.filter_version, space_now.filter_json)
     };
 
@@ -1515,37 +1694,194 @@ async fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: Downlo
     let mut sources = Vec::with_capacity(req.items.len());
     for item in &req.items {
         let path = checked_join(root, &item.path)?;
-        let file = File::open(&path).map_err(|err| format!("打开下载文件失败 {}：{err}", item.path))?;
-        let meta = file.metadata().map_err(|err| err.to_string())?;
+        // Validate with metadata only and open the handle inside the send loop:
+        // opening every file up front holds one FD per item for the whole batch.
+        let meta = fs::metadata(&path).map_err(|err| format!("打开下载文件失败 {}：{err}", item.path))?;
         if !meta.is_file() {
             return Err(format!("下载目标不是普通文件：{}", item.path));
         }
-        sources.push((item, file, meta));
+        let size = meta.len();
+        // offset = 0, length = 0 is the whole file (what pre-1.1 clients send).
+        let end = if item.length == 0 {
+            size
+        } else {
+            item.offset.checked_add(item.length).ok_or("下载范围偏移溢出")?
+        };
+        if item.offset != 0 && item.length == 0 {
+            return Err(format!("非整文件范围请求必须指定非零长度：{}", item.path));
+        }
+        if item.offset > size || end > size || end < item.offset {
+            return Err(format!("下载范围超出文件大小：{}", item.path));
+        }
+        sources.push((item, size, system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?), end));
     }
-    for (index, (item, mut file, meta)) in sources.into_iter().enumerate() {
+    for (index, (item, size, mtime_ns, end)) in sources.into_iter().enumerate() {
         let index = index as u32;
-        let mtime_ns = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);
+        let whole_file = item.offset == 0 && item.length == 0;
+        let mut file = File::open(checked_join(root, &item.path)?).map_err(|err| format!("打开下载文件失败 {}：{err}", item.path))?;
         send_msg_no_flush(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileStart(DownloadFileStart {
-            index, path: item.path.clone(), size: meta.len(), mtime_ns, content_hash: item.expected_hash.clone(),
+            index, path: item.path.clone(), size, mtime_ns, content_hash: item.expected_hash.clone(), offset: item.offset,
         })) }).await?;
-        let mut offset = 0u64;
+        if item.offset > 0 {
+            file.seek(SeekFrom::Start(item.offset)).map_err(|err| err.to_string())?;
+        }
+        let mut offset = item.offset;
         let mut buf = vec![0u8; LEAF_SIZE as usize];
-        loop {
-            let count = file.read(&mut buf).map_err(|err| err.to_string())?;
+        let mut range_hasher = (!whole_file).then(blake3::Hasher::new);
+        while offset < end {
+            let want = (end - offset).min(buf.len() as u64) as usize;
+            let count = file.read(&mut buf[..want]).map_err(|err| err.to_string())?;
             if count == 0 {
-                break;
+                return Err(format!("读取文件提前结束：{}", item.path));
+            }
+            if let Some(h) = &mut range_hasher {
+                h.update(&buf[..count]);
             }
             send_msg_no_flush(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk {
                 index, offset, data: buf[..count].to_vec(),
             })) }).await?;
             offset += count as u64;
         }
+        // Whole-file downloads keep the established content_hash so old clients are
+        // unaffected; a range download returns BLAKE3 of the range bytes it sent.
+        let done_hash = range_hasher.map_or_else(|| item.expected_hash.clone(), |h| h.finalize().as_bytes().to_vec());
         // DownloadFileEnd flushes the whole file's buffered frames to the wire.
         send_msg(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd {
-            index, content_hash: item.expected_hash.clone(),
+            index, content_hash: done_hash,
         })) }).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod trash_prune_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn set_times(path: &Path, secs: i64) {
+        let then = UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64);
+        let file = File::open(path).unwrap();
+        file.set_times(FileTimes::new().set_modified(then).set_accessed(then)).unwrap();
+    }
+
+    fn now_secs() -> i64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+    }
+
+    /// `<root>/.hoping-sync-trash/<batch>/<file>` holding `body`, the batch
+    /// directory dated `deleted_at` and the file dated `file_mtime` — the real
+    /// shape of a deletion, where the file keeps the mtime of its content.
+    fn trash_batch(root: &Path, batch: &str, file: &str, body: &[u8], deleted_at: i64, file_mtime: i64) -> PathBuf {
+        let dir = root.join(TRASH_DIR_NAME).join(batch);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file);
+        fs::write(&path, body).unwrap();
+        set_times(&path, file_mtime);
+        // Last on purpose: writing the file updates the directory's mtime.
+        set_times(&dir, deleted_at);
+        path
+    }
+
+    const DAY: i64 = 86_400;
+
+    #[test]
+    fn removes_a_batch_deleted_before_the_cutoff_and_keeps_a_recent_one() {
+        let root = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let old = trash_batch(root.path(), "b-old", "a.txt", b"old", now - 40 * DAY, now - 50 * DAY);
+        let recent = trash_batch(root.path(), "b-recent", "b.txt", b"recent", now - 2 * DAY, now - 3 * DAY);
+
+        prune_trash(root.path(), now - 30 * DAY, 1000).unwrap();
+        assert!(!old.exists(), "a batch deleted long ago is removed");
+        assert!(recent.exists(), "a recent deletion is kept");
+    }
+
+    #[test]
+    fn keeps_a_freshly_deleted_file_whose_content_is_old() {
+        // The case against using file mtimes: last edited months ago, deleted today.
+        let root = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let path = trash_batch(root.path(), "b-fresh", "old-content.txt", b"old", now, now - 400 * DAY);
+
+        prune_trash(root.path(), now - 30 * DAY, 1000).unwrap();
+        assert!(path.exists(), "a file deleted today must survive even if its content is 400 days old");
+    }
+
+    #[test]
+    fn a_future_file_timestamp_cannot_keep_a_batch_forever() {
+        // The case against letting client-controlled mtimes decide: the file is
+        // dated years ahead, but the deletion itself happened 60 days ago.
+        let root = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let path = trash_batch(root.path(), "b-future", "f.txt", b"x", now - 60 * DAY, now + 20 * 365 * DAY);
+
+        prune_trash(root.path(), now - 30 * DAY, 1000).unwrap();
+        assert!(!path.exists(), "a batch deleted 60 days ago must expire despite a future file mtime");
+    }
+
+    #[test]
+    fn removes_an_old_empty_batch_but_keeps_a_recent_one() {
+        // Left behind by a crash between "create directory" and "move file".
+        let root = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let old = root.path().join(TRASH_DIR_NAME).join("b-empty-old");
+        let recent = root.path().join(TRASH_DIR_NAME).join("b-empty-recent");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&recent).unwrap();
+        set_times(&old, now - 40 * DAY);
+        set_times(&recent, now - DAY);
+
+        prune_trash(root.path(), now - 30 * DAY, 1000).unwrap();
+        assert!(!old.exists(), "an old empty batch is removed");
+        assert!(recent.exists(), "a recent empty batch is kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_follows_symlinks_out_of_the_trash() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, b"must survive").unwrap();
+        let now = now_secs();
+
+        let trash = root.path().join(TRASH_DIR_NAME);
+        fs::create_dir_all(&trash).unwrap();
+        // A symlink where a batch directory is expected, pointing outside.
+        let link = trash.join("b-link");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        // A symlink inside a real, expired batch, pointing at a file outside.
+        let stale = trash_batch(root.path(), "b-real", "old.txt", b"old", now - 40 * DAY, now - 40 * DAY);
+        std::os::unix::fs::symlink(&victim, stale.parent().unwrap().join("escape.txt")).unwrap();
+        // Creating the link bumped the directory's mtime; date the deletion itself.
+        set_times(stale.parent().unwrap(), now - 40 * DAY);
+
+        prune_trash(root.path(), now - 30 * DAY, 1000).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"must survive", "the symlink target outside the trash must not be deleted");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "a symlinked batch dir is left alone");
+        assert!(!stale.exists(), "the expired real batch is still removed");
+    }
+
+    #[test]
+    fn removes_at_most_the_requested_number_of_batches_per_call() {
+        let root = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        for i in 0..7 {
+            trash_batch(root.path(), &format!("b-{i}"), "a.txt", b"old", now - 40 * DAY, now - 40 * DAY);
+        }
+        let left = || fs::read_dir(root.path().join(TRASH_DIR_NAME)).unwrap().count();
+        assert_eq!(prune_trash(root.path(), now - 30 * DAY, 3).unwrap(), 3);
+        assert_eq!(left(), 4);
+        assert_eq!(prune_trash(root.path(), now - 30 * DAY, 3).unwrap(), 3);
+        assert_eq!(prune_trash(root.path(), now - 30 * DAY, 3).unwrap(), 1, "the remainder goes in a later call");
+        assert_eq!(left(), 0);
+    }
+
+    #[test]
+    fn missing_trash_directory_is_not_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(prune_trash(root.path(), 0, 1000).is_ok());
+    }
 }
 
 #[cfg(test)]

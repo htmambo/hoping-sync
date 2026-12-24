@@ -26,7 +26,7 @@
 - 协议版本为 `PROTOCOL_MAJOR = 1`、`PROTOCOL_MINOR = 1`，与 Cargo 包版本（`0.7.0`）解耦。
 - 客户端在 `Hello` 中发送 `min_major`、`max_major`、`max_minor`、`capabilities` 以及期望的 `space_name`、`last_server_rev`、`filter_version`、`device_name`、`client_id`、`auth_token`。服务端回 `Welcome { major, minor, space_id, head_rev, filter_version, max_frame, capabilities, root_identity, filter_json, client_id }`。
 - 版本区间协商取双方主版本交集的最高 `major`（低于任一方 `min_major` 则拒绝，报 `VersionIncompatible`），次版本取 `min(client.max_minor, server.max_minor)`。
-- 能力位常量定义在 `crates/proto`：`CAP_QUIC = 1<<0`、`CAP_ZSTD_SMALL = 1<<1`、`CAP_FASTCDC = 1<<2`、`CAP_CAS = 1<<3`。**自协议 1.1 起双方在握手中实际发送 `CAP_ZSTD_SMALL`**（客户端 `Hello.capabilities` 与服务端 `Welcome.capabilities` 均置该位）；其余三位仍为 `0`，仅作预留。客户端只有在 `Welcome.capabilities` 含 `CAP_ZSTD_SMALL` 时才走小文件打包通道，否则回退到逐文件 `UploadChunk`，因此新客户端可直连旧服务端。同一 `protocol_major` 内新增字段应使用新 tag 的默认值/可选字段保持向后解码。
+- 能力位常量定义在 `crates/proto`：`CAP_QUIC = 1<<0`、`CAP_ZSTD_SMALL = 1<<1`、`CAP_FASTCDC = 1<<2`、`CAP_CAS = 1<<3`、范围下载 `CAP_RANGE_DOWNLOAD = 1<<4`。**自协议 1.1 起双方在握手中实际发送 `CAP_ZSTD_SMALL` 与 `CAP_RANGE_DOWNLOAD`**（客户端 `Hello.capabilities` 与服务端 `Welcome.capabilities` 均置这两位）；`CAP_QUIC`、`CAP_FASTCDC`、`CAP_CAS` 仍为 `0`，仅作预留。客户端只有在 `Welcome.capabilities` 含 `CAP_ZSTD_SMALL` 时才走小文件打包通道，否则回退到逐文件 `UploadChunk`；只有在 `Welcome.capabilities` 含 `CAP_RANGE_DOWNLOAD` 时才走按范围并行下载与断点续传，否则回退到整文件下载。因此新客户端可直连旧服务端。同一 `protocol_major` 内新增字段应使用新 tag 的默认值/可选字段保持向后解码。客户端只有在 `Welcome.capabilities` 含 `CAP_ZSTD_SMALL` 时才走小文件打包通道，否则回退到逐文件 `UploadChunk`，因此新客户端可直连旧服务端。同一 `protocol_major` 内新增字段应使用新 tag 的默认值/可选字段保持向后解码。
 - 握手鉴权失败（令牌错误、Space 不存在、客户端已吊销等）通过拒绝握手返回错误，不进入后续帧状态机。
 
 ## 3. 字节流帧格式（`crates/proto/src/frame.rs`、`crates/net`）
@@ -149,7 +149,11 @@
    - `commit_planned` 单事务更新 `entries`（路径 `entry_rev` CAS）、写 `changes` 与 `processed_ops`、推进 `head_rev`；
    - 清理已消费 `ingest` 会话与 `pending_ops` 日志，释放锁并触发 `commit_signal` 唤醒长轮询；
    - 回 `ClientBatchResult { ack, events, head_rev, need_snapshot, filter_version, filter_json }`。
-5. 需要下载的事件文件通过 `DownloadFiles`（非空列表）拉取：服务端预检路径安全与普通文件属性后按顺序回 `DownloadFileStart` → `DownloadChunk*` → `DownloadFileEnd`。客户端多流下载按文件大小 LPT 分组到多条独立 TLS 连接并发拉取（分组按文件独占），写本机 `.hoping-sync-stage/dl-<pid>-<序号>-<index>.part` 临时文件并流式算 BLAKE3，核对 `size` 和 `content_hash` 后设置 mtime 并 `rename` 到目标路径（本地父目录并发创建做了 `AlreadyExists` 容错）。全部所需下载与 ack 对齐处理成功后才在一个本地 SQLite 事务中提交 `base_entries` / `local_entries` 并推进 `last_server_rev`；失败不推进游标，下轮按事件与哈希幂等重放。
+5. 需要下载的事件文件通过 `DownloadFiles`（非空列表）拉取：服务端预检路径安全与普通文件属性（校验阶段只用 `metadata` 不长期持有文件句柄，发送循环内再逐个 `File::open`）后按顺序回 `DownloadFileStart` → `DownloadChunk*` → `DownloadFileEnd`。
+   - **字段与范围语义**：`DownloadItem { path, expected_hash, mtime_ns, offset (tag 4), length (tag 5) }`、`DownloadFileStart { ..., offset (tag 6) }`。`offset = 0, length = 0` 表示整文件（旧客户端默认值，行为完全不变），服务端要求 `offset <= size` 且 `end = (length == 0 ? size : offset + length)` 满足 `end <= size` 且无 `u64` 溢出；非零 `offset` 搭配 `length == 0` 会被服务端拒绝（只有 `offset = 0, length = 0` 表示整文件）。`DownloadChunk.offset` 始终是文件内的绝对字节偏移。
+   - **`DownloadFileEnd.content_hash` 语义**：整文件请求（`offset == 0 && length == 0`）返回 `expected_hash`（协议内容哈希）；范围请求返回服务端**实际发送的范围字节**的普通 BLAKE3 摘要，客户端边收边算并核对。
+   - **客户端范围下载与断点续传（`CAP_RANGE_DOWNLOAD`）**：`session.server_caps` 含 `CAP_RANGE_DOWNLOAD` 时启用；否则回退到原有的按文件整文件下载路径。启用时 ≤ 32 MiB 的文件作为单范围下载到按 `(path, hash)` 命名的临时文件 `dl-one-<path_tag12>-<hash16>.part` 并用 `ContentHasher`（空文件核对空叶内容哈希）核对完整内容哈希，多连接 LPT 并行下载；失败轮保留已验证的小文件临时件供下一轮复核哈希后复用；> 32 MiB 的文件按 32 MiB 切分（`DL_RANGE_SIZE`，1 MiB 叶整数倍），共用预分配暂存文件 `.hoping-sync-stage/dl-ranged-<path_tag12>-<hash16>.part`（键含路径哈希与版本哈希，避免同内容不同路径互相踩踏），多连接以加锁的 `seek + write` 位置写入，边下边增量计算 1 MiB 叶哈希（`leaf_hash`），每完成一个范围把该范围的叶哈希列表原子写入旁边的 `dl-ranged-*.part.ranges.json` 清单（`RangeManifest`，`io_lock` 串行化快照、`.tmp` 写入 `sync_all` 后原子 rename）。下轮续传时只信任清单中且磁盘字节重算叶哈希与记录一致的区间（不一致的从清单剔除并落盘，未记录的残缺区间整段重下）。
+   - **统一落盘与校验**：所有缺失范围按 LPT 分到 `transfer_streams`（1–8）条独立 TLS 连接并发拉取；某连接返回 `Err` 时该连接可能残留未读块帧，调用方直接判定本轮失败并断开 session（下轮重连），绝不复用该帧流。每个文件的全部范围叶哈希在内存中按顺序拼成完整叶列表，用 `content_hash_from_leaves` 核对 `task.hash`，不重读磁盘也不做拼装复制；不符则删除该暂存文件与清单防止坏缓存死循环。**本轮所有任务全部验证通过之前，不把任何文件移入同步根目录**（小文件临时 `.part` 删除，大文件暂存与清单保留供下轮续传）；全部通过后才统一设置 mtime 并 `rename` 到目标路径、删除清单。全部所需下载与 ack 对齐处理成功后才在一个本地 SQLite 事务中提交 `base_entries` / `local_entries` 并推进 `last_server_rev`；失败不推进游标，下轮按事件与哈希幂等重放；7 天未动的无主 `dl-ranged-*` / `dl-one-*` 暂存文件会被自动清扫。全部所需下载与 ack 对齐处理成功后才在一个本地 SQLite 事务中提交 `base_entries` / `local_entries` 并推进 `last_server_rev`；失败不推进游标，下轮按事件与哈希幂等重放；7 天未动的无主 `dl-ranged-*` / `dl-one-*` 暂存文件会被自动清扫。
 
 ### 9.3 常驻循环 `run_loop` 与空长轮询（最终语义）
 
@@ -189,6 +193,7 @@
 - **复用指标**：`SyncReport.reused_bytes` 累加 `skip_upload` 免传整文件字节与差分免传未变叶字节（`size - needed`）。桌面卡片摘要格式为 `上传 {} · 下载 {} · 删除保护/回收 {} · 冲突 {} · 实际上传 {} · 下载字节 {} · 版本 {}`，当 `reused_bytes > 0` 时末尾追加 ` · 本地复用省传 {} 字节`。
 - **多流分组原则**：客户端 `transfer_streams` 默认 4、钳制 1–8；下载按文件大小、上传按“剩余字节 + 每文件 1 MiB 固定开销当量”做 LPT 均衡分组（小文件的耗时主要来自每文件固定开销而非字节数，只按字节分组会让小文件多的一条连接成为最慢的流）、**按文件独占**分配到某一条连接（单个大文件不跨流并行分片），避免多个连接对同一 `transfer_id` 并发 `FinishUploads` 的竞态。
 - **单批规模**：`MAX_BATCH_OPS`（2000，定义在 `crates/proto`）是服务端接受的单个 `ClientBatch` 操作数上限，客户端每轮从 outbox 取出的操作数与之相同，因此一批文件不超过 2000 个时可以在一轮内完成提交。
+- **变更日志保留与游标保护**：每个空间记录 `min_change_rev`，即变更日志中仍保留的最早版本号（初始为 0，表示日志完整）。服务端每小时执行一次保留期清理：先找出创建时间不早于 30 天的最早版本号，只删除它之前的事件，因此删除的总是日志开头的连续一段，保留下来的事件不会出现空洞；每次最多删除 5000 条、每批一个事务，并在同一事务内把 `min_change_rev` 推进到剩余最早事件的版本号；该值不会超过当前 `head_rev`。客户端发来的 `client_cursor` 小于 `min_change_rev` 时，服务端返回 `need_snapshot = true`，客户端通过快照重新对齐，因此不会漏掉已裁剪的变更。已处理操作记录同样保留 30 天后分批删除。回收目录 `.hoping-sync-trash` 以批次为单位清理：批次目录自身的修改时间（即服务端创建它执行删除的时刻）早于 `tombstone_ttl_secs`（默认 30 天，为 0 时不清理）时，该批次被删除。不使用其中文件的修改时间——文件移入时保留内容原来的修改时间，且时间来自客户端，可能不代表删除时刻。清理持有该空间的提交锁（提交与恢复走同一把锁，不会与正在进行的删除冲突），每轮每个空间最多删除 200 个批次，超出部分留到下一轮；不跟随符号链接。
 
 ## 11. 桌面集成、日志与托盘
 

@@ -17,7 +17,7 @@ use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -728,7 +728,7 @@ fn open_stream_hello(cfg: &ClientEngineConfig, client_id: String, rt: &Handle) -
         space_name: cfg.space_name.clone(),
         last_server_rev: 0,
         filter_version: 0,
-        capabilities: CAP_ZSTD_SMALL,
+        capabilities: CAP_ZSTD_SMALL | CAP_RANGE_DOWNLOAD,
         auth_token: cfg.auth_token.clone(),
     };
     rt.block_on(framed.send(&ClientEnvelope { payload: Some(ClientPayload::Hello(hello)) })).map_err(|err| err.to_string())?;
@@ -1222,44 +1222,767 @@ fn download_multi(
     root: &Path,
     tasks: Vec<DownloadTask>,
     rt: &Handle,
+    server_caps: u64,
 ) -> Result<(u64, usize), String> {
     if tasks.is_empty() {
         return Ok((0, 0));
     }
-    if tasks.len() < 2 || cfg.transfer_streams <= 1 {
-        let n = tasks.len();
-        let bytes = download_files(session_framed, root, &tasks, rt)?;
-        return Ok((bytes, n));
-    }
-    let weights: Vec<u64> = tasks.iter().map(|t| t.size.max(1)).collect();
-    let groups = lpt_partition(&tasks, &weights, cfg.transfer_streams.clamp(1, 8));
-    if groups.len() <= 1 {
-        let n = tasks.len();
-        let bytes = download_files(session_framed, root, &tasks, rt)?;
-        return Ok((bytes, n));
-    }
-    let (first_group, rest_groups) = groups.split_first().unwrap();
-    std::thread::scope(|scope| -> Result<(u64, usize), String> {
-        let mut handles = Vec::new();
-        for g in rest_groups {
-            handles.push(scope.spawn(move || -> Result<(u64, usize), String> {
-                let mut helper = open_stream_hello(cfg, format!("multi-dl-{}", std::process::id()), rt)?.0;
-                let n = g.len();
-                let bytes = download_files(&mut helper, root, g, rt)?;
-                Ok((bytes, n))
-            }));
+    if server_caps & CAP_RANGE_DOWNLOAD == 0 {
+        // Legacy server: whole-file download, one file per stream, no resume.
+        if tasks.len() < 2 || cfg.transfer_streams <= 1 {
+            let n = tasks.len();
+            let bytes = download_files(session_framed, root, &tasks, rt)?;
+            return Ok((bytes, n));
         }
-        let (mut total_bytes, mut total_n) = {
-            let b = download_files(session_framed, root, first_group, rt)?;
-            (b, first_group.len())
+        let weights: Vec<u64> = tasks.iter().map(|t| t.size.max(1)).collect();
+        let groups = lpt_partition(&tasks, &weights, cfg.transfer_streams.clamp(1, 8));
+        if groups.len() <= 1 {
+            let n = tasks.len();
+            let bytes = download_files(session_framed, root, &tasks, rt)?;
+            return Ok((bytes, n));
+        }
+        let (first_group, rest_groups) = groups.split_first().unwrap();
+        return std::thread::scope(|scope| -> Result<(u64, usize), String> {
+            let mut handles = Vec::new();
+            for g in rest_groups {
+                handles.push(scope.spawn(move || -> Result<(u64, usize), String> {
+                    let mut helper = open_stream_hello(cfg, next_helper_client_id(), rt)?.0;
+                    let n = g.len();
+                    let bytes = download_files(&mut helper, root, g, rt)?;
+                    Ok((bytes, n))
+                }));
+            }
+            let (mut total_bytes, mut total_n) = {
+                let b = download_files(session_framed, root, first_group, rt)?;
+                (b, first_group.len())
+            };
+            for h in handles {
+                let (b, n) = h.join().map_err(|_| "并行下载线程异常".to_string())??;
+                total_bytes += b;
+                total_n += n;
+            }
+            Ok((total_bytes, total_n))
+        });
+    }
+    download_ranges_multi(session_framed, cfg, root, &tasks, rt)
+}
+
+/// Range size for downloads (multiple of LEAF_SIZE, so range leaf hashes compose).
+const DL_RANGE_SIZE: u64 = 32 * 1024 * 1024;
+
+type StageShared = (Arc<File>, Arc<Mutex<()>>, Arc<RangeManifest>);
+
+#[derive(Clone, Debug)]
+struct RangeWork {
+    task_index: usize,
+    start: u64,
+    end: u64,
+}
+
+/// Persisted per-range leaf hashes of an in-progress multi-range download, so a
+/// later attempt can tell which byte ranges of the staged file are already good
+/// without downloading them again. Stored next to the staged file and updated
+/// atomically after every finished range, so a process kill never corrupts it.
+struct RangeManifest {
+    path: PathBuf,
+    entries: std::sync::Mutex<BTreeMap<(u64, u64), Vec<Digest>>>,
+    io_lock: std::sync::Mutex<()>,
+}
+
+impl RangeManifest {
+    fn load(stage_path: &Path) -> Result<Self, String> {
+        let path = PathBuf::from(format!("{}.ranges.json", stage_path.display()));
+        let mut entries = BTreeMap::new();
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(saved) = serde_json::from_str::<BTreeMap<String, Vec<String>>>(&text) {
+                for (k, leaves_hex) in saved {
+                    if let Some((s, e)) = parse_range_key(&k) {
+                        let leaves: Option<Vec<Digest>> = leaves_hex.iter().map(|h| digest_from_hex(h).ok()).collect();
+                        if let Some(leaves) = leaves {
+                            entries.insert((s, e), leaves);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self { path, entries: std::sync::Mutex::new(entries), io_lock: std::sync::Mutex::new(()) })
+    }
+
+    fn get(&self, start: u64, end: u64) -> Option<Vec<Digest>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(&(start, end)).cloned()
+    }
+
+    fn insert(&self, start: u64, end: u64, leaves: Vec<Digest>) -> Result<(), String> {
+        // Hold io_lock across snapshot + write so a slower writer cannot rename
+        // an older snapshot over a newer one from another connection.
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let json = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert((start, end), leaves);
+            self.snapshot_json(&guard)?
         };
-        for h in handles {
-            let (b, n) = h.join().map_err(|_| "并行下载线程异常".to_string())??;
-            total_bytes += b;
-            total_n += n;
+        self.write_atomic_inner(&json)
+    }
+
+    fn snapshot_json(&self, entries: &BTreeMap<(u64, u64), Vec<Digest>>) -> Result<String, String> {
+        let snapshot: BTreeMap<String, Vec<String>> = entries
+            .iter()
+            .map(|((s, e), ls)| (format!("{s}-{e}"), ls.iter().map(|d| hex_digest(d)).collect::<Vec<_>>()))
+            .collect();
+        serde_json::to_string(&snapshot).map_err(|err| err.to_string())
+    }
+
+    fn write_atomic(&self, json: &str) -> Result<(), String> {
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.write_atomic_inner(json)
+    }
+
+    fn write_atomic_inner(&self, json: &str) -> Result<(), String> {
+        let tmp = self.path.with_extension("tmp");
+        {
+            let mut f = File::create(&tmp).map_err(|err| err.to_string())?;
+            f.write_all(json.as_bytes()).map_err(|err| err.to_string())?;
+            f.sync_all().map_err(|err| err.to_string())?;
         }
-        Ok((total_bytes, total_n))
-    })
+        fs::rename(&tmp, &self.path).map_err(|err| err.to_string())
+    }
+
+    fn remove_file(&self) {
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(self.path.with_extension("tmp"));
+    }
+}
+
+fn parse_range_key(key: &str) -> Option<(u64, u64)> {
+    let (s, e) = key.split_once('-')?;
+    Some((s.parse().ok()?, e.parse().ok()?))
+}
+
+static HELPER_STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_helper_client_id() -> String {
+    format!("multi-dl-{}-{}", std::process::id(), HELPER_STREAM_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Deterministic per (path, version) temp file for a small/medium single-range
+/// download, so an already-verified temp survives a failed round and is reused.
+fn small_stage_file(stage_dir: &Path, path: &str, hash: &Digest) -> PathBuf {
+    let path_tag = hex_digest(blake3::hash(path.as_bytes()).as_bytes());
+    stage_dir.join(format!("dl-one-{}-{}.part", &path_tag[..12], hex_digest(&hash[..16])))
+}
+
+/// Verifies a small staged file's full protocol content hash without trusting its name.
+fn small_file_matches_hash(path: &Path, size: u64, expected: &Digest) -> bool {
+    let Ok(f) = File::open(path) else { return false };
+    if f.metadata().map(|m| m.len()).unwrap_or(u64::MAX) != size {
+        return false;
+    }
+    if size == 0 {
+        return content_hash_from_leaves(0, &[leaf_hash(&[])]).map(|h| h == *expected).unwrap_or(false);
+    }
+    let mut reader = f;
+    let mut hasher = ContentHasher::new(size);
+    let mut buf = vec![0u8; LEAF_SIZE as usize];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => if hasher.update(&buf[..n]).is_err() { return false },
+            Err(_) => return false,
+        }
+    }
+    hasher.finalize().map(|h| h == *expected).unwrap_or(false)
+}
+
+/// Removes download leftovers (orphan staged ranges/manifests or unreferenced
+/// small temp files) that are no longer referenced and have not been touched for
+/// 7 days. Never fails the download: best-effort housekeeping only.
+fn sweep_stale_download_staging(stage_dir: &Path, keep: &std::collections::HashSet<PathBuf>) {
+    const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+    let Ok(entries) = fs::read_dir(stage_dir) else { return };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.contains(&path) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("dl-ranged-") || name.starts_with("dl-one-")) {
+            continue;
+        }
+        let fresh = entry.metadata().ok().and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() < MAX_AGE_SECS)
+            .unwrap_or(true);
+        if !fresh {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn ensure_stage_dir(root: &Path) -> Result<PathBuf, String> {
+    let stage_dir = root.join(LOCAL_STAGE_DIR);
+    if let Ok(meta) = fs::symlink_metadata(&stage_dir) {
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err("本机暂存目录异常".into());
+        }
+    } else {
+        fs::create_dir(&stage_dir).map_err(|err| err.to_string())?;
+    }
+    Ok(stage_dir)
+}
+
+/// Name of the single staged file for (path, version) of a multi-range download.
+fn ranged_stage_file(stage_dir: &Path, path: &str, hash: &Digest) -> PathBuf {
+    let path_tag = hex_digest(blake3::hash(path.as_bytes()).as_bytes());
+    stage_dir.join(format!("dl-ranged-{}-{}.part", &path_tag[..12], hex_digest(&hash[..16])))
+}
+
+/// Portable positional write: the file cursor is shared across connections, so
+/// seek+write pairs must not interleave.
+fn write_range_at(file: &File, seek_lock: &Mutex<()>, offset: u64, mut data: &[u8]) -> Result<(), String> {
+    let _guard = seek_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = file;
+    f.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
+    while !data.is_empty() {
+        let n = f.write(data).map_err(|err| err.to_string())?;
+        if n == 0 {
+            return Err("写入下载暂存返回 0 字节".into());
+        }
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+/// Reads `[start, end)` from `path` and computes its leaf hashes. Used when
+/// validating cached ranges of a resumed download.
+fn read_range_leaves(path: &Path, start: u64, end: u64) -> Result<Vec<Digest>, String> {
+    let mut file = File::open(path).map_err(|err| err.to_string())?;
+    file.seek(SeekFrom::Start(start)).map_err(|err| err.to_string())?;
+    let mut left = end - start;
+    let mut buf = Vec::with_capacity(LEAF_SIZE as usize);
+    let mut leaves = Vec::new();
+    while left > 0 {
+        let want = left.min(LEAF_SIZE) as usize;
+        buf.clear();
+        buf.resize(want, 0);
+        file.read_exact(&mut buf).map_err(|err| err.to_string())?;
+        leaves.push(leaf_hash(&buf));
+        left -= want as u64;
+    }
+    Ok(leaves)
+}
+
+/// Streams one `[start, end)` range from `server` over `framed`, calling
+/// `sink(offset, bytes)` for each chunk. Verifies the range header (path version,
+/// offset, file size, expected hash) and contiguity/length of chunks, and checks
+/// that the BLAKE3 of the range matches what the server reports. Returns the
+/// network bytes received.
+fn recv_range_from_server(
+    framed: &mut TlsFramed,
+    task: &DownloadTask,
+    start: u64,
+    end: u64,
+    rt: &Handle,
+    mut sink: impl FnMut(u64, &[u8]) -> Result<(), String>,
+) -> Result<u64, String> {
+    let len = end - start;
+    send_req(framed, ClientPayload::DownloadFiles(DownloadFilesRequest {
+        items: vec![DownloadItem {
+            path: task.path.clone(),
+            expected_hash: task.hash.to_vec(),
+            mtime_ns: task.mtime_ns,
+            offset: start,
+            length: len,
+        }],
+    }), rt)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut received = 0u64;
+    match recv_res(framed, rt)? {
+        ServerPayload::DownloadFileStart(s) if s.index == 0 => {
+            if s.offset != start || s.size != task.size || s.content_hash != task.hash.to_vec() {
+                return Err(format!("下载范围头与请求不符：{}（文件可能在下载前被修改）", task.path));
+            }
+        }
+        _ => return Err("下载流缺少范围头".into()),
+    }
+    loop {
+        match recv_res(framed, rt)? {
+            ServerPayload::DownloadChunk(c) if c.index == 0 => {
+                if c.offset != start + received || c.data.is_empty() || received + c.data.len() as u64 > len {
+                    return Err("下载块偏移或长度超出请求范围".into());
+                }
+                hasher.update(&c.data);
+                sink(start + received, &c.data)?;
+                received += c.data.len() as u64;
+            }
+            ServerPayload::DownloadFileEnd(end_msg) if end_msg.index == 0 => {
+                // Whole-file requests (length 0, i.e. an empty file) report the
+                // protocol content hash, checked by the caller instead.
+                if len > 0 {
+                    let local: [u8; 32] = hasher.finalize().into();
+                    if end_msg.content_hash != local.to_vec() {
+                        return Err("下载范围摘要与服务端不符".into());
+                    }
+                }
+                break;
+            }
+            _ => return Err("下载范围消息顺序异常".into()),
+        }
+    }
+    if received != len {
+        return Err(format!("下载范围字节数不完整：收到 {received}，应为 {len}"));
+    }
+    Ok(received)
+}
+
+/// Downloads the assigned ranges of multi-range files into their shared staged
+/// file using positional writes, computing each range's leaf hashes on the fly
+/// and persisting them in the manifest. Stops at the first connection error and
+/// returns the ranges completed so far (already recorded in the manifest).
+fn download_ranges_on_conn(
+    framed: &mut TlsFramed,
+    tasks: &[DownloadTask],
+    work: &[RangeWork],
+    staged_files: &HashMap<usize, StageShared>,
+    rt: &Handle,
+) -> Result<u64, String> {
+    // Invariant: when this returns Err, the caller must NOT reuse `framed` (some
+    // DownloadChunk frames of the failed range may still be unread). Both callers
+    // fail the whole sync round on any error, which drops the session and reconnects.
+    let mut net_bytes = 0u64;
+    for w in work {
+        let task = &tasks[w.task_index];
+        let (file, seek_lock, manifest) = staged_files.get(&w.task_index).ok_or("缺少范围暂存文件")?;
+        if manifest.get(w.start, w.end).is_some() {
+            continue;
+        }
+        // Hash leaves incrementally while writing chunks at their offsets, so a
+        // range never sits in memory and is never read back from disk.
+        let mut leaf_buf: Vec<u8> = Vec::with_capacity(LEAF_SIZE as usize);
+        let mut leaves: Vec<Digest> = Vec::new();
+        let got = recv_range_from_server(framed, task, w.start, w.end, rt, |off, data| {
+            write_range_at(file, seek_lock, off, data)?;
+            leaf_buf.extend_from_slice(data);
+            while leaf_buf.len() >= LEAF_SIZE as usize {
+                let rest = leaf_buf.split_off(LEAF_SIZE as usize);
+                leaves.push(leaf_hash(&leaf_buf));
+                leaf_buf = rest;
+            }
+            Ok(())
+        })?;
+        if !leaf_buf.is_empty() {
+            leaves.push(leaf_hash(&leaf_buf));
+        }
+        manifest.insert(w.start, w.end, leaves)?;
+        net_bytes += got;
+    }
+    Ok(net_bytes)
+}
+
+/// Places a completed (fully verified) staged file into `target`.
+fn place_staged_file(full_path: &Path, target: &Path, mtime_ns: i64, already_synced: bool) -> Result<(), String> {
+    if !already_synced {
+        let f = OpenOptions::new().write(true).open(full_path).map_err(|err| err.to_string())?;
+        f.sync_all().map_err(|err| err.to_string())?;
+    }
+    set_mtime(full_path, mtime_ns)?;
+    #[cfg(not(unix))]
+    if target.exists() {
+        fs::remove_file(target).map_err(|err| err.to_string())?;
+    }
+    fs::rename(full_path, target).map_err(|err| format!("本地原子落盘失败 {}：{err}", target.display()))
+}
+
+fn verify_target_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let target = ensure_parent_dirs(root, rel)?;
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(format!("下载目标被目录或链接占用：{rel}"));
+        }
+    }
+    Ok(target)
+}
+
+/// Multi-range download with resume. Small files (<= DL_RANGE_SIZE, one range)
+/// stream into private temp files and are verified by their full content hash.
+/// Larger files are preallocated once per (path, version), filled by parallel
+/// connections writing at their offsets, and tracked by a leaf-hash manifest so
+/// later attempts only fetch ranges that are not already complete on disk.
+///
+/// Nothing is moved into the sync root unless EVERY task in this call succeeded;
+/// partial progress stays in the stage directory for the next attempt, keeping
+/// base/local bookkeeping in step with what was placed.
+fn download_ranges_multi(
+    session_framed: &mut TlsFramed,
+    cfg: &ClientEngineConfig,
+    root: &Path,
+    tasks: &[DownloadTask],
+    rt: &Handle,
+) -> Result<(u64, usize), String> {
+    let stage_dir = ensure_stage_dir(root)?;
+    let mut net_bytes = 0u64;
+    let mut failures: Vec<String> = Vec::new();
+    let mut main_ok = true;
+
+    // 1. Small/medium files (one range <= DL_RANGE_SIZE): deterministic temp per
+    //    (path, hash). Already-verified temps from earlier failed rounds are
+    //    reused after a full hash check; new ones are verified before joining
+    //    ready_small. LPT-distributed across streams.
+    let mut ready_small: Vec<(usize, PathBuf)> = Vec::new();
+    let mut small_todo: Vec<usize> = Vec::new();
+    let mut keep_stage: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for (task_index, task) in tasks.iter().enumerate() {
+        if task.size > DL_RANGE_SIZE {
+            continue;
+        }
+        let tmp = small_stage_file(&stage_dir, &task.path, &task.hash);
+        keep_stage.insert(tmp.clone());
+        if small_file_matches_hash(&tmp, task.size, &task.hash) {
+            ready_small.push((task_index, tmp));
+        } else {
+            small_todo.push(task_index);
+        }
+    }
+    if !small_todo.is_empty() {
+        let weights: Vec<u64> = small_todo.iter().map(|&i| tasks[i].size.max(1)).collect();
+        let groups = lpt_partition(&small_todo, &weights, cfg.transfer_streams.clamp(1, 8));
+        if groups.len() <= 1 {
+            for i in small_todo {
+                match download_small_file_to_temp(session_framed, &stage_dir, &tasks[i], rt) {
+                    Ok((b, tmp)) => {
+                        net_bytes += b;
+                        ready_small.push((i, tmp));
+                    }
+                    Err(err) => {
+                        failures.push(err);
+                        main_ok = false;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let (first_group, rest_groups) = groups.split_first().unwrap();
+                        let (sb, sr, se, main_ok_local) = std::thread::scope(|scope| -> (u64, Vec<(usize, PathBuf)>, Vec<String>, bool) {
+                let mut handles = Vec::new();
+                for g in rest_groups {
+                    let stage_dir = &stage_dir;
+                    handles.push(scope.spawn(move || -> (u64, Vec<(usize, PathBuf)>, Vec<String>) {
+                        let mut acc = (0u64, Vec::new(), Vec::new());
+                        match open_stream_hello(cfg, next_helper_client_id(), rt) {
+                            Ok((mut helper, _)) => {
+                                for &i in g {
+                                    match download_small_file_to_temp(&mut helper, stage_dir, &tasks[i], rt) {
+                                        Ok((b, tmp)) => {
+                                            acc.0 += b;
+                                            acc.1.push((i, tmp));
+                                        }
+                                        Err(err) => {
+                                            acc.2.push(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => acc.2.push(err),
+                        }
+                        acc
+                    }));
+                }
+                let mut acc = (0u64, Vec::new(), Vec::new());
+                let mut main_ok_local = true;
+                for &i in first_group {
+                    match download_small_file_to_temp(session_framed, &stage_dir, &tasks[i], rt) {
+                        Ok((b, tmp)) => {
+                            acc.0 += b;
+                            acc.1.push((i, tmp));
+                        }
+                        Err(err) => {
+                            acc.2.push(err);
+                            main_ok_local = false;
+                            break;
+                        }
+                    }
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok((b, mut r, mut e)) => {
+                            acc.0 += b;
+                            acc.1.append(&mut r);
+                            acc.2.append(&mut e);
+                        }
+                        Err(_) => acc.2.push("并行下载线程异常".to_string()),
+                    }
+                }
+                (acc.0, acc.1, acc.2, main_ok_local)
+            });
+            net_bytes += sb;
+            ready_small.extend(sr);
+            main_ok &= main_ok_local;
+            failures.extend(se);
+        }
+    }
+
+    // 2. Large files: shared preallocated staged file + range manifest.
+    struct BigStage {
+        task_index: usize,
+        ranges: Vec<(u64, u64)>,
+        missing: Vec<RangeWork>,
+        manifest: Arc<RangeManifest>,
+        file: Arc<File>,
+        seek_lock: Arc<Mutex<()>>,
+    }
+
+    let mut big_stages: Vec<BigStage> = Vec::new();
+    for (task_index, task) in tasks.iter().enumerate() {
+        if task.size <= DL_RANGE_SIZE {
+            continue;
+        }
+        let stage_path = ranged_stage_file(&stage_dir, &task.path, &task.hash);
+        keep_stage.insert(stage_path.clone());
+        let manifest = Arc::new(RangeManifest::load(&stage_path)?);
+        keep_stage.insert(manifest.path.clone());
+        keep_stage.insert(manifest.path.with_extension("tmp"));
+        let file = Arc::new(
+            OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&stage_path).map_err(|err| err.to_string())?,
+        );
+        file.set_len(task.size).map_err(|err| err.to_string())?;
+
+        let mut ranges = Vec::new();
+        let mut start = 0u64;
+        while start < task.size {
+            let end = (start + DL_RANGE_SIZE).min(task.size);
+            ranges.push((start, end));
+            start = end;
+        }
+        // Only trust manifest entries on this file's exact range grid with the
+        // expected leaf count (a corrupt JSON could otherwise have end < start).
+        let grid: std::collections::HashSet<(u64, u64)> = ranges.iter().copied().collect();
+        let mut manifest_dirty = false;
+        {
+            let mut entries = manifest.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let before = entries.len();
+            entries.retain(|k, leaves| grid.contains(k) && leaves.len() as u64 == (k.1 - k.0).div_ceil(LEAF_SIZE));
+            manifest_dirty |= entries.len() != before;
+        }
+
+        // Keep only manifest entries whose bytes on disk hash to the recorded leaves.
+        let cached: Vec<(u64, u64, Vec<Digest>)> = {
+            let entries = manifest.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.iter().map(|((s, e), ls)| (*s, *e, ls.clone())).collect()
+        };
+        let mut invalid: Vec<(u64, u64)> = Vec::new();
+        for (s, e, leaves) in cached {
+            match read_range_leaves(&stage_path, s, e) {
+                Ok(actual) if actual == leaves => {}
+                _ => invalid.push((s, e)),
+            }
+        }
+        if !invalid.is_empty() {
+            let mut entries = manifest.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for k in invalid {
+                entries.remove(&k);
+            }
+            manifest_dirty = true;
+        }
+        if manifest_dirty {
+            let json = {
+                let entries = manifest.entries.lock().unwrap_or_else(|e| e.into_inner());
+                manifest.snapshot_json(&entries)?
+            };
+            manifest.write_atomic(&json)?;
+        }
+
+        let missing: Vec<RangeWork> = ranges
+            .iter()
+            .filter(|(s, e)| manifest.get(*s, *e).is_none())
+            .map(|(s, e)| RangeWork { task_index, start: *s, end: *e })
+            .collect();
+        big_stages.push(BigStage {
+            task_index,
+            ranges,
+            missing,
+            manifest,
+            file,
+            seek_lock: Arc::new(Mutex::new(())),
+        });
+    }
+
+    sweep_stale_download_staging(&stage_dir, &keep_stage);
+
+    // 3. Download missing ranges over up to `transfer_streams` connections.
+    //    Helper failures do not block other groups from making staged progress
+    //    (persisted in manifests for next round); a dirty main session is skipped.
+    let all_missing: Vec<RangeWork> = big_stages.iter().flat_map(|b| b.missing.clone()).collect();
+    if !all_missing.is_empty() {
+        let mut lookup: HashMap<usize, StageShared> = HashMap::new();
+        for b in &big_stages {
+            lookup.insert(b.task_index, (Arc::clone(&b.file), Arc::clone(&b.seek_lock), Arc::clone(&b.manifest)));
+        }
+        let lookup = Arc::new(lookup);
+        let weights: Vec<u64> = all_missing.iter().map(|w| w.end - w.start).collect();
+        let groups = lpt_partition(&all_missing, &weights, cfg.transfer_streams.clamp(1, 8));
+        if groups.len() <= 1 {
+            if main_ok {
+                match download_ranges_on_conn(session_framed, tasks, &all_missing, &lookup, rt) {
+                    Ok(b) => net_bytes += b,
+                    Err(e) => failures.push(e),
+                }
+            } else {
+                match open_stream_hello(cfg, next_helper_client_id(), rt) {
+                    Ok((mut helper, _)) => match download_ranges_on_conn(&mut helper, tasks, &all_missing, &lookup, rt) {
+                        Ok(b) => net_bytes += b,
+                        Err(e) => failures.push(e),
+                    },
+                    Err(e) => failures.push(e),
+                }
+            }
+        } else {
+            let (first_group, rest_groups) = groups.split_first().unwrap();
+            let (b, errs) = std::thread::scope(|scope| -> (u64, Vec<String>) {
+                let mut handles = Vec::new();
+                for g in rest_groups {
+                    let lookup = Arc::clone(&lookup);
+                    handles.push(scope.spawn(move || {
+                        match open_stream_hello(cfg, next_helper_client_id(), rt) {
+                            Ok((mut helper, _)) => download_ranges_on_conn(&mut helper, tasks, g, &lookup, rt),
+                            Err(e) => Err(e),
+                        }
+                    }));
+                }
+                let mut errs = Vec::new();
+                let mut bytes = if main_ok {
+                    match download_ranges_on_conn(session_framed, tasks, first_group, &lookup, rt) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            errs.push(e);
+                            0
+                        }
+                    }
+                } else {
+                    0
+                };
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(b)) => bytes += b,
+                        Ok(Err(e)) => errs.push(e),
+                        Err(_) => errs.push("并行下载线程异常".to_string()),
+                    }
+                }
+                (bytes, errs)
+            });
+            net_bytes += b;
+            failures.extend(errs);
+        }
+    }
+
+    // 4. Verify each multi-range file's full content hash in memory from its
+    //    recorded range leaf hashes (no copying, no re-reading staged bytes).
+    let mut ready_big: Vec<(usize, PathBuf, Arc<RangeManifest>)> = Vec::new();
+    for b in &big_stages {
+        let task = &tasks[b.task_index];
+        let mut all_leaves: Vec<Digest> = Vec::new();
+        let mut complete = true;
+        for (s, e) in &b.ranges {
+            match b.manifest.get(*s, *e) {
+                Some(ls) => all_leaves.extend(ls),
+                None => {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        if !complete {
+            failures.push(format!("大文件部分范围尚未完成：{}", task.path));
+            continue;
+        }
+        if all_leaves.len() as u64 != hoping_sync_core::hash::expected_leaves(task.size) {
+            failures.push(format!("大文件叶哈希数量与预期不符：{}", task.path));
+            continue;
+        }
+        match content_hash_from_leaves(task.size, &all_leaves) {
+            Ok(h) if h == task.hash => {
+                if let Err(err) = b.file.sync_all() {
+                    failures.push(format!("暂存文件刷盘失败 {}：{err}", task.path));
+                } else {
+                    ready_big.push((b.task_index, ranged_stage_file(&stage_dir, &task.path, &task.hash), Arc::clone(&b.manifest)));
+                }
+            }
+            _ => {
+                // Cached ranges matched their own recorded leaf hashes yet failed
+                // the full-file hash. Drop staged bytes and manifest so the next
+                // attempt downloads afresh instead of looping on the same error.
+                let _ = fs::remove_file(ranged_stage_file(&stage_dir, &task.path, &task.hash));
+                b.manifest.remove_file();
+                failures.push(format!("下载文件内容哈希与声明不符（已清除暂存，下轮重新下载）：{}", task.path));
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        // Verified small temps and large staged ranges/manifests are kept on disk:
+        // next round re-validates and reuses them. Nothing was placed in sync root.
+        return Err(format!("部分文件下载未完成（已下载进度保留在暂存区供续传）：{}", failures.join("；")));
+    }
+
+    // 5. All verified: place every file into the sync root. Errors are collected
+    //    so a single placement failure does not skip cleaning or stranding others.
+    let mut place_errs: Vec<String> = Vec::new();
+    for (task_index, tmp) in &ready_small {
+        let task = &tasks[*task_index];
+        let placed = verify_target_path(root, &task.path).and_then(|target| place_staged_file(tmp, &target, task.mtime_ns, true));
+        if let Err(e) = placed {
+            place_errs.push(e);
+        }
+    }
+    for (task_index, staged_path, manifest) in &ready_big {
+        let task = &tasks[*task_index];
+        let placed = verify_target_path(root, &task.path).and_then(|target| place_staged_file(staged_path, &target, task.mtime_ns, true));
+        if let Err(e) = placed {
+            place_errs.push(e);
+        } else {
+            manifest.remove_file();
+        }
+    }
+    if !place_errs.is_empty() {
+        return Err(format!("下载落盘失败：{}", place_errs.join("；")));
+    }
+    Ok((net_bytes, tasks.len()))
+}
+
+/// Downloads one file of <= DL_RANGE_SIZE into its deterministic `.part` file
+/// (overwriting any partial leftovers), verifying its content hash before
+/// returning (no intermediate copy, kept in place for reuse).
+fn download_small_file_to_temp(
+    framed: &mut TlsFramed,
+    stage_dir: &Path,
+    task: &DownloadTask,
+    rt: &Handle,
+) -> Result<(u64, PathBuf), String> {
+    let tmp = small_stage_file(stage_dir, &task.path, &task.hash);
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(|err| err.to_string())?;
+    let result: Result<u64, String> = (|| {
+        let mut hasher = ContentHasher::new(task.size);
+        let got = recv_range_from_server(framed, task, 0, task.size, rt, |_off, data| {
+            hasher.update(data)?;
+            file.write_all(data).map_err(|err| err.to_string())
+        })?;
+        if task.size == 0 {
+            let leaves = vec![leaf_hash(&[])];
+            if content_hash_from_leaves(0, &leaves)? != task.hash {
+                return Err(format!("空文件哈希与声明不符：{}", task.path));
+            }
+        } else if hasher.finalize()? != task.hash {
+            return Err(format!("下载文件哈希与声明不符：{}", task.path));
+        }
+        file.sync_all().map_err(|err| err.to_string())?;
+        Ok(got)
+    })();
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map(|b| (b, tmp))
 }
 
 fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], rt: &Handle) -> Result<u64, String> {
@@ -1278,6 +2001,8 @@ fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], r
         path: t.path.clone(),
         expected_hash: t.hash.to_vec(),
         mtime_ns: t.mtime_ns,
+        offset: 0,
+        length: 0,
     }).collect();
     send_req(framed, ClientPayload::DownloadFiles(DownloadFilesRequest { items }), rt)?;
 
@@ -1416,7 +2141,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 stamp: String::new(), content_hash: Some(dl.hash), dirty: false,
             }));
         }
-        let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.clone(), rt)?;
+        let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.clone(), rt, session.server_caps)?;
         {
             let mut guard = self_writes.lock().unwrap_or_else(|e| e.into_inner());
             for dl in &downloads {
@@ -1796,7 +2521,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     }
 
     // Snapshot and base updates for downloads happen only after every byte is verified.
-    let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt)?;
+    let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt, session.server_caps)?;
     {
         let mut guard = self_writes.lock().unwrap_or_else(|e| e.into_inner());
         for dl in downloads.values() {
@@ -1828,3 +2553,70 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     Ok(report)
 }
 
+#[cfg(test)]
+mod download_stage_tests {
+    use super::*;
+    use std::fs::FileTimes;
+    use std::time::UNIX_EPOCH;
+
+    fn make_stale(path: &Path) {
+        let old = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let f = OpenOptions::new().write(true).open(path).unwrap();
+        f.set_times(FileTimes::new().set_modified(old).set_accessed(old)).unwrap();
+    }
+
+    #[test]
+    fn stage_names_are_isolated_by_path_and_version() {
+        let dir = Path::new("/nonexistent-stage");
+        let h1 = blake3::hash(b"v1").into();
+        let h2 = blake3::hash(b"v2").into();
+        let a1 = ranged_stage_file(dir, "a.bin", &h1);
+        let b1 = ranged_stage_file(dir, "b.bin", &h1);
+        let a2 = ranged_stage_file(dir, "a.bin", &h2);
+        assert_ne!(a1, b1, "identical content at different paths must not share staged files");
+        assert_ne!(a1, a2, "different versions must not share staged files");
+        assert_eq!(a1, ranged_stage_file(dir, "a.bin", &h1), "same (path, version) must reuse staged file");
+        assert_ne!(small_stage_file(dir, "a.bin", &h1), ranged_stage_file(dir, "a.bin", &h1));
+    }
+
+    #[test]
+    fn sweep_removes_only_old_unreferenced_download_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let stale_ranged = dir.join("dl-ranged-aaa-111.part");
+        let stale_tmp = dir.join("dl-ranged-aaa-111.part.ranges.tmp");
+        let stale_small = dir.join("dl-one-bbb-222.part");
+        let stale_kept = dir.join("dl-ranged-ccc-333.part");
+        let fresh_ranged = dir.join("dl-ranged-ddd-444.part");
+        let unrelated = dir.join("dl-123-0.part");
+        for p in [&stale_ranged, &stale_tmp, &stale_small, &stale_kept, &fresh_ranged, &unrelated] {
+            fs::write(p, b"x").unwrap();
+        }
+        for p in [&stale_ranged, &stale_tmp, &stale_small, &stale_kept, &unrelated] {
+            make_stale(p);
+        }
+        let keep = std::collections::HashSet::from([stale_kept.clone()]);
+        sweep_stale_download_staging(dir, &keep);
+        assert!(!stale_ranged.exists());
+        assert!(!stale_tmp.exists());
+        assert!(!stale_small.exists());
+        assert!(stale_kept.exists(), "files in the active keep set must survive");
+        assert!(fresh_ranged.exists(), "recently written files must survive");
+        assert!(unrelated.exists(), "non-download-temp prefixes must never be touched");
+    }
+
+    #[test]
+    fn manifest_persists_inserts_and_reloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("dl-ranged-t.part");
+        fs::write(&stage, b"").unwrap();
+        let m = RangeManifest::load(&stage).unwrap();
+        let l0 = leaf_hash(b"abc");
+        m.insert(0, 32 * 1024 * 1024, vec![l0]).unwrap();
+        let m2 = RangeManifest::load(&stage).unwrap();
+        assert_eq!(m2.get(0, 32 * 1024 * 1024), Some(vec![l0]));
+        assert!(m2.get(32 * 1024 * 1024, 64 * 1024 * 1024).is_none());
+        m2.remove_file();
+        assert!(!PathBuf::from(format!("{}.ranges.json", stage.display())).exists());
+    }
+}

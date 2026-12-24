@@ -33,7 +33,7 @@ impl TestServer {
     }
 
     async fn start_in(base: &Path, delete_propagation: bool) -> Self {
-        Self::start_with_caps(base, delete_propagation, CAP_ZSTD_SMALL).await
+        Self::start_with_caps(base, delete_propagation, CAP_ZSTD_SMALL | hoping_sync_proto::CAP_RANGE_DOWNLOAD).await
     }
 
     async fn start_with_caps(base: &Path, delete_propagation: bool, caps: u64) -> Self {
@@ -872,6 +872,434 @@ async fn server_without_small_pack_capability_receives_plain_chunks() {
     assert_eq!(report.uploaded_files, 1, "{report:?}");
     assert_eq!(report.bytes_uploaded, bytes.len() as u64, "no compression without the capability bit: {report:?}");
     assert_eq!(fs::read(server.sync_root.join("legacy.txt")).unwrap(), bytes);
+
+    server.stop().await;
+}
+
+/// A client that was offline while the server pruned its change log must not
+/// silently miss those changes: its cursor falls below the oldest retained
+/// event, so the server answers with a snapshot and the client converges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_client_resyncs_via_snapshot_after_change_log_was_pruned() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token_a = server.issue_token("prune-a");
+    let token_b = server.issue_token("prune-b");
+    let mut a = make_client(&temp, "prune-a", &server, &token_a);
+    let mut b = make_client(&temp, "prune-b", &server, &token_b);
+    let a_root = temp.path().join("prune-a-root");
+    let b_root = temp.path().join("prune-b-root");
+    fs::create_dir_all(a_root.join("keep")).unwrap();
+
+    // Both clients start in step.
+    for i in 0..12 {
+        let body = format!("initial {i}\n").repeat(40).into_bytes();
+        fs::write(a_root.join(format!("keep/f-{i:02}.txt")), &body).unwrap();
+    }
+    converge(&mut a, &mut b).await;
+    assert_eq!(tree_files(&b_root), tree_files(&a_root));
+
+    // Client B goes offline. A rewrites, adds and deletes files; only A syncs.
+    for i in 0..12 {
+        let body = format!("rewritten by A {i}\n").repeat(60).into_bytes();
+        fs::write(a_root.join(format!("keep/f-{i:02}.txt")), &body).unwrap();
+        fs::write(a_root.join(format!("added-{i:02}.txt")), &body).unwrap();
+    }
+    for i in 0..6 {
+        fs::remove_file(a_root.join(format!("keep/f-{i:02}.txt"))).unwrap();
+    }
+    for _ in 0..4 {
+        a.sync_once().await.unwrap();
+    }
+    let expected = tree_files(&a_root);
+    assert_eq!(expected.len(), 18);
+    // B has not seen any of it yet.
+    assert_eq!(tree_files(&b_root).len(), 12);
+
+    // Age every recorded change beyond the retention window, then prune.
+    let stats = server.runtime.retention_stats().unwrap();
+    assert!(stats.change_events > 0);
+    server.runtime.age_all_changes_for_test().unwrap();
+    server.runtime.run_retention_pass().unwrap();
+    let after_prune = server.runtime.retention_stats().unwrap();
+    assert_eq!(after_prune.change_events, 0, "all aged events should have been pruned: {after_prune:?}");
+    assert!(after_prune.min_change_rev > 0, "boundary must have moved past the pruned events");
+    assert!(after_prune.min_change_rev <= after_prune.head_rev, "boundary must not pass the head");
+
+    // B reconnects behind the boundary and must end up identical to A.
+    for _ in 0..6 {
+        b.sync_once().await.unwrap();
+    }
+    let after = tree_files(&b_root);
+    let after_paths: Vec<&String> = after.keys().collect();
+    assert_eq!(after.len(), expected.len(), "B must have {} files, has {}: {:?}", expected.len(), after.len(), after_paths);
+    assert_eq!(after, expected, "B must converge to A's tree after the pruned changes");
+
+    // A stays on the incremental path: nothing new for it, no files touched.
+    let ra = a.sync_once().await.unwrap();
+    assert_eq!(ra.downloaded_files, 0, "{ra:?}");
+    assert_eq!(tree_files(&a_root), expected);
+
+    server.stop().await;
+}
+
+fn content_hash_of(bytes: &[u8]) -> hoping_sync_core::hash::Digest {
+    let mut h = ContentHasher::new(bytes.len() as u64);
+    h.update(bytes).unwrap();
+    h.finalize().unwrap()
+}
+
+fn staged_ranged_file_for(root: &Path, rel_path: &str, hash: &hoping_sync_core::hash::Digest) -> PathBuf {
+    let path_tag = hex_digest(blake3::hash(rel_path.as_bytes()).as_bytes());
+    root.join(".hoping-sync-stage")
+        .join(format!("dl-ranged-{}-{}.part", &path_tag[..12], hex_digest(&hash[..16])))
+}
+
+fn leaves_hex(bytes: &[u8]) -> Vec<String> {
+    bytes.chunks(LEAF_SIZE as usize).map(|c| hex_digest(&leaf_hash(c))).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_file_downloads_reuse_verified_manifest_ranges_and_redownload_corrupt_ones() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token_a = server.issue_token("dl-src");
+    let token_b = server.issue_token("dl-dst");
+    let mut a = make_client(&temp, "dl-src", &server, &token_a);
+    let mut b = make_client(&temp, "dl-dst", &server, &token_b);
+
+    // 2 full 32 MiB ranges plus a tail: exercises multi-range splitting and tails.
+    let mb = 1024 * 1024;
+    let r0 = 32 * mb as u64;
+    let len = 2 * 32 * mb + 123_457;
+    let mut data = vec![0u8; len];
+    for (i, chunk) in data.chunks_mut(65_536).enumerate() {
+        for (j, byte) in chunk.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(31) ^ j.wrapping_mul(7)) & 0xff) as u8;
+        }
+    }
+    let a_root = temp.path().join("dl-src-root");
+    fs::create_dir_all(&a_root).unwrap();
+    fs::write(a_root.join("big-range.bin"), &data).unwrap();
+    a.sync_once().await.unwrap();
+
+    let b_root = temp.path().join("dl-dst-root");
+    fs::create_dir_all(&b_root).unwrap();
+    let hash = content_hash_of(&data);
+    let part = staged_ranged_file_for(&b_root, "big-range.bin", &hash);
+    fs::create_dir_all(part.parent().unwrap()).unwrap();
+
+    // Simulate a previous interrupted run: ranges 0 and 1 are recorded in the
+    // manifest, but range 1's bytes on disk were corrupted afterwards.
+    fs::write(&part, &data).unwrap();
+    {
+        use std::io::{Seek, SeekFrom, Write as _};
+        let mut f = fs::OpenOptions::new().write(true).open(&part).unwrap();
+        f.seek(SeekFrom::Start(r0 + 4096)).unwrap();
+        f.write_all(&[0xde, 0xad, 0xbe, 0xef]).unwrap();
+    }
+    let manifest_path = PathBuf::from(format!("{}.ranges.json", part.display()));
+    let manifest = serde_json::json!({
+        format!("0-{r0}"): leaves_hex(&data[..r0 as usize]),
+        format!("{r0}-{}", 2 * r0): leaves_hex(&data[r0 as usize..(2 * r0) as usize]),
+    });
+    fs::write(&manifest_path, serde_json::to_string(&manifest).unwrap()).unwrap();
+
+    let report = b.sync_once().await.unwrap();
+    assert_eq!(report.downloaded_files, 1, "{report:?}");
+    // Only range 0's disk hashes still match its manifest entry; the corrupt
+    // range 1 and the missing tail range travel over the network.
+    assert_eq!(report.bytes_downloaded, (len as u64) - r0, "verified range 0 must not be re-downloaded: {report:?}");
+    assert_eq!(fs::read(b_root.join("big-range.bin")).unwrap(), data);
+    assert!(!part.exists(), "staged file should be renamed into place");
+    assert!(!manifest_path.exists(), "manifest should be removed after success");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn range_download_resumes_only_missing_ranges_across_rounds_after_connection_drop() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token_a = server.issue_token("cut-src");
+    let token_b = server.issue_token("cut-dst");
+    let mut a = make_client(&temp, "cut-src", &server, &token_a);
+
+    let mb = 1024 * 1024;
+    let r0 = 32 * mb as u64;
+    let len = 3 * 32 * mb; // three exact 32 MiB ranges
+    let mut data = vec![0u8; len];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = (((i / 997) ^ i) & 0xff) as u8;
+    }
+    let a_root = temp.path().join("cut-src-root");
+    fs::create_dir_all(&a_root).unwrap();
+    fs::write(a_root.join("big-range.bin"), &data).unwrap();
+    a.sync_once().await.unwrap();
+
+    // Proxy: forwards server->client bytes and cuts every connection once the
+    // cumulative stream crosses `cut_at`. After cutting, connections opened later
+    // (the next sync round's reconnect) are forwarded normally.
+    let cut_at: u64 = 40 * mb as u64; // inside range 1, after range 0 finished
+    let counter = Arc::new(AtomicU64::new(0));
+    let cut = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let upstream_addr = server.addr.to_string();
+    let proxy_counter = Arc::clone(&counter);
+    let proxy_cut = Arc::clone(&cut);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((downstream, _)) = listener.accept().await else { break };
+            let upstream_addr = upstream_addr.clone();
+            let counter = Arc::clone(&proxy_counter);
+            let cut_flag = Arc::clone(&proxy_cut);
+            tokio::spawn(async move {
+                let apply_limit = !cut_flag.load(Ordering::SeqCst);
+                let Ok(upstream) = tokio::net::TcpStream::connect(&upstream_addr).await else { return };
+                let (mut cr, mut cw) = downstream.into_split();
+                let (mut sr, mut sw) = upstream.into_split();
+                let c2 = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        if apply_limit && cut_flag.load(Ordering::SeqCst) {
+                            let _ = cw.shutdown().await;
+                            break;
+                        }
+                        match sr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if cw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                if apply_limit {
+                                    let prev = counter.fetch_add(n as u64, Ordering::SeqCst);
+                                    if prev < cut_at && prev + n as u64 >= cut_at {
+                                        cut_flag.store(true, Ordering::SeqCst);
+                                        let _ = cw.shutdown().await;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                let c1 = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut cr, &mut sw).await;
+                });
+                let _ = c2.await;
+                c1.abort();
+            });
+        }
+    });
+
+    // Single download stream so ranges run sequentially: range 0 finishes and is
+    // recorded, then range 1 is cut mid-flight. If a run finishes without cutting
+    // (timing variance on a loaded machine), rerun with a fresh round not needed —
+    // (threshold 40 MiB is strictly after range 0 and strictly inside range 1).
+    let b_root = temp.path().join("cut-dst-root");
+    let b_data = temp.path().join("cut-dst-data");
+    fs::create_dir_all(&b_root).unwrap();
+    let mut b = ClientEngine::new(ClientEngineConfig {
+        data_dir: b_data,
+        local_root: b_root.clone(),
+        server_addr: proxy_addr.to_string(),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: token_b,
+        space_name: "docs".into(),
+        device_name: "cut-dst".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 1,
+        long_poll_ms: 0,
+    })
+    .unwrap();
+
+    let first = b.sync_once().await;
+    assert!(first.is_err(), "round 1 should fail when the proxy cuts mid-download: {first:?}");
+    assert!(cut.load(Ordering::SeqCst), "proxy never reached the cut threshold");
+    assert!(!b_root.join("big-range.bin").exists(), "failed round must not place a partial file into the sync root");
+
+    let hash = content_hash_of(&data);
+    let part = staged_ranged_file_for(&b_root, "big-range.bin", &hash);
+    let manifest_path = PathBuf::from(format!("{}.ranges.json", part.display()));
+    assert!(part.exists(), "staged partial file must survive for resume");
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert!(saved.get(format!("0-{r0}")).is_some(), "completed range 0 must be in manifest: {saved}");
+    assert_eq!(saved.as_object().unwrap().len(), 1, "range 1 was cut mid-flight and must not be recorded: {saved}");
+
+    // Round 2: same client reconnects through the proxy (now forwarding normally).
+    let second = b.sync_once().await.expect("round 2 resume should succeed");
+    assert_eq!(second.downloaded_files, 1, "{second:?}");
+    assert_eq!(second.bytes_downloaded, len as u64 - r0, "resumed download must only fetch the missing ranges: {second:?}");
+    assert_eq!(fs::read(b_root.join("big-range.bin")).unwrap(), data);
+    assert!(!part.exists(), "staged file renamed into place after resume");
+    assert!(!manifest_path.exists(), "manifest removed after resume");
+
+    proxy_task.abort();
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_stream_range_download_resumes_after_single_connection_drop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let mut a = make_client(&temp, "h-src", &server, &server.issue_token("h-src"));
+
+    let mb = 1024 * 1024;
+    let r0 = 32 * mb as u64;
+    let len = 4 * 32 * mb; // four 32 MiB ranges -> exactly one range per stream at 4 streams
+    let mut data = vec![0u8; len];
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = ((i % 251) ^ (i >> 11)) as u8;
+    }
+    let a_root = temp.path().join("h-src-root");
+    fs::create_dir_all(&a_root).unwrap();
+    fs::write(a_root.join("multi-range.bin"), &data).unwrap();
+    a.sync_once().await.unwrap();
+
+    // Proxy: whichever single connection first receives 16 MiB is cut; every other
+    // connection (main session and remaining helpers) keeps forwarding to completion.
+    let cut = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let upstream_addr = server.addr.to_string();
+    let proxy_cut = Arc::clone(&cut);
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((downstream, _)) = listener.accept().await else { break };
+            let upstream_addr = upstream_addr.clone();
+            let cut_flag = Arc::clone(&proxy_cut);
+            tokio::spawn(async move {
+                let Ok(upstream) = tokio::net::TcpStream::connect(&upstream_addr).await else { return };
+                let (mut cr, mut cw) = downstream.into_split();
+                let (mut sr, mut sw) = upstream.into_split();
+                let c2 = tokio::spawn(async move {
+                    let mut local_bytes = 0u64;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match sr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if cw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                local_bytes += n as u64;
+                                if local_bytes >= 16 * mb as u64
+                                    && cut_flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                                {
+                                    let _ = cw.shutdown().await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                let c1 = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut cr, &mut sw).await;
+                });
+                let _ = c2.await;
+                c1.abort();
+            });
+        }
+    });
+
+    let b_root = temp.path().join("h-dst-root");
+    fs::create_dir_all(&b_root).unwrap();
+    let mut b = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("h-dst-data"),
+        local_root: b_root.clone(),
+        server_addr: proxy_addr.to_string(),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: server.issue_token("h-dst"),
+        space_name: "docs".into(),
+        device_name: "h-dst".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 4,
+        long_poll_ms: 0,
+    })
+    .unwrap();
+
+    let first = b.sync_once().await;
+    assert!(first.is_err(), "round 1 must report failure for the cut helper: {first:?}");
+    assert!(cut.load(Ordering::SeqCst), "proxy should have cut one connection");
+    assert!(!b_root.join("multi-range.bin").exists(), "no partial file may appear in sync root");
+
+    let hash = content_hash_of(&data);
+    let part = staged_ranged_file_for(&b_root, "multi-range.bin", &hash);
+    let manifest_path = PathBuf::from(format!("{}.ranges.json", part.display()));
+    assert!(part.exists(), "staged progress kept for resume");
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    // Three surviving connections each finished their own 32 MiB range; only the
+    // connection cut at 16 MiB failed to record its range.
+    assert_eq!(saved.as_object().unwrap().len(), 3, "three intact ranges recorded, cut one not recorded: {saved}");
+
+    let second = b.sync_once().await.expect("round 2 resumes only the cut range");
+    assert_eq!(second.downloaded_files, 1, "{second:?}");
+    assert_eq!(second.bytes_downloaded, r0, "only the 32 MiB cut range should be re-downloaded: {second:?}");
+    assert_eq!(fs::read(b_root.join("multi-range.bin")).unwrap(), data);
+    assert!(!part.exists() && !manifest_path.exists());
+
+    proxy_task.abort();
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_range_files_download_and_converge_across_clients() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let mut a = make_client(&temp, "m-a", &server, &server.issue_token("m-a"));
+    let mut b = make_client(&temp, "m-b", &server, &server.issue_token("m-b"));
+    let mut c = make_client(&temp, "m-c", &server, &server.issue_token("m-c"));
+    let a_root = temp.path().join("m-a-root");
+    fs::create_dir_all(&a_root).unwrap();
+    let sizes = [40 * 1024 * 1024 + 999usize, 70 * 1024 * 1024 + 17, 1024 * 1024, 0];
+    for (i, size) in sizes.iter().enumerate() {
+        let body: Vec<u8> = (0..*size).map(|b| ((b * (i + 3) + i * 17) % 251) as u8).collect();
+        fs::write(a_root.join(format!("f{i}.bin")), body).unwrap();
+    }
+    a.sync_once().await.unwrap();
+    for client in [&mut b, &mut c] {
+        let r = client.sync_once().await.unwrap();
+        assert_eq!(r.downloaded_files, 4, "{r:?}");
+    }
+    let expected = tree_files(&a_root);
+    assert_eq!(tree_files(&temp.path().join("m-b-root")), expected);
+    assert_eq!(tree_files(&temp.path().join("m-c-root")), expected);
+
+    // Change one range of a large file: the unchanged ranges are reused locally.
+    let mut f1 = fs::read(a_root.join("f1.bin")).unwrap();
+    f1[40 * 1024 * 1024 + 200] ^= 0x7f;
+    fs::write(a_root.join("f1.bin"), &f1).unwrap();
+    a.sync_once().await.unwrap();
+    let rb = b.sync_once().await.unwrap();
+    assert_eq!(rb.downloaded_files, 1, "{rb:?}");
+    assert_eq!(tree_files(&temp.path().join("m-b-root")), tree_files(&a_root));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn range_download_falls_back_to_whole_file_when_server_lacks_capability() {
+    let temp = tempdir().unwrap();
+    // Only CAP_ZSTD_SMALL advertised, CAP_RANGE_DOWNLOAD withheld (older server).
+    let server = TestServer::start_with_caps(temp.path(), true, CAP_ZSTD_SMALL).await;
+    let mut a = make_client(&temp, "lg-a", &server, &server.issue_token("lg-a"));
+    let mut b = make_client(&temp, "lg-b", &server, &server.issue_token("lg-b"));
+    let a_root = temp.path().join("lg-a-root");
+    let body: Vec<u8> = (0..(3 * 1024 * 1024 + 5)).map(|i| (i % 253) as u8).collect();
+    fs::write(a_root.join("legacy-dl.bin"), &body).unwrap();
+    a.sync_once().await.unwrap();
+
+    let r = b.sync_once().await.unwrap();
+    assert_eq!(r.downloaded_files, 1, "{r:?}");
+    assert_eq!(r.bytes_downloaded, body.len() as u64);
+    assert_eq!(fs::read(temp.path().join("lg-b-root/legacy-dl.bin")).unwrap(), body);
 
     server.stop().await;
 }

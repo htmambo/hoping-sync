@@ -17,6 +17,9 @@ pub const CAP_QUIC: u64 = 1 << 0;
 pub const CAP_ZSTD_SMALL: u64 = 1 << 1;
 pub const CAP_FASTCDC: u64 = 1 << 2;
 pub const CAP_CAS: u64 = 1 << 3;
+/// Range downloads (`DownloadItem.offset`/`length`), which allow one large file
+/// to be pulled over several streams and partially downloaded ranges to be resumed.
+pub const CAP_RANGE_DOWNLOAD: u64 = 1 << 4;
 
 /// Largest single file eligible for small-file packing.
 pub const SMALL_PACK_MAX_FILE: u64 = 256 * 1024;

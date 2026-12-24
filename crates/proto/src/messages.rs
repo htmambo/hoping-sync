@@ -327,6 +327,13 @@ pub struct DownloadItem {
     pub expected_hash: Vec<u8>,
     #[prost(int64, tag = "3")]
     pub mtime_ns: i64,
+    /// Byte offset in the file where this download range starts (0 = whole file).
+    /// Only honoured when the client negotiated `CAP_RANGE_DOWNLOAD`.
+    #[prost(uint64, tag = "4")]
+    pub offset: u64,
+    /// Number of bytes requested; 0 means from `offset` to end of file.
+    #[prost(uint64, tag = "5")]
+    pub length: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -347,6 +354,9 @@ pub struct DownloadFileStart {
     pub mtime_ns: i64,
     #[prost(bytes = "vec", tag = "5")]
     pub content_hash: Vec<u8>,
+    /// Absolute byte offset in the file where chunks of this item start.
+    #[prost(uint64, tag = "6")]
+    pub offset: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]

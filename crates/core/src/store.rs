@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS spaces (
     filter_version INTEGER NOT NULL DEFAULT 1,
     delete_propagation INTEGER NOT NULL DEFAULT 0,
     head_rev INTEGER NOT NULL DEFAULT 0,
-    tombstone_ttl_secs INTEGER NOT NULL DEFAULT 2592000
+    tombstone_ttl_secs INTEGER NOT NULL DEFAULT 2592000,
+    min_change_rev INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS clients (
     id TEXT PRIMARY KEY,
@@ -145,6 +146,8 @@ CREATE INDEX IF NOT EXISTS entries_live_hash_size
     ON entries(space_id, size, content_hash, entry_rev DESC) WHERE kind = 1;
 CREATE INDEX IF NOT EXISTS pending_ops_kind_created
     ON pending_ops(kind, created_at);
+CREATE INDEX IF NOT EXISTS processed_ops_created
+    ON processed_ops(created_at);
 "#;
 
 fn now_secs() -> i64 {
@@ -178,6 +181,8 @@ pub struct SpaceRecord {
     pub filter_version: u32,
     pub delete_propagation: bool,
     pub head_rev: i64,
+    /// Days-old-deleted files are kept in the trash for this many seconds.
+    pub tombstone_ttl_secs: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -339,6 +344,16 @@ impl ServerStore {
         if !has_payload {
             conn.execute("ALTER TABLE pending_ops ADD COLUMN payload_json TEXT NOT NULL DEFAULT ''", []).map_err(|err| err.to_string())?;
         }
+        let has_min_change_rev: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(spaces)").map_err(|err| err.to_string())?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1)).map_err(|err| err.to_string())?
+                .collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?;
+            names.iter().any(|n| n == "min_change_rev")
+        };
+        if !has_min_change_rev {
+            // 0 means the change log is complete from rev 0, i.e. nothing was pruned yet.
+            conn.execute("ALTER TABLE spaces ADD COLUMN min_change_rev INTEGER NOT NULL DEFAULT 0", []).map_err(|err| err.to_string())?;
+        }
         conn.execute_batch(&format!("PRAGMA user_version={SERVER_SCHEMA_VERSION};"))
             .map_err(|err| err.to_string())?;
         Ok(Self { conn, db_path })
@@ -388,7 +403,14 @@ impl ServerStore {
             filter_version: filter_version as u32,
             delete_propagation: row.get::<_, i64>(7)? != 0,
             head_rev: row.get(8)?,
+            tombstone_ttl_secs: row.get(9)?,
         })
+    }
+
+    /// Lowest revision still present in the space's change log. A client whose
+    /// cursor is below it has missed pruned events and must resync from a snapshot.
+    pub fn min_change_rev(&self, space_id: i64) -> Result<i64, String> {
+        query_min_change_rev(&self.conn, space_id)
     }
 
     pub fn space_by_id(&self, id: i64) -> Result<Option<SpaceRecord>, String> {
@@ -398,7 +420,7 @@ impl ServerStore {
     pub fn space_by_name(&self, name: &str) -> Result<Option<SpaceRecord>, String> {
         self.conn
             .query_row(
-                "SELECT id,name,root_path,root_dev,root_ino,filter_json,filter_version,delete_propagation,head_rev FROM spaces WHERE name=?1",
+                "SELECT id,name,root_path,root_dev,root_ino,filter_json,filter_version,delete_propagation,head_rev,tombstone_ttl_secs FROM spaces WHERE name=?1",
                 params![name],
                 Self::map_space,
             )
@@ -409,7 +431,7 @@ impl ServerStore {
     pub fn list_spaces(&self) -> Result<Vec<SpaceRecord>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id,name,root_path,root_dev,root_ino,filter_json,filter_version,delete_propagation,head_rev FROM spaces ORDER BY id")
+            .prepare("SELECT id,name,root_path,root_dev,root_ino,filter_json,filter_version,delete_propagation,head_rev,tombstone_ttl_secs FROM spaces ORDER BY id")
             .map_err(|err| err.to_string())?;
         let rows = stmt.query_map([], Self::map_space).map_err(|err| err.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
@@ -966,7 +988,6 @@ pub struct TokenIdentity {
     pub device_name: String,
 }
 
-#[derive(Clone, Debug)]
 /// One ingest session verified by the upload finish stage, ready to be marked.
 pub struct IngestReady<'a> {
     pub transfer_id: &'a str,
@@ -984,6 +1005,16 @@ pub struct IngestInfo {
     pub temp_path: String,
     pub state: i32,
     pub received_bytes: u64,
+}
+
+/// Snapshot of the retention state of a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionStats {
+    pub space_id: i64,
+    pub change_events: i64,
+    pub processed_ops: i64,
+    pub min_change_rev: i64,
+    pub head_rev: i64,
 }
 
 fn token_hash(token: &str) -> Digest {
@@ -1622,6 +1653,108 @@ impl ServerStore {
         query_entries_at_many(&self.conn, space_id, paths)
     }
 
+    pub fn retention_stats(&self) -> Result<RetentionStats, String> {
+        let (space_id, min_change_rev, head_rev): (i64, i64, i64) = self
+            .conn
+            .query_row("SELECT id, min_change_rev, head_rev FROM spaces ORDER BY id LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()
+            .map_err(|err| err.to_string())?
+            .ok_or("没有 Space")?;
+        let change_events = self.conn.query_row("SELECT COUNT(*) FROM changes WHERE space_id=?1", params![space_id], |r| r.get(0)).map_err(|err| err.to_string())?;
+        let processed_ops = self.conn.query_row("SELECT COUNT(*) FROM processed_ops", [], |r| r.get(0)).map_err(|err| err.to_string())?;
+        Ok(RetentionStats { space_id, change_events, processed_ops, min_change_rev, head_rev })
+    }
+
+    /// Test-only: backdates every change-log event by 90 days.
+    #[doc(hidden)]
+    pub fn age_all_changes_for_test(&mut self) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE changes SET created_at=created_at-90*86400", [])
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    /// Prunes up to `batch` change-log events of a space and advances its
+    /// `min_change_rev` in the SAME transaction, so no request can ever see a gap
+    /// between "events deleted" and "boundary moved". Call repeatedly until it
+    /// returns 0. Returns the number of events deleted.
+    ///
+    /// What gets removed is always a contiguous prefix of the log, ending just
+    /// before `keep_rev`, the lowest revision created inside the retention
+    /// window (`created_at >= keep_from`). That is the invariant the cursor
+    /// guard relies on: every surviving event has a revision at or above
+    /// `min_change_rev`, so a client whose cursor reached the boundary has
+    /// necessarily seen everything still stored. Selecting rows by `created_at`
+    /// alone would break this whenever timestamps and revisions disagree in
+    /// order (clock steps, concurrent commits), leaving "holes" below the
+    /// boundary that a client would skip without ever being told.
+    ///
+    /// A timestamp from the future therefore holds back everything above it;
+    /// that only keeps more history, which is harmless.
+    pub fn prune_changes(&mut self, space_id: i64, keep_from: i64, batch: usize) -> Result<usize, String> {
+        if batch == 0 {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let (current_min, head_rev): (i64, i64) = tx
+            .query_row("SELECT min_change_rev, head_rev FROM spaces WHERE id=?1", params![space_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(|err| err.to_string())?
+            .ok_or("Space 不存在")?;
+        // Lowest revision that must survive. With nothing inside the window every
+        // event may go; `head_rev + 1` is then the (exclusive) end of the prefix.
+        let keep_rev: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MIN(rev), ?2) FROM changes WHERE space_id=?1 AND created_at>=?3",
+                params![space_id, head_rev.saturating_add(1), keep_from],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|err| err.to_string())?;
+        let deleted = if keep_rev <= current_min {
+            0
+        } else {
+            tx.execute(
+                "DELETE FROM changes WHERE (space_id, rev) IN ( \
+                     SELECT space_id, rev FROM changes \
+                     WHERE space_id=?1 AND rev>=?2 AND rev<?3 \
+                     ORDER BY rev ASC LIMIT ?4)",
+                params![space_id, current_min, keep_rev, batch as i64],
+            )
+            .map_err(|err| err.to_string())?
+        };
+        if deleted > 0 {
+            // Oldest event still stored; the log is empty once everything is gone.
+            let new_min: i64 = tx
+                .query_row("SELECT COALESCE(MIN(rev), ?2) FROM changes WHERE space_id=?1", params![space_id, head_rev], |row| row.get::<_, i64>(0))
+                .map_err(|err| err.to_string())?
+                .max(current_min)
+                .min(head_rev);
+            tx.execute("UPDATE spaces SET min_change_rev=?2 WHERE id=?1", params![space_id, new_min])
+                .map_err(|err| err.to_string())?;
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(deleted)
+    }
+
+    /// Deletes records of client operations processed before `before_ts`. These
+    /// rows are what stops a client that reconnects after a long offline period
+    /// from applying the same operation twice, so callers must pass a window
+    /// comfortably longer than any realistic offline replay.
+    pub fn prune_processed_ops(&mut self, before_ts: i64, batch: usize) -> Result<usize, String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let deleted = tx
+            .execute(
+                // The table is WITHOUT ROWID (key: client_id, op_id), so the batch
+                // is selected by its primary key rather than by rowid.
+                "DELETE FROM processed_ops WHERE (client_id, op_id) IN ( \
+                     SELECT client_id, op_id FROM processed_ops WHERE created_at<?1 LIMIT ?2)",
+                params![before_ts, batch as i64],
+            )
+            .map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(deleted)
+    }
+
     pub fn has_space_journals(&self, space_id: i64) -> Result<bool, String> {
         self.conn
             .query_row(
@@ -1637,7 +1770,7 @@ impl ServerStore {
 
 fn query_space_by_id(conn: &Connection, id: i64) -> Result<Option<SpaceRecord>, String> {
     conn.query_row(
-        "SELECT id,name,root_path,root_dev,root_ino,filter_json,filter_version,delete_propagation,head_rev FROM spaces WHERE id=?1",
+        "SELECT id,name,root_path,root_dev,root_ino,filter_json,filter_version,delete_propagation,head_rev,tombstone_ttl_secs FROM spaces WHERE id=?1",
         params![id],
         ServerStore::map_space,
     )
@@ -1856,6 +1989,13 @@ impl Clone for ServerStoreReader {
     }
 }
 
+fn query_min_change_rev(conn: &Connection, space_id: i64) -> Result<i64, String> {
+    conn.query_row("SELECT min_change_rev FROM spaces WHERE id=?1", params![space_id], |row| row.get(0))
+        .optional()
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "Space 不存在".to_string())
+}
+
 fn query_ingest_leaf_hashes_if_complete(conn: &Connection, transfer_id: &str) -> Result<Option<Vec<Digest>>, String> {
     use crate::hash::{expected_leaves, leaf_hash};
     let info = query_ingest_info(conn, transfer_id)?.ok_or("上传会话不存在")?;
@@ -1942,6 +2082,10 @@ impl ServerStoreReader {
 
     pub fn ingest_leaf_hashes_if_complete(&self, transfer_id: &str) -> Result<Option<Vec<Digest>>, String> {
         self.with_conn(|c| query_ingest_leaf_hashes_if_complete(c, transfer_id))
+    }
+
+    pub fn min_change_rev(&self, space_id: i64) -> Result<i64, String> {
+        self.with_conn(|c| query_min_change_rev(c, space_id))
     }
 
     pub fn snapshot_entries(&self, space_id: i64) -> Result<(i64, Vec<EntryRecord>), String> {
@@ -2068,6 +2212,187 @@ mod tests {
         assert_eq!(store.missing_ingest_ranges("t1").unwrap(), vec![(300, 500), (700, 1000)]);
         store.cleanup_ingest("t1").unwrap();
         assert!(store.missing_ingest_ranges("t1").is_err());
+    }
+
+    /// Commits `count` file puts as separate batches so the space ends up with
+    /// change-log events at revisions 1..=count.
+    fn commit_events(store: &mut ServerStore, space_id: i64, count: usize) {
+        for i in 0..count {
+            let ops = vec![put_op(&format!("ev-{i}"), &format!("f{i}.txt"), (i % 200) as u8 + 1, None)];
+            let planned = store.plan_client_batch(space_id, 1, "pc-a", &ops).unwrap();
+            store.commit_planned(space_id, "client-a", 1, &planned).unwrap();
+        }
+    }
+
+    fn set_change_ages(store: &ServerStore, space_id: i64, old_through_rev: i64, old_ts: i64, new_ts: i64) {
+        store
+            .conn
+            .execute("UPDATE changes SET created_at=?3 WHERE space_id=?1 AND rev<=?2", params![space_id, old_through_rev, old_ts])
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE changes SET created_at=?3 WHERE space_id=?1 AND rev>?2", params![space_id, old_through_rev, new_ts])
+            .unwrap();
+    }
+
+    #[test]
+    fn prune_changes_removes_only_expired_events_and_sets_boundary_to_oldest_kept() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        commit_events(&mut store, space_id, 10);
+        let now = now_secs();
+        let day = 86_400;
+        // Revs 1..=6 are 40 days old, revs 7..=10 are 1 day old.
+        set_change_ages(&store, space_id, 6, now - 40 * day, now - day);
+
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 0, "nothing pruned yet");
+        // Retain 30 days: exactly the six expired events go, in one batch of 100.
+        assert_eq!(store.prune_changes(space_id, now - 30 * day, 100).unwrap(), 6);
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 7);
+        let kept: Vec<i64> = store.changes_since(space_id, 0, 100).unwrap().into_iter().map(|c| c.rev).collect();
+        assert_eq!(kept, vec![7, 8, 9, 10]);
+        // Converged: another pass deletes nothing and leaves the boundary alone.
+        assert_eq!(store.prune_changes(space_id, now - 30 * day, 100).unwrap(), 0);
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 7);
+    }
+
+    #[test]
+    fn prune_changes_in_small_batches_keeps_a_contiguous_suffix() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        commit_events(&mut store, space_id, 12);
+        let now = now_secs();
+        let day = 86_400;
+        // Revs 1..=9 are expired, 10..=12 are recent.
+        set_change_ages(&store, space_id, 9, now - 40 * day, now - day);
+        let keep_from = now - 30 * day;
+
+        // Batches of 2: always the oldest go first, so the boundary tracks the
+        // first event still stored and never skips over a surviving one.
+        assert_eq!(store.prune_changes(space_id, keep_from, 2).unwrap(), 2);
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 3);
+        assert_eq!(store.prune_changes(space_id, keep_from, 2).unwrap(), 2);
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 5);
+        // A client at the boundary still receives an unbroken sequence.
+        let from_boundary: Vec<i64> = store.changes_since(space_id, 4, 100).unwrap().into_iter().map(|c| c.rev).collect();
+        assert_eq!(from_boundary, vec![5, 6, 7, 8, 9, 10, 11, 12]);
+        // Drain the rest.
+        let mut total = 4;
+        loop {
+            let n = store.prune_changes(space_id, keep_from, 2).unwrap();
+            total += n;
+            if n == 0 {
+                break;
+            }
+        }
+        assert_eq!(total, 9);
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 10);
+        assert_eq!(store.changes_since(space_id, 0, 100).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn prune_changes_stops_boundary_at_head_when_log_becomes_empty() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        commit_events(&mut store, space_id, 5);
+        let now = now_secs();
+        store.conn.execute("UPDATE changes SET created_at=?2 WHERE space_id=?1", params![space_id, now - 90 * 86_400]).unwrap();
+
+        assert_eq!(store.prune_changes(space_id, now - 30 * 86_400, 100).unwrap(), 5);
+        // A client that already saw rev 5 (the head) is up to date, not behind.
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 5);
+        assert!(store.changes_since(space_id, 0, 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_changes_never_touches_events_inside_the_window_or_rewinds_the_boundary() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        commit_events(&mut store, space_id, 4);
+        let now = now_secs();
+        let day = 86_400;
+        set_change_ages(&store, space_id, 2, now - 40 * day, now - day);
+
+        assert_eq!(store.prune_changes(space_id, now - 30 * day, 100).unwrap(), 2);
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 3);
+        // A later, more generous window must not lower the boundary: events
+        // already deleted cannot come back, so claiming they exist would be wrong.
+        assert_eq!(store.prune_changes(space_id, now - 365 * day, 100).unwrap(), 0);
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 3);
+    }
+
+    #[test]
+    fn prune_changes_never_leaves_a_hole_when_timestamps_are_out_of_order() {
+        // revs 1..=99 expired, rev 100 fresh, rev 101 expired (e.g. a clock step
+        // back after rev 100 was committed). Rev 101 is old by timestamp, yet it
+        // sits ABOVE an event that must be kept.
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        commit_events(&mut store, space_id, 101);
+        let now = now_secs();
+        let day = 86_400;
+        store.conn.execute("UPDATE changes SET created_at=?2 WHERE space_id=?1 AND rev<=99", params![space_id, now - 40 * day]).unwrap();
+        store.conn.execute("UPDATE changes SET created_at=?2 WHERE space_id=?1 AND rev=100", params![space_id, now - day]).unwrap();
+        store.conn.execute("UPDATE changes SET created_at=?2 WHERE space_id=?1 AND rev=101", params![space_id, now - 45 * day]).unwrap();
+        let keep_from = now - 30 * day;
+
+        let mut total = 0;
+        loop {
+            let n = store.prune_changes(space_id, keep_from, 10).unwrap();
+            total += n;
+            if n == 0 {
+                break;
+            }
+        }
+        // Only the contiguous prefix below the first kept event goes.
+        assert_eq!(total, 99, "only the prefix below the fresh event is pruned");
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 100);
+        // Every surviving revision is at or above the boundary: no holes.
+        let left: Vec<i64> = store.changes_since(space_id, 0, 1000).unwrap().into_iter().map(|c| c.rev).collect();
+        assert_eq!(left, vec![100, 101]);
+        // A client parked at the boundary still receives what follows it.
+        let after_boundary: Vec<i64> = store.changes_since(space_id, 99, 1000).unwrap().into_iter().map(|c| c.rev).collect();
+        assert_eq!(after_boundary, vec![100, 101]);
+    }
+
+    #[test]
+    fn prune_changes_holds_back_when_a_low_revision_is_dated_in_the_future() {
+        // A future timestamp on an early event keeps everything above it; that
+        // only retains more history and must never delete a later fresh event.
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        commit_events(&mut store, space_id, 8);
+        let now = now_secs();
+        store.conn.execute("UPDATE changes SET created_at=?2", params![space_id, now - 90 * 86_400]).unwrap();
+        store.conn.execute("UPDATE changes SET created_at=?2 WHERE space_id=?1 AND rev=3", params![space_id, now + 86_400]).unwrap();
+
+        assert_eq!(store.prune_changes(space_id, now - 30 * 86_400, 100).unwrap(), 2);
+        assert_eq!(store.min_change_rev(space_id).unwrap(), 3);
+        assert_eq!(store.changes_since(space_id, 0, 100).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn prune_processed_ops_deletes_only_records_older_than_the_cutoff() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        commit_events(&mut store, space_id, 3);
+        let now = now_secs();
+        // Age the first record; "pc-a" is the committing client id.
+        store
+            .conn
+            .execute("UPDATE processed_ops SET created_at=?1 WHERE op_id='ev-0'", params![now - 40 * 86_400])
+            .unwrap();
+        let count = |store: &ServerStore| -> i64 { store.conn.query_row("SELECT COUNT(*) FROM processed_ops", [], |r| r.get(0)).unwrap() };
+        assert_eq!(count(&store), 3);
+
+        assert_eq!(store.prune_processed_ops(now - 30 * 86_400, 100).unwrap(), 1);
+        assert_eq!(count(&store), 2);
+        let still_there: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM processed_ops WHERE op_id='ev-0'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(still_there, 0, "the expired record must be gone");
+        assert_eq!(store.prune_processed_ops(now - 30 * 86_400, 100).unwrap(), 0);
     }
 
     #[test]
