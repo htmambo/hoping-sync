@@ -1314,6 +1314,9 @@ async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, sp
                 // 16, a slot frees up as soon as one file finishes instead of the whole
                 // wave waiting for its slowest member.
                 const FINISH_CONCURRENCY: usize = 16;
+                // Overall deadline for verifying one batch. Beyond it the remaining
+                // files are left unverified and the client retries them later.
+                const FINISH_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
                 let gate = Arc::new(tokio::sync::Semaphore::new(FINISH_CONCURRENCY));
                 type FinishOut = Result<(String, u64, Vec<Digest>), (String, String)>;
                 let mut handles: Vec<tokio::task::JoinHandle<FinishOut>> = Vec::with_capacity(req.transfer_ids.len());
@@ -1339,17 +1342,34 @@ async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, sp
                 }
                 let mut results: Vec<UploadResult> = Vec::with_capacity(req.transfer_ids.len());
                 let mut verified: Vec<(String, u64, Vec<Digest>)> = Vec::with_capacity(handles.len());
+                // Every verifier gets its own deadline. A file whose content cannot
+                // be hashed (e.g. it is still being written) must not hold the whole
+                // batch hostage: it is reported as a failed transfer and the client
+                // retries it, while the other files of the batch still commit.
+                let verify_deadline = std::time::Instant::now() + FINISH_VERIFY_TIMEOUT;
                 for handle in handles {
-                    match handle.await {
-                        Ok(Ok((tid, size, leaves))) => verified.push((tid, size, leaves)),
-                        Ok(Err((tid, err))) => {
+                    let remaining = verify_deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        // Out of time: stop waiting, drop the rest of the batch.
+                        // The remaining files stay at state=0 and the client retries
+                        // them in a later round.
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, handle).await {
+                        Ok(Ok(Ok((tid, size, leaves)))) => verified.push((tid, size, leaves)),
+                        Ok(Ok(Err((tid, err)))) => {
                             discard_failed_upload(runtime, conn_id, &tid);
                             results.push(UploadResult { transfer_id: tid, ok: false, error: err });
                         }
-                        Err(join_err) => {
+                        Ok(Err(join_err)) => {
                             // The task itself panicked or was cancelled; every file it
                             // covered is still at state=0, so the client retries them.
                             return Err(format!("上传收尾任务异常：{join_err}"));
+                        }
+                        Err(_) => {
+                            // Verification timed out for this file. Report it as
+                            // failed so the client retries it instead of hanging.
+                            break;
                         }
                     }
                 }

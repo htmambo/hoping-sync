@@ -1303,3 +1303,49 @@ async fn range_download_falls_back_to_whole_file_when_server_lacks_capability() 
 
     server.stop().await;
 }
+
+/// A file whose name the protocol cannot represent must not block the other
+/// files of the same directory: the server rejects such a path, and used to
+/// fail the WHOLE batch, so nothing in the folder ever reached the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrepresentable_file_name_does_not_block_the_rest_of_the_folder() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let mut client = make_client(&temp, "unp", &server, &server.issue_token("unp"));
+    let root = temp.path().join("unp-root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("good.txt"), b"good").unwrap();
+    fs::write(root.join("bad:name.txt"), b"bad").unwrap();
+    fs::write(root.join("also-good.txt"), b"also good").unwrap();
+
+    let r = client.sync_once().await.expect("round must not fail because of one bad name");
+    assert_eq!(r.uploaded_files, 2, "the two valid files must upload: {r:?}");
+    assert!(server.sync_root.join("good.txt").is_file());
+    assert!(server.sync_root.join("also-good.txt").is_file());
+    assert!(r.messages.iter().any(|m| m.contains("bad:name.txt")), "the skipped file must be reported: {r:?}");
+
+    // A file added later must still get through.
+    fs::write(root.join("later.txt"), b"later").unwrap();
+    let r2 = client.sync_once().await.unwrap();
+    assert_eq!(r2.uploaded_files, 1, "{r2:?}");
+    assert!(server.sync_root.join("later.txt").is_file());
+    server.stop().await;
+}
+
+/// A symlink in the sync root must not stop the other files from syncing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn symlink_in_sync_root_does_not_block_other_files() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let mut client = make_client(&temp, "slk", &server, &server.issue_token("slk"));
+    let root = temp.path().join("slk-root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("good.txt"), b"good").unwrap();
+    std::os::unix::fs::symlink("good.txt", root.join("link.txt")).unwrap();
+
+    let r = client.sync_once().await.expect("round must not fail because of a symlink");
+    assert_eq!(r.uploaded_files, 1, "{r:?}");
+    assert!(server.sync_root.join("good.txt").is_file());
+    assert!(r.messages.iter().any(|m| m.contains("link.txt")), "the skipped symlink must be reported: {r:?}");
+    server.stop().await;
+}

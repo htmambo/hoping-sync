@@ -17,6 +17,78 @@ const DEBOUNCE_QUIET: Duration = Duration::from_millis(120);
 const MAX_BATCH_HOLD: Duration = Duration::from_secs(1);
 const IDLE_TICK: Duration = Duration::from_millis(200);
 const EXPECT_TTL: Duration = Duration::from_secs(30);
+/// Backoff before a path whose hash could not be computed is retried. A file
+/// that is still being written always fails to hash (its mtime changes between
+/// the two stat calls), so an immediate retry would spin at full CPU.
+const RETRY_BACKOFF: Duration = Duration::from_millis(500);
+/// Maximum backoff for a repeatedly failing path.
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// After this many consecutive failures a path is dropped from the retry set.
+/// The next filesystem event (or the periodic rescan) picks it up again, so a
+/// path that cannot be hashed never blocks the others.
+const RETRY_MAX_ATTEMPTS: u32 = 5;
+
+/// Schedules retry attempts for paths whose hash could not be computed.
+///
+/// A file that is still being written always fails to hash, so retrying it
+/// immediately would spin the watcher at full CPU. Each failure schedules the
+/// next attempt with a growing backoff, and a path that keeps failing is
+/// dropped after `RETRY_MAX_ATTEMPTS` so it can never starve the other paths.
+#[derive(Default)]
+struct RetryScheduler {
+    state: HashMap<String, (u32, Instant)>,
+}
+
+impl RetryScheduler {
+    /// True when every pending path may be attempted now.
+    fn ready(&self, pending: &BTreeSet<String>, now: Instant) -> bool {
+        pending
+            .iter()
+            .all(|path| self.state.get(path).is_none_or(|(_, ready_at)| now >= *ready_at))
+    }
+
+    /// Time until the earliest pending path may be attempted again.
+    fn next_delay(&self, pending: &BTreeSet<String>, now: Instant) -> Duration {
+        pending
+            .iter()
+            .filter_map(|path| self.state.get(path).map(|(_, ready_at)| *ready_at))
+            .min()
+            .map(|ready_at| ready_at.saturating_duration_since(now))
+            .unwrap_or(Duration::ZERO)
+    }
+
+    /// Records the outcome of an attempt: the failed paths are rescheduled with
+    /// a growing backoff and given up on after `RETRY_MAX_ATTEMPTS`.
+    ///
+    /// Only the paths in `failed` are touched. The state of the other pending
+    /// paths is kept, so one path that keeps failing cannot reset the backoff
+    /// of the others.
+    fn update(&mut self, failed: BTreeSet<String>, now: Instant) -> BTreeSet<String> {
+        let mut next = BTreeSet::new();
+        for path in failed {
+            let attempts = self.state.get(&path).map_or(1, |(n, _)| n + 1);
+            if attempts >= RETRY_MAX_ATTEMPTS {
+                self.state.remove(&path);
+                eprintln!("hoping-sync-server 暂时放弃核对路径（重试 {attempts} 次）：{path}");
+                continue;
+            }
+            let delay = RETRY_BACKOFF.saturating_mul(attempts).min(RETRY_BACKOFF_MAX);
+            self.state.insert(path.clone(), (attempts, now + delay));
+            next.insert(path);
+        }
+        next
+    }
+
+    /// Drops the retry state of the paths that are no longer pending.
+    fn forget_missing(&mut self, pending: &BTreeSet<String>) {
+        self.state.retain(|path, _| pending.contains(path));
+    }
+
+    /// Forgets a path so a later filesystem event starts it from a clean slate.
+    fn forget(&mut self, path: &str) {
+        self.state.remove(path);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ExpectedState {
@@ -323,6 +395,11 @@ pub fn spawn_space_watcher(runtime: Weak<ServerRuntime>, space_id: i64, stop: Ar
         }
 
         let mut pending: BTreeSet<String> = BTreeSet::new();
+        // Schedules the retry of paths whose hash could not be computed. A path
+        // that keeps failing (e.g. a file that is still being written) is
+        // retried with a growing backoff and finally dropped, so it can never
+        // spin the watcher at full CPU.
+        let mut retry = RetryScheduler::default();
         let mut last_event = Instant::now();
         let mut first_event: Option<Instant> = None;
         loop {
@@ -332,14 +409,31 @@ pub fn spawn_space_watcher(runtime: Weak<ServerRuntime>, space_id: i64, stop: Ar
             let wait = if pending.is_empty() {
                 IDLE_TICK
             } else {
-                DEBOUNCE_QUIET.saturating_sub(last_event.elapsed()).min(Duration::from_millis(30))
+                // Sleep until the debounce is satisfied, but never past the
+                // moment the earliest pending path may be retried: a path in
+                // backoff must not cause a busy loop.
+                let debounce = DEBOUNCE_QUIET.saturating_sub(last_event.elapsed());
+                let backoff = retry.next_delay(&pending, Instant::now());
+                debounce.min(backoff).min(Duration::from_millis(30)).max(Duration::from_millis(1))
             };
             match rx.recv_timeout(wait) {
                 Ok(ev) => {
                     let mut local_overflow = false;
+                    // Remember which paths were already pending so only the
+                    // genuinely new ones get their retry budget reset.
+                    let before: BTreeSet<String> = pending.clone();
                     add_event_paths(&root, &filters, &mut pending, ev, &mut local_overflow);
                     for other in rx.try_iter() {
                         add_event_paths(&root, &filters, &mut pending, other, &mut local_overflow);
+                    }
+                    // A fresh filesystem event means the file may have settled, so
+                    // its retry budget starts over instead of continuing to count
+                    // towards the give-up limit. Only the paths this event
+                    // actually touched are reset: resetting all of them would let
+                    // one permanently unhashable file keep the others alive
+                    // forever.
+                    for path in pending.difference(&before) {
+                        retry.forget(path);
                     }
                     if local_overflow {
                         overflow.store(true, Ordering::Relaxed);
@@ -357,16 +451,30 @@ pub fn spawn_space_watcher(runtime: Weak<ServerRuntime>, space_id: i64, stop: Ar
             let batch_full = first_event.is_some_and(|t| t.elapsed() >= MAX_BATCH_HOLD);
             let quiet = last_event.elapsed() >= DEBOUNCE_QUIET;
             let rescan = overflow.load(Ordering::Relaxed);
-            if rescan || (!pending.is_empty() && (quiet || batch_full)) {
+            // A pending path whose backoff has not expired yet must not trigger a
+            // round; otherwise the round would hash the very same file again and
+            // keep the watcher at 100% CPU.
+            let now = Instant::now();
+            let retry_ready = retry.ready(&pending, now);
+            if rescan || (!pending.is_empty() && (quiet || batch_full) && retry_ready) {
                 overflow.store(false, Ordering::Relaxed);
                 let Some(rt) = runtime.upgrade() else { return };
                 let roots = if rescan { vec!["".to_string()] } else { reduced_roots(&pending) };
                 first_event = None;
                 match reconcile(&rt, space_id, &root, &filters, &roots, &rt.self_expected) {
-                    Ok(retry) => {
-                        pending = retry;
+                    Ok(failed) => {
+                        // Paths that hashed successfully drop out of the retry set;
+                        // the ones that failed are rescheduled with a growing
+                        // backoff and are given up on after RETRY_MAX_ATTEMPTS so a
+                        // permanently unhashable file cannot stall the watcher.
+                        pending = retry.update(failed, now);
+                        // Paths that hashed successfully are no longer pending, so
+                        // their retry state is dropped.
+                        retry.forget_missing(&pending);
                         if !pending.is_empty() {
-                            last_event = Instant::now() - DEBOUNCE_QUIET;
+                            // Do not re-arm the debounce here: the retry backoff
+                            // decides when the next attempt happens.
+                            last_event = Instant::now();
                         }
                     }
                     Err(err) => {
@@ -378,4 +486,131 @@ pub fn spawn_space_watcher(runtime: Weak<ServerRuntime>, space_id: i64, stop: Ar
             }
         }
     });
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_path_that_never_hashes_is_eventually_given_up_on() {
+        let mut scheduler = RetryScheduler::default();
+        let pending = paths(&["busy.bin"]);
+        let now = Instant::now();
+
+        // The first attempt is allowed immediately.
+        assert!(scheduler.ready(&pending, now));
+
+        // Every failure reschedules the path with a growing backoff, so the
+        // next attempt is NOT ready right away. After RETRY_MAX_ATTEMPTS the
+        // path is dropped for good, so it can never spin the watcher.
+        let mut rescheduled = 0u32;
+        loop {
+            let next = scheduler.update(pending.clone(), now);
+            if next.is_empty() {
+                // The path was given up on.
+                break;
+            }
+            rescheduled += 1;
+            assert!(
+                rescheduled < RETRY_MAX_ATTEMPTS,
+                "the path must be given up on after {RETRY_MAX_ATTEMPTS} attempts"
+            );
+            assert!(
+                !scheduler.ready(&pending, now),
+                "the path must not be retried immediately (attempt {rescheduled})"
+            );
+            assert!(scheduler.next_delay(&pending, now) > Duration::ZERO);
+        }
+        assert_eq!(rescheduled, RETRY_MAX_ATTEMPTS - 1);
+        assert!(scheduler.ready(&pending, now), "a dropped path must not block the loop");
+        assert_eq!(scheduler.next_delay(&pending, now), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_path_that_succeeds_is_forgotten_and_never_given_up_on() {
+        let mut scheduler = RetryScheduler::default();
+        let pending = paths(&["ok.bin"]);
+        let now = Instant::now();
+
+        // Fail once, then succeed: the success must clear the retry state.
+        scheduler.update(pending.clone(), now);
+        assert!(!scheduler.ready(&pending, now));
+
+        // The path is no longer pending, so its state is dropped.
+        let still_pending = scheduler.update(BTreeSet::new(), now);
+        assert!(still_pending.is_empty());
+        scheduler.forget_missing(&still_pending);
+        assert!(scheduler.ready(&pending, now));
+        assert_eq!(scheduler.next_delay(&pending, now), Duration::ZERO);
+    }
+
+    #[test]
+    fn one_failing_path_does_not_block_the_others() {
+        let mut scheduler = RetryScheduler::default();
+        let now = Instant::now();
+        let failed = paths(&["bad.bin"]);
+        let other = paths(&["good.bin"]);
+
+        scheduler.update(failed.clone(), now);
+        assert!(!scheduler.ready(&failed, now));
+        assert!(scheduler.ready(&other, now), "an unrelated path must stay ready");
+    }
+
+    #[test]
+    fn a_fresh_event_resets_the_retry_budget() {
+        let mut scheduler = RetryScheduler::default();
+        let pending = paths(&["busy.bin"]);
+        let now = Instant::now();
+
+        scheduler.update(pending.clone(), now);
+        assert!(!scheduler.ready(&pending, now));
+
+        // A new filesystem event means the file may have settled.
+        scheduler.forget("busy.bin");
+        assert!(scheduler.ready(&pending, now));
+    }
+
+    #[test]
+    fn forgetting_one_path_keeps_the_backoff_of_the_others() {
+        let mut scheduler = RetryScheduler::default();
+        let now = Instant::now();
+        let busy = paths(&["busy.bin"]);
+        let other = paths(&["other.bin"]);
+
+        scheduler.update(busy.clone(), now);
+        scheduler.update(other.clone(), now);
+        assert!(!scheduler.ready(&busy, now));
+        assert!(!scheduler.ready(&other, now));
+
+        // A new event for one path must not clear the backoff of the other:
+        // otherwise a permanently unhashable file could keep the watcher
+        // retrying forever through the other path's events.
+        scheduler.forget("busy.bin");
+        assert!(scheduler.ready(&busy, now));
+        assert!(
+            !scheduler.ready(&other, now),
+            "the untouched path must keep its backoff"
+        );
+    }
+
+    #[test]
+    fn the_backoff_grows_and_is_capped() {
+        let mut scheduler = RetryScheduler::default();
+        let pending = paths(&["busy.bin"]);
+        let now = Instant::now();
+
+        let mut delays = Vec::new();
+        for _ in 0..(RETRY_MAX_ATTEMPTS - 1) {
+            scheduler.update(pending.clone(), now);
+            delays.push(scheduler.next_delay(&pending, now));
+        }
+        assert!(delays.windows(2).all(|w| w[0] <= w[1]), "the backoff must not shrink: {delays:?}");
+        assert!(delays.iter().all(|d| *d <= RETRY_BACKOFF_MAX), "the backoff must stay capped: {delays:?}");
+    }
 }

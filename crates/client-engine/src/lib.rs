@@ -405,7 +405,7 @@ impl ClientEngine {
             #[cfg(not(unix))]
             { 0 }
         };
-        let (local_map, _) = scan_local(&self.root, &rules, &cached, root_dev)?;
+        let (local_map, _, _skipped) = scan_local(&self.root, &rules, &cached, root_dev)?;
         let state = self.store.space_state(&session.space_key)?;
         let known_fv = state.map_or(session.filter_version as i64, |s| s.filter_version) as u32;
         let (_, _, _, entries) = fetch_snapshot(&mut session.framed, known_fv, &rt)?;
@@ -571,10 +571,24 @@ fn file_stamp(meta: &fs::Metadata, mtime_ns: i64) -> String {
     }
 }
 
-fn scan_local(root: &Path, rules: &CompiledFilters, cached: &[LocalEntryRecord], root_dev: u64) -> Result<(HashMap<String, LocalFile>, Vec<LocalEntryRecord>), String> {
+/// Result of one scan of the sync root: the usable files, the local cache
+/// records, and the notes about files that had to be skipped.
+type ScanResult = (HashMap<String, LocalFile>, Vec<LocalEntryRecord>, Vec<String>);
+
+/// Scans the sync root. Files that cannot be represented by the protocol (a
+/// symlink, a name the path rules reject) are skipped and reported instead of
+/// aborting the scan: one such file must never block every other file of the
+/// directory from syncing.
+fn scan_local(
+    root: &Path,
+    rules: &CompiledFilters,
+    cached: &[LocalEntryRecord],
+    root_dev: u64,
+) -> Result<ScanResult, String> {
     let cache_map: HashMap<&str, &LocalEntryRecord> = cached.iter().map(|r| (r.path.as_str(), r)).collect();
     let mut map = HashMap::new();
     let mut records = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
     for entry in WalkDir::new(root)
         .follow_root_links(false)
         .into_iter()
@@ -591,7 +605,8 @@ fn scan_local(root: &Path, rules: &CompiledFilters, cached: &[LocalEntryRecord],
             continue;
         }
         if entry.file_type().is_symlink() {
-            return Err(format!("同步目录包含符号链接：{}", entry.path().display()));
+            skipped.push(format!("跳过符号链接：{}", entry.path().display()));
+            continue;
         }
         let rel = entry.path().strip_prefix(root).map_err(|err| err.to_string())?
             .to_str().ok_or("文件名不是 UTF-8")?
@@ -600,12 +615,20 @@ fn scan_local(root: &Path, rules: &CompiledFilters, cached: &[LocalEntryRecord],
         if rules.excludes(&name, entry.file_type().is_dir()) {
             continue;
         }
+        // A name the protocol cannot represent (illegal separator, reserved
+        // Windows name, ...) would make the server reject the WHOLE batch.
+        // Skip it here so the rest of the directory still syncs.
+        if let Err(reason) = validate_relative_path(&rel) {
+            skipped.push(format!("跳过无法表示的路径（{reason}）：{rel}"));
+            continue;
+        }
         let meta = entry.metadata().map_err(|err| err.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if meta.dev() != root_dev {
-                return Err(format!("禁止跨文件系统同步：{rel}"));
+                skipped.push(format!("跳过跨文件系统的文件：{rel}"));
+                continue;
             }
         }
         if meta.is_dir() || !meta.is_file() {
@@ -638,7 +661,7 @@ fn scan_local(root: &Path, rules: &CompiledFilters, cached: &[LocalEntryRecord],
         records.push(rec.clone());
         map.insert(rel, LocalFile { record: rec, hash, leaves });
     }
-    Ok((map, records))
+    Ok((map, records, skipped))
 }
 
 fn hash_hex(digest: Digest) -> String {
@@ -731,8 +754,11 @@ fn open_stream_hello(cfg: &ClientEngineConfig, client_id: String, rt: &Handle) -
         capabilities: CAP_ZSTD_SMALL | CAP_RANGE_DOWNLOAD,
         auth_token: cfg.auth_token.clone(),
     };
-    rt.block_on(framed.send(&ClientEnvelope { payload: Some(ClientPayload::Hello(hello)) })).map_err(|err| err.to_string())?;
-    let env: ServerEnvelope = rt.block_on(framed.recv()).map_err(|err| err.to_string())?.ok_or("服务端在握手时关闭连接")?;
+    rt.block_on(with_io_timeout(framed.send(&ClientEnvelope { payload: Some(ClientPayload::Hello(hello)) })))?
+        .map_err(|err| err.to_string())?;
+    let env: ServerEnvelope = rt.block_on(with_io_timeout(framed.recv()))?
+        .map_err(|err| err.to_string())?
+        .ok_or("服务端在握手时关闭连接")?;
     match env.payload {
         Some(ServerPayload::Welcome(w)) => Ok((framed, w)),
         Some(ServerPayload::Error(e)) => Err(format!("服务端拒绝连接（code={}）：{}", e.code, e.message)),
@@ -762,14 +788,34 @@ fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity
     })
 }
 
+/// Upper bound for a single request/response exchange. Without it a client
+/// waits forever when the server accepts the connection but never answers
+/// (e.g. the server process is stuck), and the sync worker stops reporting
+/// anything at all — the UI then looks frozen instead of showing a retry.
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs a future that talks to the server under [`IO_TIMEOUT`]. A server that
+/// accepts the connection but never answers must not block the sync worker
+/// forever: the round has to fail so the caller can reconnect and retry.
+async fn with_io_timeout<F>(fut: F) -> Result<F::Output, String>
+where
+    F: std::future::Future,
+{
+    tokio::time::timeout(IO_TIMEOUT, fut)
+        .await
+        .map_err(|_| "等待服务端响应超时（服务端无响应）".to_string())
+}
+
 fn send_req(framed: &mut TlsFramed, payload: ClientPayload, rt: &Handle) -> Result<(), String> {
-    rt.block_on(framed.send(&ClientEnvelope { payload: Some(payload) })).map_err(|err| err.to_string())
+    rt.block_on(with_io_timeout(framed.send(&ClientEnvelope { payload: Some(payload) })))?
+        .map_err(|err| err.to_string())
 }
 
 /// Like [`send_req`] but skips the flush. Use for UploadChunk bursts; call
 /// `rt.block_on(framed.flush())` explicitly after the last chunk in a group.
 fn send_chunk_no_flush(framed: &mut TlsFramed, payload: ClientPayload, rt: &Handle) -> Result<(), String> {
-    rt.block_on(framed.send_no_flush(&ClientEnvelope { payload: Some(payload) })).map_err(|err| err.to_string())
+    rt.block_on(with_io_timeout(framed.send_no_flush(&ClientEnvelope { payload: Some(payload) })))?
+        .map_err(|err| err.to_string())
 }
 
 /// Sends `PrepareUploads` in sub-batches bounded below `MAX_STREAM_FRAME` (4 MiB)
@@ -802,7 +848,9 @@ fn send_prepare_batched(framed: &mut TlsFramed, items: &[PrepareItem], rt: &Hand
 }
 
 fn recv_res(framed: &mut TlsFramed, rt: &Handle) -> Result<ServerPayload, String> {
-    let env: ServerEnvelope = rt.block_on(framed.recv()).map_err(|err| err.to_string())?.ok_or("服务端关闭了连接")?;
+    let env: ServerEnvelope = rt.block_on(with_io_timeout(framed.recv()))?
+        .map_err(|err| err.to_string())?
+        .ok_or("服务端关闭了连接")?;
     match env.payload {
         Some(ServerPayload::Error(e)) => Err(format!("服务端返回错误（code={}）：{}", e.code, e.message)),
         Some(payload) => Ok(payload),
@@ -1050,7 +1098,7 @@ fn upload_group(
     }
     // Flush all buffered frames before signalling completion. Pack frames are data
     // frames like `UploadChunk`, so their ids join this single `FinishUploads`.
-    rt.block_on(framed.flush()).map_err(|err| err.to_string())?;
+    rt.block_on(with_io_timeout(framed.flush()))?.map_err(|err| err.to_string())?;
     send_req(framed, ClientPayload::FinishUploads(FinishUploadsRequest { transfer_ids: finish_ids }), rt)?;
     match recv_res(framed, rt)? {
         ServerPayload::UploadsFinished(fin) => {
@@ -2097,7 +2145,14 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         #[cfg(not(unix))]
         { 0 }
     };
-    let (mut local_map, local_records) = scan_local(root, &rules, &cached_local, root_dev)?;
+    let (mut local_map, local_records, skipped) = scan_local(root, &rules, &cached_local, root_dev)?;
+    // Report the files that could not be synced so the user learns about them
+    // instead of silently wondering why a file never appears on the server.
+    for note in skipped {
+        if report.messages.len() < 50 {
+            report.messages.push(note);
+        }
+    }
     store.replace_local_cache(&space_key, &local_records)?;
 
     let need_snapshot = !state.base_initialized || session.need_snapshot;
