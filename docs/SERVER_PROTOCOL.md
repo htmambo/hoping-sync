@@ -23,10 +23,10 @@
 
 ## 2. 协议版本与能力协商
 
-- 协议版本为 `PROTOCOL_MAJOR = 1`、`PROTOCOL_MINOR = 0`，与 Cargo 包版本（`0.7.0`）解耦。
+- 协议版本为 `PROTOCOL_MAJOR = 1`、`PROTOCOL_MINOR = 1`，与 Cargo 包版本（`0.7.0`）解耦。
 - 客户端在 `Hello` 中发送 `min_major`、`max_major`、`max_minor`、`capabilities` 以及期望的 `space_name`、`last_server_rev`、`filter_version`、`device_name`、`client_id`、`auth_token`。服务端回 `Welcome { major, minor, space_id, head_rev, filter_version, max_frame, capabilities, root_identity, filter_json, client_id }`。
 - 版本区间协商取双方主版本交集的最高 `major`（低于任一方 `min_major` 则拒绝，报 `VersionIncompatible`），次版本取 `min(client.max_minor, server.max_minor)`。
-- `crates/proto` 预留了能力位常量 `CAP_QUIC = 1<<0`、`CAP_ZSTD_SMALL = 1<<1`、`CAP_FASTCDC = 1<<2`、`CAP_CAS = 1<<3`，但**当前握手双方实际发送的 `capabilities` 均为 `0`**，线上没有按位切换传输格式；这些位仅作未来兼容位预留。同一 `protocol_major` 内新增字段应使用新 tag 的默认值/可选字段保持向后解码。
+- 能力位常量定义在 `crates/proto`：`CAP_QUIC = 1<<0`、`CAP_ZSTD_SMALL = 1<<1`、`CAP_FASTCDC = 1<<2`、`CAP_CAS = 1<<3`。**自协议 1.1 起双方在握手中实际发送 `CAP_ZSTD_SMALL`**（客户端 `Hello.capabilities` 与服务端 `Welcome.capabilities` 均置该位）；其余三位仍为 `0`，仅作预留。客户端只有在 `Welcome.capabilities` 含 `CAP_ZSTD_SMALL` 时才走小文件打包通道，否则回退到逐文件 `UploadChunk`，因此新客户端可直连旧服务端。同一 `protocol_major` 内新增字段应使用新 tag 的默认值/可选字段保持向后解码。
 - 握手鉴权失败（令牌错误、Space 不存在、客户端已吊销等）通过拒绝握手返回错误，不进入后续帧状态机。
 
 ## 3. 字节流帧格式（`crates/proto/src/frame.rs`、`crates/net`）
@@ -43,7 +43,7 @@
 
 ## 4. 信封、条目与操作类型（`crates/proto/src/messages.rs`）
 
-- `ClientEnvelope` 的 `oneof payload`：`Hello`（tag 1）、`ClientBatch`（2）、`PrepareUploads`（3）、`UploadChunk`（4）、`FinishUploads`（5）、`DownloadFiles`（6）、`GetSnapshot`（7）。
+- `ClientEnvelope` 的 `oneof payload`：`Hello`（tag 1）、`ClientBatch`（2）、`PrepareUploads`（3）、`UploadChunk`（4）、`FinishUploads`（5）、`DownloadFiles`（6）、`GetSnapshot`（7）、`SmallPackUpload`（8，协议 1.1 新增）。
 - `ServerEnvelope` 的 `oneof payload`：`Welcome`（1）、`PreparedUploads`（2）、`UploadsFinished`（3）、`ClientBatchResult`（4）、`SnapshotPage`（5）、`DownloadFileStart`（6）、`DownloadChunk`（7）、`DownloadFileEnd`（8）、`Error(ErrorReply)`（9，`{ code, message, retry_after_ms }`）。
 - 条目 `kind`：`1 = file`（`KIND_FILE`）、`2 = dir`、`3 = deleted`（墓碑）。
 - `ClientOp` 字段：`op_id`、`path`、`op`、`base_kind`（`0 = 客户端此前不存在/absent`、`1 = file`、`2 = dir`、`3 = 墓碑`）、`base_size`、`base_hash`、`size`、`mtime_ns`、`content_hash`、`transfer_id`。
@@ -73,8 +73,9 @@
   ```
   其中 `local_client_id` 是本机 `client_index.sqlite3` 持久化的 UUID（区分不同客户端安装，不随重连变化）。它**不包含随机数**：同客户端同路径同内容在进程重启后重新生成相同 `transfer_id`，可命中服务端保留的 `ingest_sessions` 与 `ingest_ranges` 只补传缺失区间；而不同客户端即使上传相同路径、相同内容也得到不同 `transfer_id`，不会共享暂存 `.part` 或互相清理对方会话。服务端另外按连接维护 `ingest_owners` 与 `conn_id` 注册表：只允许向当前连接 `PrepareUploads` 注册过的 `transfer_id` 写 `UploadChunk`；若旧格式 outbox 遗留的同名 `transfer_id` 被其他活跃连接持有，提交时保留其会话行（引用计数保护）；上传失败且无人共享时清理会话与 `.part` 避免带毒区间导致空重传死循环。服务端在启动时及每 1 小时清理超过 24 小时且无人持有的 `state=0` 孤儿 ingest 会话与孤立 `.part` 文件。
 - **落盘频率（按实际代码）**：`PrepareUploads` 批量创建/核对会话使用 `open_ingest_batch` 在**单个 SQLite 事务**中完成；数据面 `recv_upload_stream` 在当前连接缓存已打开的暂存文件句柄与 `expected_size`，用位置写 `write_at` 写块字节，计算叶哈希后在内存累积：单 tid 达到 **32 MiB** 或全部暂存 tid 合计达到 **128 MiB** 时通过 `record_ingest_leaf_batches_multi` **单事务批量写入所有 `ingest_chunks` 并用 `RangeSet` 内存合并区间后批量替换 `ingest_ranges` 与精确 `received_bytes`**；`FinishUploads` 前把所有剩余 pending 跨 tid 合并为一次单事务落库。全程保持“先写文件数据，后提交 SQLite 记录”的不变量。
+- **小文件 zstd 聚合上传（`CAP_ZSTD_SMALL`，协议 1.1）**：客户端把“整文件缺失且 `0 < size <= SMALL_PACK_MAX_FILE`（256 KiB）”的文件按未压缩总量约 `SMALL_PACK_TARGET_BYTES`（2 MiB）切包，以 zstd level 1 压缩为单帧 `SmallPackUpload { codec = "zstd", uncompressed_size, payload, entries[] }`；每个 `SmallPackEntry { transfer_id, path, size, mtime_ns, content_hash, offset }` 描述该文件在解压缓冲中的位置。打包帧与 `UploadChunk` 一样只是数据帧（不单独回包），其 `transfer_id` 并入**同一条 `FinishUploads`**——上传流收到第一个 `FinishUploads` 即结束，所以打包项不得提前单独 `FinishUploads`，否则后续块帧无处可写。打包按连接各自进行：主会话连接与每条辅助并发流都只打包本组文件（保持多流并行度），不跨连接合并。服务端收到打包帧后先完整校验再落盘：`codec` 必须为 `zstd`、`entries` 非空、`0 < uncompressed_size <= SMALL_PACK_MAX_UNCOMPRESSED`（32 MiB）、每个条目 `0 < size <= SMALL_PACK_MAX_FILE`、`offset + size <= uncompressed_size`、条目区间互不重叠，并逐条核对会话归属（本连接 `PrepareUploads` 注册）、`space_id`/目标路径/`expected_size`/`expected_hash`/`mtime_ns` 与会话一致；随后以 `uncompressed_size` 为解压上限调用 `zstd::bulk::decompress`（压缩炸弹在此被拒），全部通过后才按条目 `write_at_pos` 写入暂存并登记 pending，走与 `UploadChunk` 相同的叶哈希、落库与 `FinishUploads` 收尾校验。
 - `UploadChunk` 校验：非空、不超出声明 `expected_size`，落库批量接口统一校验 `offset` 为 1 MiB 整数倍、块 ≤ 1 MiB、非最后一个叶块满 1 MiB。
-- `FinishUploads` 先释放对应缓存文件句柄，再按最多 16 个一波并发在 `spawn_blocking` 线程中执行收尾：核对区间覆盖完整、设置 mtime 并 `sync_all`，优先用 `ingest_chunks` 已有叶哈希聚合计算 `content_hash`（缺叶清单时如跨路径克隆则直接顺序读暂存文件计算全部叶哈希）并与 `expected_hash` 比对，最后在单事务内把叶哈希缓存进 `file_blocks`（`INSERT OR IGNORE`）并置 `state=1`。哈希或尺寸不符且无人共享的暂存会话与 `.part` 会被清理。
+- `FinishUploads` 先释放对应缓存文件句柄，再在 `spawn_blocking` 线程中并发校验本批文件，每条连接最多同时进行 16 个（一个完成即补下一个，不按固定批次等待）：核对区间覆盖完整、设置 mtime 并 `sync_all`，优先用 `ingest_chunks` 已有叶哈希聚合计算 `content_hash`（缺叶清单时如跨路径克隆则直接顺序读暂存文件计算全部叶哈希）并与 `expected_hash` 比对。**全部文件校验并刷盘之后**，才在单个事务内把通过校验的会话的叶哈希缓存进 `file_blocks`（`INSERT OR IGNORE`）并一并置 `state=1`；因此 `state=1` 仍然只在暂存内容已刷盘之后出现，校验阶段只走只读连接、不占用写锁。哈希或尺寸不符的文件单独记为失败，无人共享的暂存会话与 `.part` 会被清理，不影响同批其他文件。
 
 ## 7. 冲突与删除裁决（`hoping-sync-core::merge`）
 
@@ -138,7 +139,7 @@
    - 目标路径已是相同 `size + content_hash` 活文件：`skip_upload = true`，客户端不发字节，`reused_bytes += size`。
    - 否则在 `.hoping-sync-stage-srv/<transfer_id>.part` 准备稀疏暂存并打开/复用 `ingest_sessions`（`open_ingest_batch` 单事务批量处理；≥4 MiB 且带 `block_hashes` 时可先 `prefill_ingest_leaves` 服务端本地块复制，见第 10 节）。
    - 返回的 `missing_ranges` 是扁平 `[start, end)` 列表，客户端只上传这些区间对应的叶数据。
-3. 客户端按缺失区间连续发送 `UploadChunk { transfer_id, offset, data }`（无逐块确认响应），本批结束后发 `FinishUploads { transfer_ids }` → 服务端逐叶写盘、校验并回 `UploadsFinished`。
+3. 客户端按缺失区间连续发送 `UploadChunk { transfer_id, offset, data }`（无逐块确认响应）；整文件缺失的小文件在服务端声明 `CAP_ZSTD_SMALL` 时改由 `SmallPackUpload` 帧承载。本批结束后发 `FinishUploads { transfer_ids }` → 服务端逐叶写盘、校验并回 `UploadsFinished`。
    - 多流并发上传时：先做一次统一 `PrepareUploads`（此时已完成差分/秒传计算与 `missing_ranges` 分配），随后按文件 LPT 分组。第 1 组在主会话连接发块并 `FinishUploads`；其余组由 `std::thread::scope` 各自打开新 TLS 连接并完成 `Hello` 握手后，**先对本组发 `PrepareUploads` 再发块与 `FinishUploads`**（保证这些辅助连接在服务端也进入上传状态机），最后主会话统一发 `ClientBatch` 提交全部已就绪暂存。辅助组失败记录到失败表，对应项留在 `outbox` 下轮重试；主会话第 0 组失败则整轮报错走重连退避。
 4. `ClientBatch { client_cursor, filter_version, ops, wait_ms }`（可为空 `ops` 用于纯拉取/长轮询）→ 服务端在**该 Space 短提交锁**内依次：
    - 重读 `space` 并校验 `filter_version`（不一致直接回 `need_snapshot = true`，`ack = None`）；
@@ -186,7 +187,8 @@
   - `prefill_ingest_leaves` 只允许写入 `received_bytes == 0`（尚无任何区间记录）的全新会话，防止覆盖已有续传进度。预填完成后未变区间已进入 `ingest_ranges`，若后续中断重连，缺失区间仍只含未上传的变化块。基准文件读取/校验异常或预填写入失败时在不写预填记录的前提下退回常规区间上传（返回当前缺失区间，不导致整批 `PrepareUploads` 失败）。
   - 当前差分为**固定 1 MiB 偏移**：对文件头插入导致后续内容整体偏移的场景命中率有限（FastCDC 可变长分块列为后续增强）。
 - **复用指标**：`SyncReport.reused_bytes` 累加 `skip_upload` 免传整文件字节与差分免传未变叶字节（`size - needed`）。桌面卡片摘要格式为 `上传 {} · 下载 {} · 删除保护/回收 {} · 冲突 {} · 实际上传 {} · 下载字节 {} · 版本 {}`，当 `reused_bytes > 0` 时末尾追加 ` · 本地复用省传 {} 字节`。
-- **多流分组原则**：客户端 `transfer_streams` 默认 4、钳制 1–8；上传与下载均按文件大小/剩余字节 LPT 均衡分组、**按文件独占**分配到某一条连接（单个大文件不跨流并行分片），避免多个连接对同一 `transfer_id` 并发 `FinishUploads` 的竞态。
+- **多流分组原则**：客户端 `transfer_streams` 默认 4、钳制 1–8；下载按文件大小、上传按“剩余字节 + 每文件 1 MiB 固定开销当量”做 LPT 均衡分组（小文件的耗时主要来自每文件固定开销而非字节数，只按字节分组会让小文件多的一条连接成为最慢的流）、**按文件独占**分配到某一条连接（单个大文件不跨流并行分片），避免多个连接对同一 `transfer_id` 并发 `FinishUploads` 的竞态。
+- **单批规模**：`MAX_BATCH_OPS`（2000，定义在 `crates/proto`）是服务端接受的单个 `ClientBatch` 操作数上限，客户端每轮从 outbox 取出的操作数与之相同，因此一批文件不超过 2000 个时可以在一轮内完成提交。
 
 ## 11. 桌面集成、日志与托盘
 

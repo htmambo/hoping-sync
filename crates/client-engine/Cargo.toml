@@ -14,6 +14,7 @@ hoping-sync-net = { path = "../net" }
 hoping-sync-proto = { path = "../proto" }
 notify = { workspace = true }
 prost = { workspace = true }
+zstd = "0.13"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

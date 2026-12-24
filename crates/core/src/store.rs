@@ -967,6 +967,13 @@ pub struct TokenIdentity {
 }
 
 #[derive(Clone, Debug)]
+/// One ingest session verified by the upload finish stage, ready to be marked.
+pub struct IngestReady<'a> {
+    pub transfer_id: &'a str,
+    pub size: u64,
+    pub leaves: &'a [Digest],
+}
+
 pub struct IngestInfo {
     pub transfer_id: String,
     pub space_id: i64,
@@ -1228,34 +1235,7 @@ impl ServerStore {
     /// Returns the ordered leaf hashes when every expected leaf chunk row is
     /// present, or `None` when leaves must be hashed directly from the staged file.
     pub fn ingest_leaf_hashes_if_complete(&self, transfer_id: &str) -> Result<Option<Vec<Digest>>, String> {
-        use crate::hash::{expected_leaves, leaf_hash};
-        let info = self.ingest_info(transfer_id)?.ok_or("上传会话不存在")?;
-        if info.expected_size == 0 {
-            return Ok(Some(vec![leaf_hash(&[])]));
-        }
-        let expected_count = expected_leaves(info.expected_size);
-        let mut stmt = self
-            .conn
-            .prepare("SELECT idx, leaf_hash FROM ingest_chunks WHERE transfer_id=?1 ORDER BY idx")
-            .map_err(|err| err.to_string())?;
-        let rows = stmt
-            .query_map(params![transfer_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
-            .map_err(|err| err.to_string())?;
-        let mut hashes = Vec::new();
-        for (pos, row) in rows.enumerate() {
-            if pos as u64 >= expected_count {
-                return Ok(None);
-            }
-            let (idx, blob) = row.map_err(|err| err.to_string())?;
-            if idx as u64 != pos as u64 {
-                return Ok(None);
-            }
-            hashes.push(digest_from_slice(&blob)?);
-        }
-        if hashes.len() as u64 != expected_count {
-            return Ok(None);
-        }
-        Ok(Some(hashes))
+        query_ingest_leaf_hashes_if_complete(&self.conn, transfer_id)
     }
 
     pub fn stale_ingest_sessions(&self, before_ts: i64) -> Result<Vec<IngestInfo>, String> {
@@ -1326,24 +1306,32 @@ impl ServerStore {
         Ok(())
     }
 
-    /// Marks an ingest session ready and caches its block hashes in a single transaction.
-    pub fn complete_ingest_with_cache(&mut self, transfer_id: &str, size: u64, leaves: &[Digest]) -> Result<(), String> {
-        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
-        let expected_hash: Option<Vec<u8>> = tx
-            .query_row("SELECT expected_hash FROM ingest_sessions WHERE transfer_id=?1", params![transfer_id], |row| row.get(0))
-            .optional()
-            .map_err(|err| err.to_string())?;
-        if let Some(hash) = expected_hash {
-            let mut stmt = tx
-                .prepare("INSERT OR IGNORE INTO file_blocks(content_hash,block_index,size,leaf_hash) VALUES(?1,?2,?3,?4)")
-                .map_err(|err| err.to_string())?;
-            for (idx, h) in leaves.iter().enumerate() {
-                stmt.execute(params![hash.as_slice(), to_i64(idx as u64)?, to_i64(size)?, h.as_slice()])
-                    .map_err(|err| err.to_string())?;
-            }
+    /// Marks every verified ingest session ready and caches its block hashes in
+    /// ONE transaction. Callers must have fsynced each staged file before this:
+    /// `state=1` is what lets a later commit rename the staged file into place.
+    pub fn complete_ingest_batch<'a>(&mut self, ready: &[IngestReady<'a>]) -> Result<(), String> {
+        if ready.is_empty() {
+            return Ok(());
         }
-        tx.execute("UPDATE ingest_sessions SET state=1, updated_at=?2 WHERE transfer_id=?1", params![transfer_id, now_secs()])
-            .map_err(|err| err.to_string())?;
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let now = now_secs();
+        for item in ready {
+            let expected_hash: Option<Vec<u8>> = tx
+                .query_row("SELECT expected_hash FROM ingest_sessions WHERE transfer_id=?1", params![item.transfer_id], |row| row.get(0))
+                .optional()
+                .map_err(|err| err.to_string())?;
+            if let Some(hash) = expected_hash {
+                let mut stmt = tx
+                    .prepare("INSERT OR IGNORE INTO file_blocks(content_hash,block_index,size,leaf_hash) VALUES(?1,?2,?3,?4)")
+                    .map_err(|err| err.to_string())?;
+                for (idx, h) in item.leaves.iter().enumerate() {
+                    stmt.execute(params![hash.as_slice(), to_i64(idx as u64)?, to_i64(item.size)?, h.as_slice()])
+                        .map_err(|err| err.to_string())?;
+                }
+            }
+            tx.execute("UPDATE ingest_sessions SET state=1, updated_at=?2 WHERE transfer_id=?1", params![item.transfer_id, now])
+                .map_err(|err| err.to_string())?;
+        }
         tx.commit().map_err(|err| err.to_string())
     }
 
@@ -1868,6 +1856,36 @@ impl Clone for ServerStoreReader {
     }
 }
 
+fn query_ingest_leaf_hashes_if_complete(conn: &Connection, transfer_id: &str) -> Result<Option<Vec<Digest>>, String> {
+    use crate::hash::{expected_leaves, leaf_hash};
+    let info = query_ingest_info(conn, transfer_id)?.ok_or("上传会话不存在")?;
+    if info.expected_size == 0 {
+        return Ok(Some(vec![leaf_hash(&[])]));
+    }
+    let expected_count = expected_leaves(info.expected_size);
+    let mut stmt = conn
+        .prepare("SELECT idx, leaf_hash FROM ingest_chunks WHERE transfer_id=?1 ORDER BY idx")
+        .map_err(|err| err.to_string())?;
+    let rows = stmt
+        .query_map(params![transfer_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)))
+        .map_err(|err| err.to_string())?;
+    let mut hashes = Vec::new();
+    for (pos, row) in rows.enumerate() {
+        if pos as u64 >= expected_count {
+            return Ok(None);
+        }
+        let (idx, blob) = row.map_err(|err| err.to_string())?;
+        if idx as u64 != pos as u64 {
+            return Ok(None);
+        }
+        hashes.push(digest_from_slice(&blob)?);
+    }
+    if hashes.len() as u64 != expected_count {
+        return Ok(None);
+    }
+    Ok(Some(hashes))
+}
+
 impl ServerStoreReader {
     fn open_conn(&self) -> Result<Connection, String> {
         let conn = Connection::open(&self.db_path).map_err(|err| err.to_string())?;
@@ -1920,6 +1938,10 @@ impl ServerStoreReader {
 
     pub fn missing_ingest_ranges(&self, transfer_id: &str) -> Result<Vec<(u64, u64)>, String> {
         self.with_conn(|c| query_missing_ingest_ranges(c, transfer_id))
+    }
+
+    pub fn ingest_leaf_hashes_if_complete(&self, transfer_id: &str) -> Result<Option<Vec<Digest>>, String> {
+        self.with_conn(|c| query_ingest_leaf_hashes_if_complete(c, transfer_id))
     }
 
     pub fn snapshot_entries(&self, space_id: i64) -> Result<(i64, Vec<EntryRecord>), String> {
@@ -2046,6 +2068,93 @@ mod tests {
         assert_eq!(store.missing_ingest_ranges("t1").unwrap(), vec![(300, 500), (700, 1000)]);
         store.cleanup_ingest("t1").unwrap();
         assert!(store.missing_ingest_ranges("t1").is_err());
+    }
+
+    #[test]
+    fn complete_ingest_batch_marks_every_session_and_caches_leaves() {
+        let mut store = ServerStore::open_memory().unwrap();
+        for tid in ["t-a", "t-b"] {
+            store
+                .open_ingest(&IngestSpec {
+                    transfer_id: tid.into(),
+                    space_id: 1,
+                    target_path: format!("{tid}.bin"),
+                    expected_size: 1000,
+                    expected_hash: [7; 32],
+                    mtime_ns: 1,
+                    temp_path: format!("/tmp/{tid}.part"),
+                })
+                .unwrap();
+        }
+        // One 1000-byte file is a single leaf.
+        let leaves = vec![[3u8; 32]];
+        let ready = [
+            IngestReady { transfer_id: "t-a", size: 1000, leaves: &leaves },
+            IngestReady { transfer_id: "t-b", size: 1000, leaves: &leaves },
+        ];
+        store.complete_ingest_batch(&ready).unwrap();
+        for tid in ["t-a", "t-b"] {
+            let info = store.ingest_info(tid).unwrap().unwrap();
+            assert_eq!(info.state, 1, "{tid} must be ready");
+        }
+        // Both sessions share the content hash, so the block cache holds it once.
+        assert_eq!(store.cached_block_hashes([7; 32], 1000).unwrap(), Some(leaves));
+    }
+
+    #[test]
+    fn complete_ingest_batch_leaves_unlisted_sessions_untouched() {
+        let mut store = ServerStore::open_memory().unwrap();
+        for tid in ["t-done", "t-wait"] {
+            store
+                .open_ingest(&IngestSpec {
+                    transfer_id: tid.into(),
+                    space_id: 1,
+                    target_path: format!("{tid}.bin"),
+                    expected_size: 1000,
+                    expected_hash: [7; 32],
+                    mtime_ns: 1,
+                    temp_path: format!("/tmp/{tid}.part"),
+                })
+                .unwrap();
+        }
+        let leaves = vec![[3u8; 32]];
+        store.complete_ingest_batch(&[IngestReady { transfer_id: "t-done", size: 1000, leaves: &leaves }]).unwrap();
+        assert_eq!(store.ingest_info("t-done").unwrap().unwrap().state, 1);
+        // A file that failed verification is not listed and must stay not-ready.
+        assert_eq!(store.ingest_info("t-wait").unwrap().unwrap().state, 0);
+    }
+
+    #[test]
+    fn complete_ingest_batch_on_empty_list_is_a_noop() {
+        let mut store = ServerStore::open_memory().unwrap();
+        assert!(store.complete_ingest_batch(&[]).is_ok());
+    }
+
+    #[test]
+    fn reader_and_writer_agree_on_complete_leaf_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sqlite3");
+        let mut store = ServerStore::open(&path, false).unwrap();
+        store.open_ingest(&IngestSpec {
+            transfer_id: "t-r".into(),
+            space_id: 1,
+            target_path: "r.bin".into(),
+            expected_size: 1000,
+            expected_hash: [5; 32],
+            mtime_ns: 1,
+            temp_path: "/tmp/r.part".into(),
+        })
+        .unwrap();
+        store.record_ingest_leaf_batches_multi(&[("t-r".into(), vec![(0, 1000, [3u8; 32])])]).unwrap();
+        let reader = store.reader().expect("file-backed store exposes a reader");
+        // Both paths read the same rows and must agree.
+        let via_writer = store.ingest_leaf_hashes_if_complete("t-r").unwrap();
+        let via_reader = reader.ingest_leaf_hashes_if_complete("t-r").unwrap();
+        assert_eq!(via_writer, via_reader);
+        assert_eq!(via_writer, Some(vec![[3u8; 32]]));
+        // Unknown transfer ids behave the same on both paths.
+        assert!(store.ingest_leaf_hashes_if_complete("nope").is_err());
+        assert!(reader.ingest_leaf_hashes_if_complete("nope").is_err());
     }
 
     #[test]

@@ -27,7 +27,6 @@ use walkdir::WalkDir;
 type TlsFramed = FramedStream<tokio_rustls::TlsStream<TcpStream>>;
 const LOCAL_STAGE_DIR: &str = ".hoping-sync-stage";
 const LOCAL_TRASH_DIR: &str = ".hoping-sync-trash";
-const OUTBOX_BATCH_LIMIT: usize = 1_000;
 const PREP_FRAME_BUDGET: usize = 3 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -101,6 +100,8 @@ struct Session {
     filter_version: u32,
     filter_json: String,
     need_snapshot: bool,
+    /// Capability bits advertised by the server in `Welcome`.
+    server_caps: u64,
 }
 
 pub struct ClientEngine {
@@ -727,7 +728,7 @@ fn open_stream_hello(cfg: &ClientEngineConfig, client_id: String, rt: &Handle) -
         space_name: cfg.space_name.clone(),
         last_server_rev: 0,
         filter_version: 0,
-        capabilities: 0,
+        capabilities: CAP_ZSTD_SMALL,
         auth_token: cfg.auth_token.clone(),
     };
     rt.block_on(framed.send(&ClientEnvelope { payload: Some(ClientPayload::Hello(hello)) })).map_err(|err| err.to_string())?;
@@ -756,6 +757,7 @@ fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity
         server_client_id,
         filter_version: w.filter_version,
         filter_json: w.filter_json,
+        server_caps: w.capabilities,
         need_snapshot: false,
     })
 }
@@ -956,6 +958,12 @@ impl UploadWork {
     }
 }
 
+/// Stand-in for the per-file fixed cost of an upload (fsync, staging rows,
+/// finish transaction) expressed in "bytes of transfer time" so the LPT split
+/// balances by file count as well as by size. Without it a group of many small
+/// files looks cheap and becomes the slowest stream of the round.
+const UPLOAD_FIXED_COST_BYTES: u64 = 1024 * 1024;
+
 fn lpt_partition<T: Clone>(items: &[T], weights: &[u64], max_groups: usize) -> Vec<Vec<T>> {
     if items.is_empty() || max_groups <= 1 {
         return if items.is_empty() { Vec::new() } else { vec![items.to_vec()] };
@@ -977,11 +985,37 @@ type GroupUploadResult = (Vec<String>, Vec<(String, String)>, u64);
 type UploadGroupOut = (Vec<String>, Result<GroupUploadResult, String>);
 type UploadSummary = (HashSet<String>, HashMap<String, String>, u64);
 
-fn upload_group(framed: &mut TlsFramed, root: &Path, items: &[UploadWork], rt: &Handle) -> Result<GroupUploadResult, String> {
+
+fn upload_group(
+    framed: &mut TlsFramed,
+    root: &Path,
+    items: &[UploadWork],
+    rt: &Handle,
+    server_caps: u64,
+) -> Result<GroupUploadResult, String> {
+    // Small-file packing is negotiated per connection: whole-file transfers up to
+    // SMALL_PACK_MAX_FILE are buffered and sent as compressed packs, everything
+    // else (large, partially resumed, delta-prefilled) keeps chunked upload.
+    let packing = server_caps & CAP_ZSTD_SMALL != 0;
+    let is_packable = |w: &UploadWork| {
+        w.missing_ranges.len() == 2 && w.missing_ranges[0] == 0 && w.missing_ranges[1] == w.size
+            && w.size > 0 && w.size <= SMALL_PACK_MAX_FILE
+    };
+    // Every item is closed by FinishUploads, including empty files (no ranges
+    // to send) and items the server already filled: the server creates and
+    // commits their staging file from the id alone.
     let finish_ids: Vec<String> = items.iter().map(|w| w.transfer_id.clone()).collect();
     let mut bytes_uploaded = 0u64;
+    let mut pack = SmallPackBuilder::default();
     for w in items {
         if w.missing_ranges.is_empty() {
+            continue;
+        }
+        if packing && is_packable(w) {
+            pack.push(w);
+            if pack.raw_bytes >= SMALL_PACK_TARGET_BYTES {
+                bytes_uploaded += send_small_pack(framed, root, &mut pack, rt)?;
+            }
             continue;
         }
         let full = root.join(&w.path);
@@ -1011,7 +1045,11 @@ fn upload_group(framed: &mut TlsFramed, root: &Path, items: &[UploadWork], rt: &
             return Err(format!("文件在上传读取期间发生变化：{}", w.path));
         }
     }
-    // Flush all buffered UploadChunk frames before signalling completion.
+    if !pack.pending.is_empty() {
+        bytes_uploaded += send_small_pack(framed, root, &mut pack, rt)?;
+    }
+    // Flush all buffered frames before signalling completion. Pack frames are data
+    // frames like `UploadChunk`, so their ids join this single `FinishUploads`.
     rt.block_on(framed.flush()).map_err(|err| err.to_string())?;
     send_req(framed, ClientPayload::FinishUploads(FinishUploadsRequest { transfer_ids: finish_ids }), rt)?;
     match recv_res(framed, rt)? {
@@ -1027,27 +1065,93 @@ fn upload_group(framed: &mut TlsFramed, root: &Path, items: &[UploadWork], rt: &
     }
 }
 
+/// Whole-file small transfers waiting to be compressed into one `SmallPackUpload`.
+#[derive(Default)]
+struct SmallPackBuilder {
+    pending: Vec<UploadWork>,
+    raw_bytes: u64,
+}
+
+impl SmallPackBuilder {
+    fn push(&mut self, w: &UploadWork) {
+        self.raw_bytes += w.size;
+        self.pending.push(w.clone());
+    }
+}
+
+/// zstd level for small-file packs: low levels keep compression cheap on
+/// incompressible data while still removing the redundancy typical of text.
+const SMALL_PACK_ZSTD_LEVEL: i32 = 1;
+
+/// Reads the buffered files, compresses them into a single pack frame and
+/// returns the compressed size. The frame is a data frame like `UploadChunk`;
+/// the caller's `FinishUploads` already lists every item of the group.
+fn send_small_pack(
+    framed: &mut TlsFramed,
+    root: &Path,
+    pack: &mut SmallPackBuilder,
+    rt: &Handle,
+) -> Result<u64, String> {
+    let mut payload = Vec::with_capacity(pack.raw_bytes as usize);
+    let mut entries = Vec::with_capacity(pack.pending.len());
+    for w in &pack.pending {
+        let path = root.join(&w.path);
+        let mut file = File::open(&path).map_err(|err| format!("打开待打包文件失败 {}：{err}", w.path))?;
+        let before = file.metadata().map_err(|err| err.to_string())?;
+        if before.len() != w.size || system_time_to_nanos(before.modified().map_err(|err| err.to_string())?) != w.mtime_ns {
+            return Err(format!("文件在打包前已变化：{}", w.path));
+        }
+        let start = payload.len();
+        std::io::Read::read_to_end(&mut file, &mut payload).map_err(|err| err.to_string())?;
+        if (payload.len() - start) as u64 != w.size {
+            return Err(format!("文件在打包读取期间发生变化：{}", w.path));
+        }
+        entries.push(SmallPackEntry {
+            transfer_id: w.transfer_id.clone(),
+            path: w.path.clone(),
+            size: w.size,
+            mtime_ns: w.mtime_ns,
+            content_hash: w.content_hash.clone(),
+            offset: start as u64,
+        });
+    }
+    let compressed = zstd::bulk::compress(&payload, SMALL_PACK_ZSTD_LEVEL).map_err(|err| format!("打包压缩失败：{err}"))?;
+    let sent = compressed.len() as u64;
+    send_req(framed, ClientPayload::SmallPackUpload(SmallPackUpload {
+        codec: "zstd".into(),
+        uncompressed_size: payload.len() as u64,
+        payload: compressed,
+        entries,
+    }), rt)?;
+    pack.pending.clear();
+    pack.raw_bytes = 0;
+    Ok(sent)
+}
+
 fn upload_multi(
     session_framed: &mut TlsFramed,
     cfg: &ClientEngineConfig,
     root: &Path,
     work: Vec<UploadWork>,
     rt: &Handle,
+    server_caps: u64,
 ) -> Result<UploadSummary, String> {
     if work.is_empty() {
         return Ok((HashSet::new(), HashMap::new(), 0));
     }
-    let weights: Vec<u64> = work.iter().map(|w| w.pending_bytes().max(1)).collect();
+    let mut ok_set: HashSet<String> = HashSet::new();
+    let mut fail_map: HashMap<String, String> = HashMap::new();
+    let mut total_bytes = 0u64;
+    let weights: Vec<u64> = work.iter().map(|w| w.pending_bytes().saturating_add(UPLOAD_FIXED_COST_BYTES)).collect();
     let groups = lpt_partition(&work, &weights, cfg.transfer_streams.clamp(1, 8));
     if groups.len() <= 1 {
-        let (ok, failed, bytes) = upload_group(session_framed, root, &work, rt)?;
-        return Ok((ok.into_iter().collect(), failed.into_iter().collect(), bytes));
+        let (ok, failed, bytes) = upload_group(session_framed, root, &work, rt, server_caps)?;
+        ok_set.extend(ok);
+        fail_map.extend(failed);
+        return Ok((ok_set, fail_map, bytes));
     }
 
     let (first_group, rest_groups) = groups.split_first().unwrap();
-    let mut ok_set = HashSet::new();
-    let mut fail_map = HashMap::new();
-    let mut total_bytes = 0u64;
 
     std::thread::scope(|scope| -> Result<(), String> {
         let mut handles: Vec<std::thread::ScopedJoinHandle<'_, UploadGroupOut>> = Vec::new();
@@ -1072,13 +1176,13 @@ fn upload_multi(
                             helper_work.push(w2);
                         }
                     }
-                    upload_group(&mut helper, root, &helper_work, rt)
+                    upload_group(&mut helper, root, &helper_work, rt, server_caps)
                 })();
                 (tids, outcome)
             }));
         }
         // Main thread uploads group 0 concurrently over the session connection.
-        let main_outcome = upload_group(session_framed, root, first_group, rt);
+        let main_outcome = upload_group(session_framed, root, first_group, rt, server_caps);
         match main_outcome {
             Ok((ok, failed, bytes)) => {
                 ok_set.extend(ok);
@@ -1397,7 +1501,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         store.ack_outbox(&stale_outbox)?;
     }
 
-    let outbox = store.outbox_batch(OUTBOX_BATCH_LIMIT)?;
+    let outbox = store.outbox_batch(MAX_BATCH_OPS)?;
     let mut skip_upload_ids = HashSet::new();
     let mut ok_transfers = HashSet::new();
     let mut failed_transfers: HashMap<String, String> = HashMap::new();
@@ -1463,7 +1567,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 });
             }
         }
-        let (ok_set, fail_map, sent_bytes) = upload_multi(&mut session.framed, cfg, root, work, rt)?;
+        let (ok_set, fail_map, sent_bytes) = upload_multi(&mut session.framed, cfg, root, work, rt, session.server_caps)?;
         report.bytes_uploaded += sent_bytes;
         ok_transfers.extend(ok_set);
         failed_transfers.extend(fail_map);

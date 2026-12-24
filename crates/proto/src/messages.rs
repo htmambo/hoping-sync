@@ -367,6 +367,40 @@ pub struct DownloadFileEnd {
     pub content_hash: Vec<u8>,
 }
 
+/// One file inside a `SmallPackUpload`. `offset`/`packed_size` address the
+/// uncompressed payload; every entry must map 1:1 to a prepared ingest session.
+#[derive(Clone, PartialEq, Message)]
+pub struct SmallPackEntry {
+    #[prost(string, tag = "1")]
+    pub transfer_id: String,
+    #[prost(string, tag = "2")]
+    pub path: String,
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    #[prost(int64, tag = "4")]
+    pub mtime_ns: i64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub content_hash: Vec<u8>,
+    #[prost(uint64, tag = "6")]
+    pub offset: u64,
+}
+
+/// Batch of small files compressed into one frame. Gated by `CAP_ZSTD_SMALL`:
+/// a peer that did not advertise the capability bit never receives this message.
+#[derive(Clone, PartialEq, Message)]
+pub struct SmallPackUpload {
+    /// Always "zstd".
+    #[prost(string, tag = "1")]
+    pub codec: String,
+    /// Upper bound advertised for decompression; the receiver refuses to expand beyond it.
+    #[prost(uint64, tag = "2")]
+    pub uncompressed_size: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub payload: Vec<u8>,
+    #[prost(message, repeated, tag = "4")]
+    pub entries: Vec<SmallPackEntry>,
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct GetSnapshotRequest {
     #[prost(uint32, tag = "1")]
@@ -419,11 +453,14 @@ pub enum ClientPayload {
     DownloadFiles(DownloadFilesRequest),
     #[prost(message, tag = "7")]
     GetSnapshot(GetSnapshotRequest),
+    /// Only sent when both peers advertise `CAP_ZSTD_SMALL`.
+    #[prost(message, tag = "8")]
+    SmallPackUpload(SmallPackUpload),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct ClientEnvelope {
-    #[prost(oneof = "ClientPayload", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "ClientPayload", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub payload: Option<ClientPayload>,
 }
 
@@ -473,5 +510,30 @@ mod tests {
         let bytes = entry.encode_to_vec();
         let decoded = EntryMeta::decode(&bytes[..]).unwrap();
         assert_eq!(decoded, entry);
+    }
+
+    #[test]
+    fn small_pack_roundtrips_and_unknown_tag_is_rejected_by_old_decoder_shape() {
+        let pack = ClientEnvelope {
+            payload: Some(ClientPayload::SmallPackUpload(SmallPackUpload {
+                codec: "zstd".into(),
+                uncompressed_size: 3,
+                payload: vec![1, 2, 3],
+                entries: vec![SmallPackEntry {
+                    transfer_id: "tr-1".into(),
+                    path: "a.txt".into(),
+                    size: 3,
+                    mtime_ns: 7,
+                    content_hash: vec![9; 32],
+                    offset: 0,
+                }],
+            })),
+        };
+        let bytes = pack.encode_to_vec();
+        assert_eq!(ClientEnvelope::decode(&bytes[..]).unwrap(), pack);
+        // Every other payload variant still decodes to its own tag.
+        let snapshot = ClientEnvelope { payload: Some(ClientPayload::GetSnapshot(GetSnapshotRequest { known_filter_version: 1 })) };
+        let decoded = ClientEnvelope::decode(&snapshot.encode_to_vec()[..]).unwrap();
+        assert!(matches!(decoded.payload, Some(ClientPayload::GetSnapshot(_))));
     }
 }

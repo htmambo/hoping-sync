@@ -18,6 +18,7 @@ hoping-sync-core = { path = "../core" }
 hoping-sync-net = { path = "../net" }
 hoping-sync-proto = { path = "../proto" }
 libc = "0.2"
+zstd = "0.13"
 notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -203,7 +203,7 @@ class PackageServerTests(unittest.TestCase):
             # Entrypoint delegates non-serve commands to server binary via env override.
             env = dict(os.environ, HOPING_SYNC_SERVER_BIN=str(installed), HOPING_SYNC_DATA_DIR=str(data_dir))
             r_ep = run(["sh", str(ENTRYPOINT), "--data-dir", str(data_dir), "protocol-version"], env=env)
-            self.assertIn("protocol 1.0", r_ep.stdout)
+            self.assertIn("protocol 1.1", r_ep.stdout)
 
     def test_server_sigterm_exits_gracefully_with_code_zero(self):
         with tempfile.TemporaryDirectory() as td:

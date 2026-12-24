@@ -82,8 +82,9 @@ def sync_until_idle(client_bin, bundle, local_root, data_dir, max_rounds=30):
     }
 
 
-def write_small_tree(root: Path, count: int, size: int):
-    payload = os.urandom(size)
+def write_small_tree(root: Path, count: int, size: int, compressible: bool = False):
+    """`compressible` mimics text/source/config trees; default is incompressible random data."""
+    payload = (b"small file payload for compression benchmark\n" * (size // 8 + 1))[:size] if compressible else os.urandom(size)
     for i in range(count):
         sub = root / f"dir-{i % 64:03d}"
         sub.mkdir(parents=True, exist_ok=True)
@@ -98,6 +99,7 @@ def main():
     parser.add_argument("--small-size", type=int, default=16 * 1024)
     parser.add_argument("--delta-files", type=int, default=150)
     parser.add_argument("--large-mib", type=int, default=128)
+    parser.add_argument("--small-compressible", action="store_true", help="use compressible small-file content instead of random bytes")
     parser.add_argument("--work-dir")
     args = parser.parse_args()
 
@@ -127,7 +129,7 @@ def main():
         wait_port(port)
 
         # 1. Small files initial upload A->S and download S->B (loop until converged)
-        write_small_tree(aroot, args.small_files, args.small_size)
+        write_small_tree(aroot, args.small_files, args.small_size, args.small_compressible)
         r_up = sync_until_idle(client_bin, ba, aroot, base / "a-data")
         assert r_up["uploaded_files"] == args.small_files, f"small upload mismatch: {r_up}"
 
@@ -140,6 +142,8 @@ def main():
             "rounds": r_up["rounds"],
             "files_per_sec": round(args.small_files / r_up["seconds"], 1),
             "bytes": args.small_files * args.small_size,
+            "wire_bytes": r_up["bytes_uploaded"],
+            "compressible": args.small_compressible,
         }
         metrics["small_initial_download"] = {
             "files": args.small_files,

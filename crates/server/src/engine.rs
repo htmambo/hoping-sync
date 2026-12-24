@@ -7,7 +7,7 @@ use hoping_sync_core::rules::{
 };
 use hoping_sync_core::store::{
     ClientBatchCommit,
-    ClientChangeInput, CommitOutcome, EntryRecord, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf,
+    ClientChangeInput, CommitOutcome, EntryRecord, IngestReady, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf,
     ServerStore, ServerStoreReader,
     KIND_DELETED, KIND_DIR, KIND_FILE,
 };
@@ -30,7 +30,6 @@ use tokio::task::JoinSet;
 pub const STAGE_DIR_NAME: &str = ".hoping-sync-stage-srv";
 const TRASH_DIR_NAME: &str = ".hoping-sync-trash";
 const SNAPSHOT_PAGE_SIZE: usize = 1_000;
-const MAX_BATCH_OPS: usize = 2_000;
 const ORPHAN_INGEST_AGE_SECS: i64 = 24 * 60 * 60;
 
 type SyncFramed = FramedStream<tokio_rustls::TlsStream<TcpStream>>;
@@ -47,9 +46,16 @@ pub struct ServerRuntime {
     reader: Option<Arc<ServerStoreReader>>,
     next_conn_id: AtomicU64,
     ingest_owners: Mutex<HashMap<String, HashSet<u64>>>,
+    /// Capability bits announced in `Welcome`; tests lower it to emulate older servers.
+    advertised_caps: AtomicU64,
 }
 
 impl ServerRuntime {
+    /// Overrides the capability bits announced in `Welcome`.
+    pub fn set_advertised_capabilities(&self, caps: u64) {
+        self.advertised_caps.store(caps, Ordering::Relaxed);
+    }
+
     pub fn open(data_dir: &Path) -> Result<Arc<Self>, String> {
         let (_, store) = open_store(data_dir)?;
         let reader = store.reader().map(Arc::new);
@@ -63,6 +69,7 @@ impl ServerRuntime {
             reader,
             next_conn_id: AtomicU64::new(1),
             ingest_owners: Mutex::new(HashMap::new()),
+            advertised_caps: AtomicU64::new(CAP_ZSTD_SMALL),
         });
         runtime.recover_pending_batches(None)?;
         runtime.store().prune_file_blocks()?;
@@ -647,7 +654,7 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
         head_rev: space.head_rev,
         filter_version: space.filter_version,
         max_frame: MAX_STREAM_FRAME as u32,
-        capabilities: 0,
+        capabilities: runtime.advertised_caps.load(Ordering::Relaxed),
         root_identity: format!("{}:{}", space.root_dev, space.root_ino),
         filter_json: space.filter_json.clone(),
         client_id: identity.client_id.clone(),
@@ -994,6 +1001,41 @@ fn handle_prepare_uploads(
     Ok(PreparedUploads { items: out.into_iter().flatten().collect() })
 }
 
+/// Validates a small-file pack header and inflates its payload. Every bound is
+/// checked before decompression so a malicious frame cannot force a large
+/// allocation: the declared size caps both the buffer and zstd's output.
+fn inflate_small_pack(pack: &SmallPackUpload) -> Result<Vec<u8>, String> {
+    if pack.codec != "zstd" {
+        return Err(format!("不支持的打包压缩格式：{}", pack.codec));
+    }
+    if pack.entries.is_empty() {
+        return Err("打包内容为空".into());
+    }
+    if pack.uncompressed_size == 0 || pack.uncompressed_size > SMALL_PACK_MAX_UNCOMPRESSED {
+        return Err("打包解压尺寸超出允许范围".into());
+    }
+    if pack.payload.is_empty() {
+        return Err("打包压缩数据为空".into());
+    }
+    let mut covered: Vec<(u64, u64)> = Vec::with_capacity(pack.entries.len());
+    for entry in &pack.entries {
+        if entry.size == 0 || entry.size > SMALL_PACK_MAX_FILE {
+            return Err(format!("打包项 {} 的大小不满足小文件条件", entry.path));
+        }
+        let end = entry.offset.checked_add(entry.size).ok_or("打包项偏移溢出")?;
+        if end > pack.uncompressed_size {
+            return Err(format!("打包项 {} 超出声明的解压尺寸", entry.path));
+        }
+        covered.push((entry.offset, end));
+    }
+    covered.sort_unstable();
+    if covered.windows(2).any(|w| w[0].1 > w[1].0) {
+        return Err("打包项数据区间重叠".into());
+    }
+    zstd::bulk::decompress(&pack.payload, pack.uncompressed_size as usize)
+        .map_err(|err| format!("打包数据解压失败：{err}"))
+}
+
 async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, space_id: i64, conn_id: u64) -> Result<UploadsFinished, String> {
     const FLUSH_BYTES: u64 = 32 * 1024 * 1024;
     const GLOBAL_FLUSH_BYTES: u64 = 128 * 1024 * 1024;
@@ -1051,8 +1093,54 @@ async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, sp
                     runtime.store().record_ingest_leaf_batches_multi(&drained)?;
                 }
             }
+            Some(ClientPayload::SmallPackUpload(pack)) => {
+                // Validate the whole pack before writing a single byte: a bad entry
+                // rejects the pack without leaving partially written staging files.
+                let inflated = inflate_small_pack(&pack)?;
+                let mut writes: Vec<(String, u64, &[u8])> = Vec::with_capacity(pack.entries.len());
+                {
+                    let owners = runtime.ingest_owners.lock().unwrap_or_else(|e| e.into_inner());
+                    for entry in &pack.entries {
+                        if !owners.get(&entry.transfer_id).is_some_and(|set| set.contains(&conn_id)) {
+                            return Err(format!("打包项 {} 未在当前连接注册 PrepareUploads", entry.path));
+                        }
+                        let info = match runtime.reader() {
+                            Some(r) => r.ingest_info(&entry.transfer_id)?,
+                            None => runtime.store().ingest_info(&entry.transfer_id)?,
+                        }.ok_or_else(|| format!("打包项 {} 的上传会话不存在", entry.path))?;
+                        if info.space_id != space_id || info.target_path != entry.path {
+                            return Err(format!("打包项 {} 与上传会话不一致", entry.path));
+                        }
+                        if info.expected_size != entry.size || info.expected_hash.as_slice() != entry.content_hash.as_slice() {
+                            return Err(format!("打包项 {} 的大小或摘要与会话不符", entry.path));
+                        }
+                        let end = entry.offset.checked_add(entry.size).ok_or("打包项偏移溢出")?;
+                        if end > inflated.len() as u64 {
+                            return Err(format!("打包项 {} 超出解压数据范围", entry.path));
+                        }
+                        writes.push((entry.transfer_id.clone(), 0, &inflated[entry.offset as usize..end as usize]));
+                    }
+                }
+                for (tid, offset, data) in writes {
+                    if !open_files.contains_key(&tid) {
+                        let info = match runtime.reader() {
+                            Some(r) => r.ingest_info(&tid)?,
+                            None => runtime.store().ingest_info(&tid)?,
+                        }.ok_or("上传会话不存在")?;
+                        let file = OpenOptions::new().read(true).write(true).open(&info.temp_path).map_err(|err| err.to_string())?;
+                        open_files.insert(tid.clone(), (file, info.expected_size));
+                    }
+                    let file = &open_files.get(&tid).unwrap().0;
+                    write_at_pos(file, offset, data)?;
+                    let lhash = leaf_hash(data);
+                    let len = data.len() as u64;
+                    pending.entry(tid.clone()).or_default().push((offset, len, lhash));
+                    *pending_bytes.entry(tid.clone()).or_insert(0) += len;
+                    global_pending_bytes += len;
+                }
+            }
             Some(ClientPayload::FinishUploads(req)) => {
-                // Close cached handles before sync_all in finish_one_upload.
+                // Close cached handles before the verifiers fsync the staged files.
                 for tid in &req.transfer_ids {
                     open_files.remove(tid);
                 }
@@ -1062,44 +1150,62 @@ async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, sp
                     runtime.store().record_ingest_leaf_batches_multi(&drained)?;
                 }
                 pending_bytes.clear();
-                let mut results = Vec::with_capacity(req.transfer_ids.len());
-                // Parallelize fsync + hashing in blocking threads in bounded waves of 16.
-                for wave in req.transfer_ids.chunks(16) {
-                    let mut handles = Vec::with_capacity(wave.len());
-                    for tid in wave {
-                        let rt = runtime.store.clone();
-                        let reader = runtime.reader();
-                        let space_id_c = space_id;
-                        let tid_c = tid.clone();
-                        handles.push((tid.clone(), tokio::task::spawn_blocking(move || {
-                            finish_one_upload_via(&rt, reader.as_deref(), space_id_c, &tid_c)
-                        })));
-                    }
-                    for (tid, handle) in handles {
-                        match handle.await.map_err(|e| format!("上传收尾任务异常：{e}"))? {
-                            Ok(()) => results.push(UploadResult { transfer_id: tid, ok: true, error: String::new() }),
-                            Err(err) => {
-                                // A failed finish must not leave a "complete" range table with
-                                // corrupt content, or the next PrepareUploads would return
-                                // missing_ranges=[] and loop forever. Detach this connection's
-                                // ownership first, then clean session + `.part` only when no
-                                // OTHER active connection still owns the session.
-                                runtime.remove_connection_owners(conn_id, std::slice::from_ref(&tid));
-                                if !runtime.has_ingest_owners(&tid) {
-                                    if let Ok(Some(info)) = match runtime.reader() {
-                                        Some(r) => r.ingest_info(&tid),
-                                        None => runtime.store().ingest_info(&tid),
-                                    } {
-                                        if is_expected_stage_part(Path::new(&info.temp_path), &tid) {
-                                            let _ = fs::remove_file(&info.temp_path);
-                                        }
-                                    }
-                                    let _ = runtime.store().cleanup_ingest(&tid);
-                                }
-                                results.push(UploadResult { transfer_id: tid, ok: false, error: err });
-                            }
+                // Verify + fsync the files of the batch concurrently, at most
+                // FINISH_CONCURRENCY at a time. Each file keeps its own `sync_all`, so
+                // per-file durability is unchanged. Unlike the previous fixed waves of
+                // 16, a slot frees up as soon as one file finishes instead of the whole
+                // wave waiting for its slowest member.
+                const FINISH_CONCURRENCY: usize = 16;
+                let gate = Arc::new(tokio::sync::Semaphore::new(FINISH_CONCURRENCY));
+                type FinishOut = Result<(String, u64, Vec<Digest>), (String, String)>;
+                let mut handles: Vec<tokio::task::JoinHandle<FinishOut>> = Vec::with_capacity(req.transfer_ids.len());
+                for tid in &req.transfer_ids {
+                    let permit_fut = gate.clone().acquire_owned();
+                    let rt = runtime.store.clone();
+                    let reader = runtime.reader();
+                    let space_id_c = space_id;
+                    let tid_c = tid.clone();
+                    handles.push(tokio::spawn(async move {
+                        let _permit = permit_fut.await.map_err(|_| (tid_c.clone(), "上传收尾限流器已关闭".to_string()))?;
+                        let tid_task = tid_c.clone();
+                        let verified = tokio::task::spawn_blocking(move || {
+                            verify_staged_upload(&rt, reader.as_deref(), space_id_c, &tid_task)
+                        })
+                        .await
+                        .map_err(|e| (tid_c.clone(), format!("上传收尾任务异常：{e}")))?;
+                        match verified {
+                            Ok((size, leaves)) => Ok((tid_c, size, leaves)),
+                            Err(err) => Err((tid_c, err)),
+                        }
+                    }));
+                }
+                let mut results: Vec<UploadResult> = Vec::with_capacity(req.transfer_ids.len());
+                let mut verified: Vec<(String, u64, Vec<Digest>)> = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    match handle.await {
+                        Ok(Ok((tid, size, leaves))) => verified.push((tid, size, leaves)),
+                        Ok(Err((tid, err))) => {
+                            discard_failed_upload(runtime, conn_id, &tid);
+                            results.push(UploadResult { transfer_id: tid, ok: false, error: err });
+                        }
+                        Err(join_err) => {
+                            // The task itself panicked or was cancelled; every file it
+                            // covered is still at state=0, so the client retries them.
+                            return Err(format!("上传收尾任务异常：{join_err}"));
                         }
                     }
+                }
+                // Mark every verified file ready in ONE transaction. This runs after all
+                // of them were fsynced above, so `state=1` still never precedes durable
+                // content. A failure here leaves the whole batch at state=0 and is
+                // reported to the client, which retries.
+                let ready: Vec<IngestReady<'_>> = verified
+                    .iter()
+                    .map(|(tid, size, leaves)| IngestReady { transfer_id: tid, size: *size, leaves })
+                    .collect();
+                runtime.store().complete_ingest_batch(&ready)?;
+                for (tid, _, _) in verified {
+                    results.push(UploadResult { transfer_id: tid, ok: true, error:String::new() });
                 }
                 return Ok(UploadsFinished { results });
             }
@@ -1126,12 +1232,17 @@ fn hash_staged_file_leaves(path: &Path, expected_size: u64) -> Result<(Digest, V
     Ok((hash, leaves))
 }
 
-fn finish_one_upload_via(
+/// Verifies one staged upload and makes its content durable: size, content hash
+/// (from the leaf hashes recorded while writing, or by re-reading the file),
+/// mtime, then `sync_all`. It does not write to the database apart from reads,
+/// so the files of a batch are verified and flushed in parallel.
+/// Returns the file size and its leaf hashes for the readiness transaction.
+fn verify_staged_upload(
     store_arc: &Arc<Mutex<ServerStore>>,
     reader: Option<&ServerStoreReader>,
     space_id: i64,
     tid: &str,
-) -> Result<(), String> {
+) -> Result<(u64, Vec<Digest>), String> {
     let info = match reader {
         Some(r) => r.ingest_info(tid)?,
         None => store_arc.lock().unwrap_or_else(|e| e.into_inner()).ingest_info(tid)?,
@@ -1158,8 +1269,13 @@ fn finish_one_upload_via(
     file.sync_all().map_err(|err| err.to_string())?;
     drop(file);
 
-    let cached_leaves = store_arc.lock().unwrap_or_else(|e| e.into_inner()).ingest_leaf_hashes_if_complete(tid)?;
-    let (computed, leaves_for_cache) = match cached_leaves {
+    // Reads only, so they go through the pooled read-only connections instead of
+    // serializing every parallel verifier on the single writer lock.
+    let cached_leaves = match reader {
+        Some(r) => r.ingest_leaf_hashes_if_complete(tid)?,
+        None => store_arc.lock().unwrap_or_else(|e| e.into_inner()).ingest_leaf_hashes_if_complete(tid)?,
+    };
+    let (computed, leaves) = match cached_leaves {
         Some(leaves) => {
             let h = content_hash_from_leaves(info.expected_size, &leaves)?;
             (h, leaves)
@@ -1169,10 +1285,26 @@ fn finish_one_upload_via(
     if computed != info.expected_hash {
         return Err("暂存内容摘要与声明不符".into());
     }
-    store_arc
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .complete_ingest_with_cache(tid, info.expected_size, &leaves_for_cache)
+    Ok((info.expected_size, leaves))
+}
+
+/// Drops a failed finish without leaving a "complete" range table over corrupt
+/// content (the next PrepareUploads would then return missing_ranges=[] and
+/// loop forever). Detaches this connection's ownership first, then cleans the
+/// session and `.part` only when no OTHER active connection still owns it.
+fn discard_failed_upload(runtime: &ServerRuntime, conn_id: u64, tid: &str) {
+    runtime.remove_connection_owners(conn_id, std::slice::from_ref(&tid.to_string()));
+    if !runtime.has_ingest_owners(tid) {
+        if let Ok(Some(info)) = match runtime.reader() {
+            Some(r) => r.ingest_info(tid),
+            None => runtime.store().ingest_info(tid),
+        } {
+            if is_expected_stage_part(Path::new(&info.temp_path), tid) {
+                let _ = fs::remove_file(&info.temp_path);
+            }
+        }
+        let _ = runtime.store().cleanup_ingest(tid);
+    }
 }
 
 fn handle_client_batch_sync(
@@ -1415,4 +1547,161 @@ async fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: Downlo
         })) }).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod finish_stage_tests {
+    use super::*;
+    use hoping_sync_core::hash::{content_hash_from_leaves, leaf_hash};
+    use hoping_sync_core::store::IngestSpec;
+
+    /// Opens two ingest sessions backed by real staging files: `good` holds the
+    /// content its session declares, `bad` holds different bytes of the same size.
+    fn staged_pair(store: &Arc<Mutex<ServerStore>>, dir: &Path) -> (String, String) {
+        let good_bytes = b"staged content that matches its declared hash";
+        let mut bad_bytes = *b"staged content that matches its declared hash";
+        bad_bytes[0] ^= 0xff;
+        let leaves = vec![leaf_hash(good_bytes)];
+        let good_hash = content_hash_from_leaves(good_bytes.len() as u64, &leaves).unwrap();
+        let mut guard = store.lock().unwrap();
+        for (tid, body, declared) in [("tr-good", good_bytes, good_hash), ("tr-bad", &bad_bytes, good_hash)] {
+            let part = dir.join(format!("{tid}.part"));
+            fs::write(&part, body).unwrap();
+            guard
+                .open_ingest(&IngestSpec {
+                    transfer_id: tid.into(),
+                    space_id: 1,
+                    target_path: format!("{tid}.bin"),
+                    expected_size: body.len() as u64,
+                    expected_hash: declared,
+                    mtime_ns: 1,
+                    temp_path: part.to_string_lossy().into_owned(),
+                })
+                .unwrap();
+            // Record the bytes the server would have hashed while receiving them.
+            guard
+                .record_ingest_leaf_batches_multi(&[(tid.to_string(), vec![(0, body.len() as u64, leaf_hash(body))])])
+                .unwrap();
+        }
+        ("tr-good".to_string(), "tr-bad".to_string())
+    }
+
+    #[test]
+    fn verifier_accepts_matching_content_and_rejects_mismatch_without_marking_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(ServerStore::open_memory().unwrap()));
+        let (good, bad) = staged_pair(&store, dir.path());
+
+        let (size, leaves) = verify_staged_upload(&store, None, 1, &good).unwrap();
+        assert_eq!(size, b"staged content that matches its declared hash".len() as u64);
+        assert_eq!(leaves.len(), 1);
+
+        let err = verify_staged_upload(&store, None, 1, &bad).unwrap_err();
+        assert!(err.contains("摘要"), "{err}");
+
+        // Verifying never flips the readiness flag by itself.
+        let guard = store.lock().unwrap();
+        assert_eq!(guard.ingest_info(&good).unwrap().unwrap().state, 0);
+        assert_eq!(guard.ingest_info(&bad).unwrap().unwrap().state, 0);
+    }
+
+    #[test]
+    fn verifier_rejects_a_session_that_belongs_to_another_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(ServerStore::open_memory().unwrap()));
+        let (good, _) = staged_pair(&store, dir.path());
+        let err = verify_staged_upload(&store, None, 2, &good).unwrap_err();
+        assert!(err.contains("Space"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod small_pack_tests {
+    use super::*;
+
+    fn entry(tid: &str, size: u64, offset: u64) -> SmallPackEntry {
+        SmallPackEntry {
+            transfer_id: tid.into(),
+            path: format!("{tid}.txt"),
+            size,
+            mtime_ns: 1,
+            content_hash: vec![0; 32],
+            offset,
+        }
+    }
+
+    fn pack(data: &[u8], entries: Vec<SmallPackEntry>, declared: u64) -> SmallPackUpload {
+        SmallPackUpload {
+            codec: "zstd".into(),
+            uncompressed_size: declared,
+            payload: zstd::bulk::compress(data, 3).unwrap(),
+            entries,
+        }
+    }
+
+    #[test]
+    fn valid_pack_inflates_to_original_bytes() {
+        let data = b"hello small pack world";
+        let p = pack(data, vec![entry("tr-a", 5, 0), entry("tr-b", 17, 5)], data.len() as u64);
+        assert_eq!(inflate_small_pack(&p).unwrap(), data);
+    }
+
+    #[test]
+    fn zip_bomb_with_tiny_declared_size_is_rejected_without_allocating() {
+        // 64 MiB of zeros compresses to a few hundred bytes; declaring a small
+        // size must fail rather than expand to the real payload size.
+        let bomb = vec![0u8; 64 * 1024 * 1024];
+        let compressed = zstd::bulk::compress(&bomb, 3).unwrap();
+        assert!(compressed.len() < 4096);
+        let p = SmallPackUpload {
+            codec: "zstd".into(),
+            uncompressed_size: 1024,
+            payload: compressed,
+            entries: vec![entry("tr-a", 1024, 0)],
+        };
+        assert!(inflate_small_pack(&p).is_err());
+    }
+
+    #[test]
+    fn oversized_missing_overlapping_and_unknown_codec_packs_are_rejected() {
+        let data = b"abcdefghij";
+        let full = data.len() as u64;
+        // Declared size above the hard ceiling.
+        let p = SmallPackUpload {
+            codec: "zstd".into(),
+            uncompressed_size: SMALL_PACK_MAX_UNCOMPRESSED + 1,
+            payload: zstd::bulk::compress(data, 3).unwrap(),
+            entries: vec![entry("tr-a", full, 0)],
+        };
+        assert!(inflate_small_pack(&p).is_err());
+        // Overlapping entries.
+        let p = pack(data, vec![entry("tr-a", 6, 0), entry("tr-b", 6, 4)], full);
+        assert!(inflate_small_pack(&p).unwrap_err().contains("重叠"));
+        // Entry runs past the declared size.
+        let p = pack(data, vec![entry("tr-a", 11, 0)], full);
+        assert!(inflate_small_pack(&p).is_err());
+        // Entry larger than the per-file limit.
+        let p = SmallPackUpload {
+            codec: "zstd".into(),
+            uncompressed_size: SMALL_PACK_MAX_FILE + 1,
+            payload: vec![0],
+            entries: vec![entry("tr-a", SMALL_PACK_MAX_FILE + 1, 0)],
+        };
+        assert!(inflate_small_pack(&p).is_err());
+        // Unsupported codec and empty pack.
+        let mut p = pack(data, vec![entry("tr-a", full, 0)], full);
+        p.codec = "gzip".into();
+        assert!(inflate_small_pack(&p).is_err());
+        let mut p = pack(data, vec![entry("tr-a", full, 0)], full);
+        p.entries.clear();
+        assert!(inflate_small_pack(&p).is_err());
+    }
+
+    #[test]
+    fn truncated_payload_is_rejected() {
+        let data = b"some content that is long enough to matter";
+        let mut p = pack(data, vec![entry("tr-a", data.len() as u64, 0)], data.len() as u64);
+        p.payload.truncate(p.payload.len() / 2);
+        assert!(inflate_small_pack(&p).is_err());
+    }
 }

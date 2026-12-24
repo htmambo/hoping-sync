@@ -1,6 +1,7 @@
 use hoping_sync_client_engine::{ClientEngine, ClientEngineConfig, SyncReport};
 use hoping_sync_core::hash::{hex_digest, leaf_hash, ContentHasher, LEAF_SIZE};
 use hoping_sync_core::store::{IngestSpec, PrefillLeaf};
+use hoping_sync_proto::CAP_ZSTD_SMALL;
 use hoping_sync_server::engine::{serve_tcp, ServerRuntime, STAGE_DIR_NAME};
 use hoping_sync_server::{init_data_dir, inspect_root, open_store};
 use std::collections::BTreeMap;
@@ -32,6 +33,10 @@ impl TestServer {
     }
 
     async fn start_in(base: &Path, delete_propagation: bool) -> Self {
+        Self::start_with_caps(base, delete_propagation, CAP_ZSTD_SMALL).await
+    }
+
+    async fn start_with_caps(base: &Path, delete_propagation: bool, caps: u64) -> Self {
         let data_dir = base.join("server-data");
         let sync_root = base.join("server-root");
         fs::create_dir_all(&sync_root).unwrap();
@@ -42,6 +47,7 @@ impl TestServer {
         drop(store);
 
         let runtime = ServerRuntime::open(&data_dir).unwrap();
+        runtime.set_advertised_capabilities(caps);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown, rx) = watch::channel(false);
@@ -665,7 +671,14 @@ async fn same_batch_duplicate_content_paths_and_multi_stream_transfer() {
     }
     let up = a.sync_once().await.unwrap();
     assert_eq!(up.uploaded_files, 16, "{up:?}");
-    assert_eq!(up.bytes_uploaded, expected_bytes, "{up:?}");
+    // Small files now travel as zstd packs, so the wire total is at most the raw
+    // total; the 2 MiB files are too large to pack and still count in full.
+    let packable_bytes: u64 = expected_files.values().filter(|b| b.len() as u64 <= hoping_sync_proto::SMALL_PACK_MAX_FILE).map(|b| b.len() as u64).sum();
+    assert!(
+        up.bytes_uploaded <= expected_bytes && up.bytes_uploaded >= expected_bytes - packable_bytes,
+        "uploaded bytes must be bounded by raw size, got {} (raw {}, packable {}): {up:?}",
+        up.bytes_uploaded, expected_bytes, packable_bytes
+    );
     for (rel, bytes) in &expected_files {
         assert_eq!(&fs::read(server.sync_root.join(rel)).unwrap(), bytes);
     }
@@ -797,6 +810,68 @@ async fn concurrent_clients_uploading_identical_content_do_not_clobber_shared_se
     assert_eq!(b_copy.bytes_uploaded, 0);
     assert_eq!(b_copy.reused_bytes, size as u64);
     assert_eq!(fs::read(server.sync_root.join("copies/clone-of-same.bin")).unwrap(), data);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_files_travel_as_one_compressed_pack_and_match_byte_for_byte() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("pc-a");
+    let mut client = make_client(&temp, "pc-pack", &server, &token);
+    let root = temp.path().join("pc-pack-root");
+
+    // Highly compressible text files: several packs' worth, all under the per-file limit.
+    let mut expected = BTreeMap::new();
+    let mut raw_total = 0usize;
+    for i in 0..40 {
+        let body = format!("small file {i:03}\n").repeat(2000);
+        let bytes = body.into_bytes();
+        raw_total += bytes.len();
+        let rel = format!("pack/dir-{:02}/f-{i:03}.txt", i % 5);
+        fs::create_dir_all(root.join(&rel).parent().unwrap()).unwrap();
+        fs::write(root.join(&rel), &bytes).unwrap();
+        expected.insert(rel, bytes);
+    }
+
+    let report = client.sync_once().await.unwrap();
+    assert_eq!(report.uploaded_files, 40, "{report:?}");
+    for (rel, bytes) in &expected {
+        assert_eq!(&fs::read(server.sync_root.join(rel)).unwrap(), bytes, "content mismatch for {rel}");
+    }
+    // The whole batch fit in one or two packs; compression must have cut the wire size
+    // well below the raw size, proving the pack path (not per-file chunks) was used.
+    assert!(
+        report.bytes_uploaded < raw_total as u64 / 4,
+        "expected compressed upload far below raw size, raw={raw_total} uploaded={} : {report:?}",
+        report.bytes_uploaded
+    );
+
+    // Re-syncing an unchanged tree uploads nothing.
+    let idle = client.sync_once().await.unwrap();
+    assert_eq!(idle.bytes_uploaded, 0, "{idle:?}");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_without_small_pack_capability_receives_plain_chunks() {
+    let temp = tempdir().unwrap();
+    // A server that announces no capability bits, like the previous protocol release.
+    let server = TestServer::start_with_caps(temp.path(), true, 0).await;
+    let token = server.issue_token("pc-legacy");
+
+    let mut client = make_client(&temp, "pc-legacy", &server, &token);
+    let root = temp.path().join("pc-legacy-root");
+    let bytes = "legacy path content\n".repeat(500).into_bytes();
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("legacy.txt"), &bytes).unwrap();
+
+    let report = client.sync_once().await.unwrap();
+    assert_eq!(report.uploaded_files, 1, "{report:?}");
+    assert_eq!(report.bytes_uploaded, bytes.len() as u64, "no compression without the capability bit: {report:?}");
+    assert_eq!(fs::read(server.sync_root.join("legacy.txt")).unwrap(), bytes);
 
     server.stop().await;
 }

@@ -22,7 +22,7 @@ fn server_cli_initializes_and_manages_spaces_end_to_end() {
     assert!(ok && version.contains("hoping-sync-server"));
 
     let (ok, protocol) = run(&["protocol-version"]);
-    assert!(ok && protocol.contains("protocol 1.0"), "{protocol}");
+    assert!(ok && protocol.contains("protocol 1.1"), "{protocol}");
 
     let (ok, out) = run(&["--data-dir", data_str, "init", "--listen", "127.0.0.1:0"]);
     assert!(ok, "{out}");

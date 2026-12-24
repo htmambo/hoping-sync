@@ -7,7 +7,7 @@ pub use frame::{read_frame, read_proto, write_frame, write_frame_no_flush, write
 pub use messages::*;
 
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 0;
+pub const PROTOCOL_MINOR: u32 = 1;
 pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
 pub const MAX_DATA_HEADER: usize = 64 * 1024;
 pub const WIRE_CHUNK_SIZE: u64 = 1024 * 1024;
@@ -17,6 +17,17 @@ pub const CAP_QUIC: u64 = 1 << 0;
 pub const CAP_ZSTD_SMALL: u64 = 1 << 1;
 pub const CAP_FASTCDC: u64 = 1 << 2;
 pub const CAP_CAS: u64 = 1 << 3;
+
+/// Largest single file eligible for small-file packing.
+pub const SMALL_PACK_MAX_FILE: u64 = 256 * 1024;
+/// Uncompressed bytes accumulated before a pack is flushed.
+pub const SMALL_PACK_TARGET_BYTES: u64 = 2 * 1024 * 1024;
+/// Hard ceiling on decompressed size of one pack (defends against zip bombs).
+pub const SMALL_PACK_MAX_UNCOMPRESSED: u64 = 32 * 1024 * 1024;
+/// Upper bound on the operations in one `ClientBatch`. The server rejects larger
+/// batches and the client sizes its per-round outbox take to match, so a sync
+/// round moves as many files as the server accepts in a single commit.
+pub const MAX_BATCH_OPS: usize = 2_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VersionRange {
