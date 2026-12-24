@@ -1030,7 +1030,6 @@ fn lpt_partition<T: Clone>(items: &[T], weights: &[u64], max_groups: usize) -> V
 }
 
 type GroupUploadResult = (Vec<String>, Vec<(String, String)>, u64);
-type UploadGroupOut = (Vec<String>, Result<GroupUploadResult, String>);
 type UploadSummary = (HashSet<String>, HashMap<String, String>, u64);
 
 
@@ -1040,6 +1039,7 @@ fn upload_group(
     items: &[UploadWork],
     rt: &Handle,
     server_caps: u64,
+    skipped_paths: &mut Vec<String>,
 ) -> Result<GroupUploadResult, String> {
     // Small-file packing is negotiated per connection: whole-file transfers up to
     // SMALL_PACK_MAX_FILE are buffered and sent as compressed packs, everything
@@ -1062,15 +1062,27 @@ fn upload_group(
         if packing && is_packable(w) {
             pack.push(w);
             if pack.raw_bytes >= SMALL_PACK_TARGET_BYTES {
-                bytes_uploaded += send_small_pack(framed, root, &mut pack, rt)?;
+                bytes_uploaded += send_small_pack(framed, root, &mut pack, rt, skipped_paths)?;
             }
             continue;
         }
         let full = root.join(&w.path);
-        let mut file = File::open(&full).map_err(|err| format!("打开待上传文件失败 {}：{err}", w.path))?;
+        // A file that vanished or changed since it was queued must not fail the
+        // whole batch: its queued upload is stale. Skip it and let the next round
+        // recompute the diff (a vanished file drops out of the outbox, an edited
+        // one is re-queued with its new content).
+        let mut file = match File::open(&full) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                skipped_paths.push(w.path.clone());
+                continue;
+            }
+            Err(err) => return Err(format!("打开待上传文件失败 {}：{err}", w.path)),
+        };
         let before = file.metadata().map_err(|err| err.to_string())?;
         if before.len() != w.size || system_time_to_nanos(before.modified().map_err(|err| err.to_string())?) != w.mtime_ns {
-            return Err(format!("文件在上传前已变化：{}", w.path));
+            skipped_paths.push(w.path.clone());
+            continue;
         }
         let mut reusable = vec![0u8; WIRE_CHUNK_SIZE as usize];
         for pair in w.missing_ranges.as_chunks::<2>().0.iter() {
@@ -1094,7 +1106,7 @@ fn upload_group(
         }
     }
     if !pack.pending.is_empty() {
-        bytes_uploaded += send_small_pack(framed, root, &mut pack, rt)?;
+        bytes_uploaded += send_small_pack(framed, root, &mut pack, rt, skipped_paths)?;
     }
     // Flush all buffered frames before signalling completion. Pack frames are data
     // frames like `UploadChunk`, so their ids join this single `FinishUploads`.
@@ -1139,20 +1151,33 @@ fn send_small_pack(
     root: &Path,
     pack: &mut SmallPackBuilder,
     rt: &Handle,
+    skipped_paths: &mut Vec<String>,
 ) -> Result<u64, String> {
     let mut payload = Vec::with_capacity(pack.raw_bytes as usize);
     let mut entries = Vec::with_capacity(pack.pending.len());
     for w in &pack.pending {
         let path = root.join(&w.path);
-        let mut file = File::open(&path).map_err(|err| format!("打开待打包文件失败 {}：{err}", w.path))?;
+        // A file that vanished since it was queued must not fail the whole pack.
+        // It is skipped and reported; the next round recomputes the diff.
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                skipped_paths.push(w.path.clone());
+                continue;
+            }
+            Err(err) => return Err(format!("打开待打包文件失败 {}：{err}", w.path)),
+        };
         let before = file.metadata().map_err(|err| err.to_string())?;
         if before.len() != w.size || system_time_to_nanos(before.modified().map_err(|err| err.to_string())?) != w.mtime_ns {
-            return Err(format!("文件在打包前已变化：{}", w.path));
+            skipped_paths.push(w.path.clone());
+            continue;
         }
         let start = payload.len();
         std::io::Read::read_to_end(&mut file, &mut payload).map_err(|err| err.to_string())?;
         if (payload.len() - start) as u64 != w.size {
-            return Err(format!("文件在打包读取期间发生变化：{}", w.path));
+            skipped_paths.push(w.path.clone());
+            payload.truncate(start);
+            continue;
         }
         entries.push(SmallPackEntry {
             transfer_id: w.transfer_id.clone(),
@@ -1162,6 +1187,12 @@ fn send_small_pack(
             content_hash: w.content_hash.clone(),
             offset: start as u64,
         });
+    }
+    if entries.is_empty() {
+        // Every file of the pack was skipped: there is nothing to send.
+        pack.pending.clear();
+        pack.raw_bytes = 0;
+        return Ok(0);
     }
     let compressed = zstd::bulk::compress(&payload, SMALL_PACK_ZSTD_LEVEL).map_err(|err| format!("打包压缩失败：{err}"))?;
     let sent = compressed.len() as u64;
@@ -1176,6 +1207,10 @@ fn send_small_pack(
     Ok(sent)
 }
 
+/// What a parallel upload helper thread returns: the transfer ids it owns, the
+/// upload outcome, and the paths whose files were skipped as stale.
+type UploadHelperOut = (Vec<String>, (Result<GroupUploadResult, String>, Vec<String>));
+
 fn upload_multi(
     session_framed: &mut TlsFramed,
     cfg: &ClientEngineConfig,
@@ -1183,6 +1218,7 @@ fn upload_multi(
     work: Vec<UploadWork>,
     rt: &Handle,
     server_caps: u64,
+    skipped_paths: &mut Vec<String>,
 ) -> Result<UploadSummary, String> {
     if work.is_empty() {
         return Ok((HashSet::new(), HashMap::new(), 0));
@@ -1193,7 +1229,7 @@ fn upload_multi(
     let weights: Vec<u64> = work.iter().map(|w| w.pending_bytes().saturating_add(UPLOAD_FIXED_COST_BYTES)).collect();
     let groups = lpt_partition(&work, &weights, cfg.transfer_streams.clamp(1, 8));
     if groups.len() <= 1 {
-        let (ok, failed, bytes) = upload_group(session_framed, root, &work, rt, server_caps)?;
+        let (ok, failed, bytes) = upload_group(session_framed, root, &work, rt, server_caps, skipped_paths)?;
         ok_set.extend(ok);
         fail_map.extend(failed);
         return Ok((ok_set, fail_map, bytes));
@@ -1202,11 +1238,12 @@ fn upload_multi(
     let (first_group, rest_groups) = groups.split_first().unwrap();
 
     std::thread::scope(|scope| -> Result<(), String> {
-        let mut handles: Vec<std::thread::ScopedJoinHandle<'_, UploadGroupOut>> = Vec::new();
+        let mut handles: Vec<std::thread::ScopedJoinHandle<'_, UploadHelperOut>> = Vec::new();
         for g in rest_groups {
             handles.push(scope.spawn(move || {
                 let tids: Vec<String> = g.iter().map(|w| w.transfer_id.clone()).collect();
-                let outcome = (|| {
+                let mut helper_skipped: Vec<String> = Vec::new();
+                let outcome: Result<GroupUploadResult, String> = (|| {
                     let mut helper = open_stream_hello(cfg, format!("multi-{}", std::process::id()), rt)?.0;
                     let prep_req: Vec<PrepareItem> = g.iter().map(|w| PrepareItem {
                         transfer_id: w.transfer_id.clone(), path: w.path.clone(), size: w.size,
@@ -1224,13 +1261,13 @@ fn upload_multi(
                             helper_work.push(w2);
                         }
                     }
-                    upload_group(&mut helper, root, &helper_work, rt, server_caps)
+                    upload_group(&mut helper, root, &helper_work, rt, server_caps, &mut helper_skipped)
                 })();
-                (tids, outcome)
+                (tids, (outcome, helper_skipped))
             }));
         }
         // Main thread uploads group 0 concurrently over the session connection.
-        let main_outcome = upload_group(session_framed, root, first_group, rt, server_caps);
+        let main_outcome = upload_group(session_framed, root, first_group, rt, server_caps, skipped_paths);
         match main_outcome {
             Ok((ok, failed, bytes)) => {
                 ok_set.extend(ok);
@@ -1245,7 +1282,8 @@ fn upload_multi(
             }
         }
         for handle in handles {
-            let (tids, outcome) = handle.join().map_err(|_| "并行上传线程异常".to_string())?;
+            let (tids, (outcome, helper_skipped)) = handle.join().map_err(|_| "并行上传线程异常".to_string())?;
+            skipped_paths.extend(helper_skipped);
             match outcome {
                 Ok((ok, failed, bytes)) => {
                     ok_set.extend(ok);
@@ -2347,7 +2385,29 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 });
             }
         }
-        let (ok_set, fail_map, sent_bytes) = upload_multi(&mut session.framed, cfg, root, work, rt, session.server_caps)?;
+        let mut upload_skipped: Vec<String> = Vec::new();
+        let (ok_set, fail_map, sent_bytes) =
+            upload_multi(&mut session.framed, cfg, root, work, rt, session.server_caps, &mut upload_skipped)?;
+        // A file that vanished or changed while it was queued must not stay in
+        // the outbox forever: its upload can never succeed. Drop those entries so
+        // the next round recomputes the diff from the files that really exist.
+        if !upload_skipped.is_empty() {
+            let skipped: HashSet<&str> = upload_skipped.iter().map(|p| p.as_str()).collect();
+            let stale: Vec<String> = store
+                .outbox_path_pairs(&space_key)?
+                .into_iter()
+                .filter(|(_, path)| skipped.contains(path.as_str()))
+                .map(|(op_id, _)| op_id)
+                .collect();
+            if !stale.is_empty() {
+                store.ack_outbox(&stale)?;
+            }
+            for path in &upload_skipped {
+                if report.messages.len() < 50 {
+                    report.messages.push(format!("文件在上传前已变化，已跳过：{path}"));
+                }
+            }
+        }
         report.bytes_uploaded += sent_bytes;
         ok_transfers.extend(ok_set);
         failed_transfers.extend(fail_map);

@@ -1349,3 +1349,51 @@ async fn symlink_in_sync_root_does_not_block_other_files() {
     assert!(r.messages.iter().any(|m| m.contains("link.txt")), "the skipped symlink must be reported: {r:?}");
     server.stop().await;
 }
+
+
+/// A queued upload whose file vanished from disk must not fail the whole
+/// batch: the queued entry can never succeed, so it has to be skipped and
+/// dropped from the outbox instead of failing every single round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vanished_queued_file_does_not_block_the_round() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let mut client = make_client(&temp, "van", &server, &server.issue_token("van"));
+    let root = temp.path().join("van-root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("stable.txt"), b"stable").unwrap();
+    fs::write(root.join("vanishing.txt"), b"here for now").unwrap();
+
+    // The file disappears while the round that queues it is still running.
+    let target = root.join("vanishing.txt");
+    let remover = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = fs::remove_file(&target);
+    });
+
+    // No round may fail because of the vanished file.
+    for _ in 0..5 {
+        match client.sync_once().await {
+            Ok(_) => {}
+            Err(err) => panic!("a vanished file must not fail the round: {err}"),
+        }
+    }
+    remover.join().unwrap();
+
+    assert!(server.sync_root.join("stable.txt").is_file(), "the stable file must upload");
+
+    // Once the removal is observed, the file is gone for good: the server keeps
+    // no copy, and no round keeps reporting it as pending.
+    for _ in 0..3 {
+        match client.sync_once().await {
+            Ok(_) => {}
+            Err(err) => panic!("a vanished file must not fail the round: {err}"),
+        }
+    }
+    assert!(
+        !server.sync_root.join("vanishing.txt").exists(),
+        "a file removed from disk must not stay on the server"
+    );
+
+    server.stop().await;
+}
