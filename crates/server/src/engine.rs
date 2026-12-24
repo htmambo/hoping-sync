@@ -435,9 +435,8 @@ fn try_cow_clone(src: &Path, tmp: &Path) -> bool {
         Ok(f) => f,
         Err(_) => return false,
     };
-    const FICLONE: libc::c_ulong = 0x4004_9409;
     let Ok(src_file) = File::open(src) else { return false };
-    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
     drop(dst_file);
     if rc != 0 {
         let _ = fs::remove_file(tmp);
