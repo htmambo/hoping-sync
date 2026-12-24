@@ -60,7 +60,7 @@ impl WindowState {
         }
     }
 
-    fn capture(&mut self, window: &Window) {
+    fn capture<W: WindowStateWindow>(&mut self, window: &W) {
         if window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
             return;
         }
@@ -86,6 +86,43 @@ impl WindowState {
         }
         let bytes = serde_json::to_vec_pretty(&placement).map_err(|err| err.to_string())?;
         fs::write(&self.path, bytes).map_err(|err| err.to_string())
+    }
+}
+
+trait WindowStateWindow {
+    fn is_maximized(&self) -> tauri::Result<bool>;
+    fn is_minimized(&self) -> tauri::Result<bool>;
+    fn outer_position(&self) -> tauri::Result<PhysicalPosition<i32>>;
+    fn outer_size(&self) -> tauri::Result<PhysicalSize<u32>>;
+}
+
+impl WindowStateWindow for Window {
+    fn is_maximized(&self) -> tauri::Result<bool> {
+        Window::is_maximized(self)
+    }
+    fn is_minimized(&self) -> tauri::Result<bool> {
+        Window::is_minimized(self)
+    }
+    fn outer_position(&self) -> tauri::Result<PhysicalPosition<i32>> {
+        Window::outer_position(self)
+    }
+    fn outer_size(&self) -> tauri::Result<PhysicalSize<u32>> {
+        Window::outer_size(self)
+    }
+}
+
+impl WindowStateWindow for WebviewWindow {
+    fn is_maximized(&self) -> tauri::Result<bool> {
+        WebviewWindow::is_maximized(self)
+    }
+    fn is_minimized(&self) -> tauri::Result<bool> {
+        WebviewWindow::is_minimized(self)
+    }
+    fn outer_position(&self) -> tauri::Result<PhysicalPosition<i32>> {
+        WebviewWindow::outer_position(self)
+    }
+    fn outer_size(&self) -> tauri::Result<PhysicalSize<u32>> {
+        WebviewWindow::outer_size(self)
     }
 }
 
@@ -116,7 +153,11 @@ fn save(window: &Window) {
 
 pub fn save_main(app: &AppHandle) {
     let state = app.state::<Mutex<WindowState>>();
-    if let Err(err) = state.lock().unwrap().store() {
+    let mut state = state.lock().unwrap();
+    if let Some(window) = app.get_webview_window("main") {
+        state.capture(&window);
+    }
+    if let Err(err) = state.store() {
         eprintln!("保存窗口位置失败：{err}");
     };
 }
@@ -125,7 +166,11 @@ pub fn handle_event(window: &Window, event: &WindowEvent) {
     match event {
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
             let state = window.state::<Mutex<WindowState>>();
-            state.lock().unwrap().capture(window);
+            let mut state = state.lock().unwrap();
+            state.capture(window);
+            if let Err(err) = state.store() {
+                eprintln!("保存窗口位置失败：{err}");
+            }
         }
         WindowEvent::CloseRequested { .. } => save(window),
         _ => (),
