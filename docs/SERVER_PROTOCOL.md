@@ -126,7 +126,7 @@
 
 - 线上底层是 **TLS 1.3（`rustls` + `ring`）over TCP**（`serve_tcp` 监听 TCP socket），默认地址 `0.0.0.0:8443`。不是 QUIC，也未接入 mTLS。
 - 服务端 `init` 生成私有根 CA 与服务器证书（SAN 固定为 `hoping-sync-server`）。客户端用 `bundle.ca_pem` 构建只信任该 CA 的 `RootCertStore`，并用固定域名 `hoping-sync-server` 做 TLS ServerName 校验（因此客户端连任意 IP / Tailscale 地址都无需 IP SAN）。bundle 里的 `ca_sha256` 字段只是签发时输出供人工核对的摘要，客户端代码不单独读取校验它，实际信任锚就是钉住的 `ca_pem` 证书本身。
-- 本地索引中的空间键 `space_key` 为 `"{server_addr}#{Welcome.space_id}"`，本机根目录身份 `local_identity`（Unix 为 `dev:ino`）存于客户端 `spaces_state.root_identity`；若同一 `data_dir` 绑定的本机目录被换成另一个挂载/目录，会报「本机同步目录标识已变化」拒绝继续。
+- 本地索引中的空间键 `space_key` 为 `"{server_addr}#{Welcome.space_id}"`，本机根目录身份 `local_identity` 存于客户端 `spaces_state.root_identity`：macOS 为 `macvol:<卷UUID十六进制>:<ino>`（通过 `getattrlist(ATTR_VOL_UUID)` 获取，避免重启后 `st_dev` 动态变化导致误判；获取失败回退 `dev:ino`），其他 Unix 为 `dev:ino`，Windows 为 `win:<创建时间ns>`。macOS 下旧版 `dev:ino` 记录在 `ino` 一致时视为同一目录并自动改写为新格式；若同一 `data_dir` 绑定的本机目录被换成另一个挂载/目录（或卷 UUID / inode 不一致），会报「本机同步目录标识已变化」拒绝继续。
 - 管理员用 `client invite` 签发令牌（`hs1_...`），服务端数据库只保存令牌的 BLAKE3 哈希及对应的 `space_id`、`device_name`、`client_id` 和吊销标记。令牌在加密通道内的 `Hello.auth_token` 提交；服务端校验后把该令牌的 `client_id` 作为权威身份返回在 `Welcome.client_id`（覆盖客户端自报 `client_id`），`device_name` 同样以签发记录为准用于冲突副本命名。`changes` 事件记录 `origin_client = client_id`；下发 `EventOp` 时额外携带 `origin_device`（tag 7，由 `origin_client` 关联 `clients.device_name` 得到，服务端外部写入为空），供客户端展示具体操作来源。
 - `client revoke --client-id <id>` 把令牌标记吊销，**新连接握手立即失败**；已建立的持久 TLS 连接不主动断开，直到客户端因网络/空闲策略自行断开重连或服务端重启。
 

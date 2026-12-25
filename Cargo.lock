@@ -1576,6 +1576,7 @@ dependencies = [
  "hoping-sync-net",
  "hoping-sync-proto",
  "hoping-sync-server",
+ "libc",
  "notify",
  "prost",
  "serde",

@@ -375,8 +375,50 @@ fn idle_long_poll_sync(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn volume_uuid(root: &Path) -> Option<[u8; 16]> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+    let mut attrs: libc::attrlist = unsafe { std::mem::zeroed() };
+    attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    attrs.volattr = libc::ATTR_VOL_UUID;
+    let mut buf = [0u32; 8];
+    let rc = unsafe {
+        libc::getattrlist(
+            c_path.as_ptr(),
+            &mut attrs as *mut libc::attrlist as *mut libc::c_void,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            std::mem::size_of_val(&buf),
+            0,
+        )
+    };
+    if rc != 0 || buf[0] != 20 {
+        return None;
+    }
+    let mut uuid = [0u8; 16];
+    for (chunk, word) in uuid.chunks_exact_mut(4).zip(&buf[1..5]) {
+        chunk.copy_from_slice(&word.to_ne_bytes());
+    }
+    if uuid.iter().all(|b| *b == 0) {
+        return None;
+    }
+    Some(uuid)
+}
+
 fn local_root_identity(root: &Path) -> Result<String, String> {
     let meta = root.metadata().map_err(|err| err.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::fmt::Write;
+        use std::os::unix::fs::MetadataExt;
+        if let Some(uuid) = volume_uuid(root) {
+            let mut hex = String::with_capacity(32);
+            for b in uuid {
+                let _ = write!(hex, "{b:02x}");
+            }
+            return Ok(format!("macvol:{hex}:{}", meta.ino()));
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -385,6 +427,20 @@ fn local_root_identity(root: &Path) -> Result<String, String> {
     #[cfg(not(unix))]
     {
         Ok(format!("win:{}", meta.created().map(system_time_to_nanos).unwrap_or(0)))
+    }
+}
+
+fn root_identity_matches(stored: &str, current: &str) -> bool {
+    if stored == current {
+        return true;
+    }
+    let Some((current_head, current_ino)) = current.rsplit_once(':') else { return false };
+    if !current_head.starts_with("macvol:") || current_ino.parse::<u64>().is_err() {
+        return false;
+    }
+    match stored.split_once(':') {
+        Some((dev, ino)) => dev.parse::<u64>().is_ok() && ino.parse::<u64>().is_ok() && ino == current_ino,
+        None => false,
     }
 }
 
@@ -979,8 +1035,11 @@ fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity
     let space_key = format!("{}#{}", cfg.server_addr, w.space_id);
     store.ensure_space(&space_key, w.filter_version as i64, local_identity)?;
     if let Some(state) = store.space_state(&space_key)? {
-        if state.root_identity != local_identity {
+        if !root_identity_matches(&state.root_identity, local_identity) {
             return Err("本机同步目录标识已变化，请检查挂载或新建数据目录绑定".into());
+        }
+        if state.root_identity != local_identity {
+            store.update_space_root_identity(&space_key, local_identity)?;
         }
     }
     let server_client_id = if w.client_id.is_empty() { cid } else { w.client_id };
@@ -3605,4 +3664,37 @@ mod download_stage_tests {
     }
 }
 
+}
+
+#[cfg(test)]
+mod root_identity_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_dev_ino_migrates_only_when_inode_matches_macvol_identity() {
+        let current = "macvol:00112233445566778899aabbccddeeff:10681274";
+        assert!(root_identity_matches(current, current));
+        assert!(root_identity_matches("16777226:10681274", current));
+        assert!(root_identity_matches("16777234:10681274", current));
+        assert!(!root_identity_matches("16777226:999", current));
+        assert!(!root_identity_matches("16777226:10681274:extra", current));
+        assert!(!root_identity_matches("abc:10681274", current));
+        assert!(!root_identity_matches("macvol:ffeeddccbbaa99887766554433221100:10681274", current));
+        assert!(!root_identity_matches("1:10681274", "1:10681275"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_identity_uses_stable_volume_uuid_and_inode() {
+        let temp = tempfile::tempdir().unwrap();
+        let sub = temp.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let id_root = local_root_identity(temp.path()).unwrap();
+        let id_sub = local_root_identity(&sub).unwrap();
+        let vol = volume_uuid(temp.path()).expect("temp dir volume uuid");
+        assert_eq!(volume_uuid(&sub), Some(vol));
+        assert_eq!(volume_uuid(Path::new("/")).is_some(), true);
+        assert!(id_root.starts_with("macvol:") && id_sub.starts_with("macvol:"));
+        assert_ne!(id_root, id_sub);
+    }
 }

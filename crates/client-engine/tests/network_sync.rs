@@ -1696,3 +1696,35 @@ async fn persistent_small_file_cuts_keep_staged_parts_for_next_round() {
     proxy.handle.abort();
     server.stop().await;
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn macos_legacy_dev_ino_root_identity_migrates_after_device_number_change() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("mac-a");
+    let client = make_client(&temp, "mac-a", &server, &token);
+    let local_root = temp.path().join("mac-a-root");
+    let ino = fs::metadata(&local_root).unwrap().ino();
+
+    client.preview_migration().await.unwrap();
+    let space_key = format!("{}#1", server.addr);
+    let migrated = client.store().space_state(&space_key).unwrap().unwrap().root_identity;
+    assert!(migrated.starts_with("macvol:"), "expected macvol identity, got {migrated}");
+
+    client.store().update_space_root_identity(&space_key, &format!("16777226:{ino}")).unwrap();
+    client.preview_migration().await.unwrap();
+    assert_eq!(client.store().space_state(&space_key).unwrap().unwrap().root_identity, migrated);
+
+    client.store().update_space_root_identity(&space_key, "16777226:999999999").unwrap();
+    let err = client.preview_migration().await.unwrap_err();
+    assert!(err.contains("本机同步目录标识已变化"), "{err}");
+
+    client.store().update_space_root_identity(&space_key, &format!("macvol:00000000000000000000000000000000:{ino}")).unwrap();
+    let err = client.preview_migration().await.unwrap_err();
+    assert!(err.contains("本机同步目录标识已变化"), "{err}");
+
+    server.stop().await;
+}

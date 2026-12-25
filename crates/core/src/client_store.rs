@@ -177,6 +177,16 @@ impl ClientStore {
         Ok(())
     }
 
+    pub fn update_space_root_identity(&self, space_id: &str, root_identity: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE spaces_state SET root_identity=?2 WHERE space_id=?1",
+                params![space_id, root_identity],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
     pub fn space_state(&self, space_id: &str) -> Result<Option<ClientSpaceState>, String> {
         self.conn
             .query_row(
