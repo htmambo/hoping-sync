@@ -12,7 +12,7 @@ use notify::Watcher;
 use hoping_sync_net::FramedStream;
 use hoping_sync_proto::*;
 use prost::Message as _;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -136,6 +136,40 @@ fn format_progress_bytes(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
+fn format_progress_eta(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds} 秒")
+    } else if seconds < 3600 {
+        format!("{} 分 {} 秒", seconds / 60, seconds % 60)
+    } else {
+        format!("{} 小时 {} 分", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+/// Speed in bytes/sec and ETA seconds from a rolling `(time, cumulative_bytes)` window.
+/// Needs at least 0.5s of samples to avoid tiny-sample bursts producing huge numbers.
+fn speed_and_eta(samples: &VecDeque<(Instant, u64)>, total_bytes: u64, done_bytes: u64) -> Option<(u64, Option<u64>)> {
+    let (t0, b0) = *samples.front()?;
+    let (t1, b1) = *samples.back()?;
+    let dt = t1.checked_duration_since(t0)?.as_secs_f64();
+    if dt < 0.5 || b1 < b0 {
+        return None;
+    }
+    let speed = ((b1 - b0) as f64 / dt) as u64;
+    let remaining = total_bytes.saturating_sub(done_bytes);
+    if remaining == 0 || speed == 0 {
+        return Some((speed, None));
+    }
+    let eta = ((remaining as f64 / speed as f64).ceil() as u64).min(7 * 24 * 3600);
+    Some((speed, Some(eta)))
+}
+
+struct ProgressMeter {
+    last_emit: Instant,
+    last_stage: String,
+    samples: VecDeque<(Instant, u64)>,
+}
+
 #[derive(Clone)]
 struct WorkProgress {
     cb: ProgressCallback,
@@ -143,7 +177,7 @@ struct WorkProgress {
     done_bytes: Arc<AtomicU64>,
     total_items: u64,
     total_bytes: u64,
-    last_emit: Arc<Mutex<(Instant, String)>>,
+    meter: Arc<Mutex<ProgressMeter>>,
 }
 
 impl WorkProgress {
@@ -154,41 +188,73 @@ impl WorkProgress {
             done_bytes: Arc::new(AtomicU64::new(0)),
             total_items,
             total_bytes,
-            last_emit: Arc::new(Mutex::new((Instant::now() - Duration::from_secs(1), String::new()))),
+            meter: Arc::new(Mutex::new(ProgressMeter {
+                last_emit: Instant::now() - Duration::from_secs(1),
+                last_stage: String::new(),
+                samples: VecDeque::new(),
+            })),
         };
-        p.emit(initial_stage, "", true);
+        p.emit(initial_stage, "", true, false);
         Some(p)
     }
 
-    fn emit(&self, stage: &str, detail: &str, force: bool) {
-        let should_emit = self.last_emit.lock().map(|mut state| {
-            if force || state.1 != stage || state.0.elapsed() >= Duration::from_millis(200) {
-                *state = (Instant::now(), stage.to_owned());
-                true
+    fn emit(&self, stage: &str, detail: &str, force: bool, record_speed: bool) {
+        let done_items = self.done_items.load(Ordering::Relaxed);
+        let done_bytes = self.done_bytes.load(Ordering::Relaxed);
+        let mut extra_detail = detail.to_owned();
+        let should_emit = self.meter.lock().map(|mut m| {
+            let now = Instant::now();
+            if record_speed {
+                m.samples.push_back((now, done_bytes));
+                while m.samples.len() > 2 && now.saturating_duration_since(m.samples[1].0) > Duration::from_secs(4) {
+                    m.samples.pop_front();
+                }
+                while m.samples.len() > 512 {
+                    m.samples.pop_front();
+                }
             } else {
-                false
+                m.samples.clear();
             }
+            let fire = force || m.last_stage != stage || now.duration_since(m.last_emit) >= Duration::from_millis(200);
+            if fire {
+                m.last_emit = now;
+                m.last_stage = stage.to_owned();
+            }
+            if record_speed && fire {
+                match speed_and_eta(&m.samples, self.total_bytes, done_bytes) {
+                    Some((speed, Some(eta))) if speed > 0 => {
+                        extra_detail = format!("{}/s · 预计剩余 {}", format_progress_bytes(speed), format_progress_eta(eta));
+                    }
+                    Some((_, None)) => {
+                        extra_detail = if self.total_bytes > 0 && done_bytes >= self.total_bytes { "即将完成" } else { "测速中" }.into();
+                    }
+                    _ => {
+                        extra_detail = "测速中".into();
+                    }
+                }
+            }
+            fire
         }).unwrap_or(false);
         if should_emit {
             (self.cb)(SyncProgress {
                 stage: stage.to_owned(),
-                detail: detail.to_owned(),
-                done_items: self.done_items.load(Ordering::Relaxed),
+                detail: extra_detail,
+                done_items,
                 total_items: self.total_items,
-                done_bytes: self.done_bytes.load(Ordering::Relaxed),
+                done_bytes,
                 total_bytes: self.total_bytes,
             });
         }
     }
 
     fn notify(&self, stage: &str, detail: &str) {
-        self.emit(stage, detail, true);
+        self.emit(stage, detail, true, false);
     }
 
     fn bump(&self, stage: &str, items: u64, bytes: u64) {
         self.done_items.fetch_add(items, Ordering::Relaxed);
         self.done_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.emit(stage, "", false);
+        self.emit(stage, "", false, true);
     }
 }
 
@@ -1919,46 +1985,35 @@ fn download_ranges_multi(
         let weights: Vec<u64> = small_todo.iter().map(|&i| tasks[i].size.max(1)).collect();
         let groups = lpt_partition(&small_todo, &weights, cfg.transfer_streams.clamp(1, 8));
         if groups.len() <= 1 {
-            for i in small_todo {
-                match download_small_file_to_temp(session_framed, &stage_dir, &tasks[i], rt) {
-                    Ok((b, tmp)) => {
-                        net_bytes += b;
-                        if let Some(p) = &progress {
-                            p.bump("正在下载文件", 1, b);
-                        }
-                        ready_small.push((i, tmp));
-                    }
-                    Err(err) => {
-                        failures.push(err);
-                        main_ok = false;
-                        break;
-                    }
+            for batch in small_download_batches(&small_todo, tasks) {
+                let (b, done, err) = download_small_files_batch(session_framed, &stage_dir, &batch, tasks, rt, &progress);
+                net_bytes += b;
+                ready_small.extend(done);
+                if let Some(err) = err {
+                    failures.push(err);
+                    main_ok = false;
+                    break;
                 }
             }
         } else {
             let (first_group, rest_groups) = groups.split_first().unwrap();
-                        let (sb, sr, se, main_ok_local) = std::thread::scope(|scope| -> (u64, Vec<(usize, PathBuf)>, Vec<String>, bool) {
+            let (sb, sr, se, main_ok_local) = std::thread::scope(|scope| -> (u64, Vec<(usize, PathBuf)>, Vec<String>, bool) {
                 let mut handles = Vec::new();
                 for g in rest_groups {
                     let stage_dir = &stage_dir;
                     let progress = progress.clone();
+                    let batches = small_download_batches(g, tasks);
                     handles.push(scope.spawn(move || -> (u64, Vec<(usize, PathBuf)>, Vec<String>) {
                         let mut acc = (0u64, Vec::new(), Vec::new());
                         match open_stream_hello(cfg, next_helper_client_id(), rt) {
                             Ok((mut helper, _)) => {
-                                for &i in g {
-                                    match download_small_file_to_temp(&mut helper, stage_dir, &tasks[i], rt) {
-                                        Ok((b, tmp)) => {
-                                            acc.0 += b;
-                                            if let Some(p) = &progress {
-                                                p.bump("正在下载文件", 1, b);
-                                            }
-                                            acc.1.push((i, tmp));
-                                        }
-                                        Err(err) => {
-                                            acc.2.push(err);
-                                            break;
-                                        }
+                                for batch in &batches {
+                                    let (b, mut done, err) = download_small_files_batch(&mut helper, stage_dir, batch, tasks, rt, &progress);
+                                    acc.0 += b;
+                                    acc.1.append(&mut done);
+                                    if let Some(err) = err {
+                                        acc.2.push(err);
+                                        break;
                                     }
                                 }
                             }
@@ -1969,20 +2024,14 @@ fn download_ranges_multi(
                 }
                 let mut acc = (0u64, Vec::new(), Vec::new());
                 let mut main_ok_local = true;
-                for &i in first_group {
-                    match download_small_file_to_temp(session_framed, &stage_dir, &tasks[i], rt) {
-                        Ok((b, tmp)) => {
-                            acc.0 += b;
-                            if let Some(p) = &progress {
-                                p.bump("正在下载文件", 1, b);
-                            }
-                            acc.1.push((i, tmp));
-                        }
-                        Err(err) => {
-                            acc.2.push(err);
-                            main_ok_local = false;
-                            break;
-                        }
+                for batch in small_download_batches(first_group, tasks) {
+                    let (b, mut done, err) = download_small_files_batch(session_framed, &stage_dir, &batch, tasks, rt, &progress);
+                    acc.0 += b;
+                    acc.1.append(&mut done);
+                    if let Some(err) = err {
+                        acc.2.push(err);
+                        main_ok_local = false;
+                        break;
                     }
                 }
                 for h in handles {
@@ -2232,39 +2281,136 @@ fn download_ranges_multi(
     Ok((net_bytes, tasks.len()))
 }
 
-/// Downloads one file of <= DL_RANGE_SIZE into its deterministic `.part` file
-/// (overwriting any partial leftovers), verifying its content hash before
-/// returning (no intermediate copy, kept in place for reuse).
-fn download_small_file_to_temp(
+const SMALL_DL_BATCH_FILES: usize = 32;
+const SMALL_DL_BATCH_BYTES: u64 = 8 * 1024 * 1024;
+
+fn small_download_batches(indices: &[usize], tasks: &[DownloadTask]) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut bytes = 0u64;
+    for &i in indices {
+        let sz = tasks[i].size;
+        if !cur.is_empty() && (cur.len() >= SMALL_DL_BATCH_FILES || bytes.saturating_add(sz) > SMALL_DL_BATCH_BYTES) {
+            out.push(std::mem::take(&mut cur));
+            bytes = 0;
+        }
+        cur.push(i);
+        bytes = bytes.saturating_add(sz);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Reads one file from an already-issued multi-item `DownloadFiles` response into
+/// its deterministic small-file temp path and verifies range + full content hash.
+fn read_one_small_item(
     framed: &mut TlsFramed,
     stage_dir: &Path,
     task: &DownloadTask,
+    expected_index: u32,
     rt: &Handle,
 ) -> Result<(u64, PathBuf), String> {
     let tmp = small_stage_file(stage_dir, &task.path, &task.hash);
     let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(|err| err.to_string())?;
     let result: Result<u64, String> = (|| {
-        let mut hasher = ContentHasher::new(task.size);
-        let got = recv_range_from_server(framed, task, 0, task.size, rt, |_off, data| {
-            hasher.update(data)?;
-            file.write_all(data).map_err(|err| err.to_string())
-        })?;
+        match recv_res(framed, rt)? {
+            ServerPayload::DownloadFileStart(s) if s.index == expected_index => {
+                if s.offset != 0 || s.size != task.size || s.content_hash != task.hash.to_vec() {
+                    return Err(format!("下载文件头与请求不符：{}（文件可能在下载前被修改）", task.path));
+                }
+            }
+            _ => return Err("下载流缺少文件头".into()),
+        }
+        let mut range_hasher = (task.size > 0).then(blake3::Hasher::new);
+        let mut content_hasher = ContentHasher::new(task.size);
+        let mut received = 0u64;
+        loop {
+            match recv_res(framed, rt)? {
+                ServerPayload::DownloadChunk(c) if c.index == expected_index => {
+                    if c.offset != received || c.data.is_empty() || received + c.data.len() as u64 > task.size {
+                        return Err("下载块偏移或长度超出请求范围".into());
+                    }
+                    if let Some(h) = &mut range_hasher {
+                        h.update(&c.data);
+                    }
+                    content_hasher.update(&c.data)?;
+                    file.write_all(&c.data).map_err(|err| err.to_string())?;
+                    received += c.data.len() as u64;
+                }
+                ServerPayload::DownloadFileEnd(end_msg) if end_msg.index == expected_index => {
+                    if task.size > 0 {
+                        let local: [u8; 32] = range_hasher.take().unwrap().finalize().into();
+                        if end_msg.content_hash != local.to_vec() {
+                            return Err("下载范围摘要与服务端不符".into());
+                        }
+                    }
+                    break;
+                }
+                _ => return Err("下载文件消息顺序异常".into()),
+            }
+        }
+        if received != task.size {
+            return Err(format!("下载字节数不完整：收到 {received}，应为 {}", task.size));
+        }
         if task.size == 0 {
-            let leaves = vec![leaf_hash(&[])];
-            if content_hash_from_leaves(0, &leaves)? != task.hash {
+            if content_hash_from_leaves(0, &[leaf_hash(&[])])? != task.hash {
                 return Err(format!("空文件哈希与声明不符：{}", task.path));
             }
-        } else if hasher.finalize()? != task.hash {
+        } else if content_hasher.finalize()? != task.hash {
             return Err(format!("下载文件哈希与声明不符：{}", task.path));
         }
         file.sync_all().map_err(|err| err.to_string())?;
-        Ok(got)
+        Ok(received)
     })();
     drop(file);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result.map(|b| (b, tmp))
+}
+
+/// Issues one multi-file `DownloadFiles` request for a batch and returns all files
+/// completed before the first error. Already-completed temp files stay on disk for
+/// the next round's hash-verified reuse. On `Some(err)` the caller must NOT reuse
+/// `framed` (unread frames from this batch may still be in flight).
+fn download_small_files_batch(
+    framed: &mut TlsFramed,
+    stage_dir: &Path,
+    batch: &[usize],
+    tasks: &[DownloadTask],
+    rt: &Handle,
+    progress: &Option<WorkProgress>,
+) -> (u64, Vec<(usize, PathBuf)>, Option<String>) {
+    if batch.is_empty() {
+        return (0, Vec::new(), None);
+    }
+    let req_items: Vec<DownloadItem> = batch.iter().map(|&i| DownloadItem {
+        path: tasks[i].path.clone(),
+        expected_hash: tasks[i].hash.to_vec(),
+        mtime_ns: tasks[i].mtime_ns,
+        offset: 0,
+        length: tasks[i].size,
+    }).collect();
+    if let Err(err) = send_req(framed, ClientPayload::DownloadFiles(DownloadFilesRequest { items: req_items }), rt) {
+        return (0, Vec::new(), Some(err));
+    }
+    let mut net_bytes = 0u64;
+    let mut completed = Vec::with_capacity(batch.len());
+    for (index, &task_idx) in batch.iter().enumerate() {
+        match read_one_small_item(framed, stage_dir, &tasks[task_idx], index as u32, rt) {
+            Ok((b, tmp)) => {
+                net_bytes += b;
+                completed.push((task_idx, tmp));
+                if let Some(p) = progress {
+                    p.bump("正在下载文件", 1, b);
+                }
+            }
+            Err(err) => return (net_bytes, completed, Some(err)),
+        }
+    }
+    (net_bytes, completed, None)
 }
 
 fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], rt: &Handle, progress: Option<WorkProgress>) -> Result<u64, String> {
@@ -2880,6 +3026,52 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
 }
 
 #[cfg(test)]
+mod progress_speed_tests {
+    use super::*;
+
+    #[test]
+    fn rolling_speed_and_eta_are_computed_from_window_and_need_half_second() {
+        let base = Instant::now();
+        let mut samples = VecDeque::new();
+        samples.push_back((base, 0));
+        samples.push_back((base + Duration::from_millis(200), 1024 * 1024));
+        assert!(speed_and_eta(&samples, 10 * 1024 * 1024, 1024 * 1024).is_none());
+
+        samples.push_back((base + Duration::from_millis(1000), 4 * 1024 * 1024));
+        let (speed, eta) = speed_and_eta(&samples, 12 * 1024 * 1024, 4 * 1024 * 1024).unwrap();
+        assert!((speed as f64 / (4.0 * 1024.0 * 1024.0) - 1.0).abs() < 0.05);
+        assert_eq!(eta, Some(2));
+        assert_eq!(format_progress_eta(8), "8 秒");
+        assert_eq!(format_progress_eta(125), "2 分 5 秒");
+        assert_eq!(format_progress_eta(3900), "1 小时 5 分");
+
+        let p = SyncProgress {
+            stage: "正在打包上传小文件".into(), detail: "1.0 MiB/s · 预计剩余 12 秒".into(),
+            done_items: 50, total_items: 100, done_bytes: 50 * 1024 * 1024, total_bytes: 100 * 1024 * 1024,
+        };
+        assert!(p.message().contains("50.0 MiB / 100.0 MiB · 1.0 MiB/s · 预计剩余 12 秒"), "{}", p.message());
+    }
+
+    #[test]
+    fn small_download_batches_respect_file_count_byte_budget_and_single_large_file() {
+        let task = |size: u64| DownloadTask {
+            path: format!("{size}.bin"), size, mtime_ns: 0, hash: [0; 32], entry_rev: 1, source: "test".into(),
+        };
+        let tasks = vec![task(3 * 1024 * 1024); 4];
+        let batches = small_download_batches(&[0, 1, 2, 3], &tasks);
+        assert_eq!(batches, vec![vec![0, 1], vec![2, 3]]);
+
+        let tiny = vec![task(1024); 70];
+        let all: Vec<usize> = (0..70).collect();
+        let tiny_batches = small_download_batches(&all, &tiny);
+        assert_eq!(tiny_batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![32, 32, 6]);
+
+        let big = vec![task(32 * 1024 * 1024), task(1024)];
+        let big_batches = small_download_batches(&[0, 1], &big);
+        assert_eq!(big_batches, vec![vec![0], vec![1]]);
+    }
+
+#[cfg(test)]
 mod download_stage_tests {
     use super::*;
     use std::fs::FileTimes;
@@ -2945,4 +3137,6 @@ mod download_stage_tests {
         m2.remove_file();
         assert!(!PathBuf::from(format!("{}.ranges.json", stage.display())).exists());
     }
+}
+
 }
