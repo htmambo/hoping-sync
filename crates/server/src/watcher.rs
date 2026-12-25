@@ -183,6 +183,10 @@ fn add_event_paths(root: &Path, filters: &CompiledFilters, pending: &mut BTreeSe
         *overflow = true;
         return;
     }
+    // Ignore Access(Open/Close) so our own hashing reads never enqueue new work.
+    if matches!(event.kind, EventKind::Access(_)) {
+        return;
+    }
     if let EventKind::Modify(kind) = event.kind {
         if matches!(kind, notify::event::ModifyKind::Metadata(_)) {
             let is_dir_meta = event.paths.iter().all(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()));
@@ -495,6 +499,35 @@ mod tests {
 
     fn paths(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn open_and_access_events_do_not_retrigger_watcher_reconcile() {
+        let root = std::path::Path::new("/tmp/watcher-events-test");
+        let filters = FilterRules::default().compile().unwrap();
+        let mut pending = BTreeSet::new();
+        let mut overflow = false;
+        for kind in [
+            EventKind::Access(notify::event::AccessKind::Open(notify::event::AccessMode::Any)),
+            EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Read)),
+            EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write)),
+        ] {
+            let ev = Ok(notify::Event::new(kind).add_path(root.join("a.txt")));
+            add_event_paths(root, &filters, &mut pending, ev, &mut overflow);
+            assert!(pending.is_empty(), "access event must not schedule a reconcile");
+        }
+        assert!(!overflow);
+
+        for kind in [
+            EventKind::Create(notify::event::CreateKind::File),
+            EventKind::Modify(notify::event::ModifyKind::Data(notify::event::DataChange::Any)),
+            EventKind::Remove(notify::event::RemoveKind::File),
+        ] {
+            let ev = Ok(notify::Event::new(kind).add_path(root.join("a.txt")));
+            add_event_paths(root, &filters, &mut pending, ev, &mut overflow);
+            assert!(pending.contains("a.txt"), "mutating event must schedule a reconcile");
+            pending.clear();
+        }
     }
 
     #[test]

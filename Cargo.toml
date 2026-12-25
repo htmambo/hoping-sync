@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/proto", "crates/core", "crates/net", "crates/server", "crates/client-engine"]
+members = [".", "agent", "crates/proto", "crates/core", "crates/net", "crates/server", "crates/client-engine"]
 default-members = [".", "crates/server"]
 resolver = "2"
 
@@ -43,7 +43,7 @@ gui = [
     "dep:tauri-plugin-dialog",
     "tauri/custom-protocol",
 ]
-ui-smoke = ["gui", "dep:hoping-sync-server", "dep:tempfile"]
+ui-smoke = ["gui", "dep:hoping-sync-server"]
 
 [[bin]]
 name = "hoping-sync-client"
@@ -53,6 +53,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+hoping-sync-agent = { path = "agent" }
 hoping-sync-core = { path = "crates/core" }
 hoping-sync-proto = { path = "crates/proto" }
 hoping-sync-net = { path = "crates/net" }
@@ -66,7 +67,13 @@ tauri-plugin-single-instance = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 rusqlite = { version = "0.38", features = ["bundled"] }
 serde_json = "1"
-tempfile = { version = "3", optional = true }
+tempfile = "3"
+sha2 = { workspace = true }
+walkdir = { workspace = true }
+unicode-normalization = { workspace = true }
+hostname = "0.4"
+dunce = "1"
+notify = { workspace = true }
 
 [dev-dependencies]
 hoping-sync-server = { path = "crates/server" }

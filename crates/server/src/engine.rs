@@ -711,7 +711,9 @@ pub async fn serve_tcp(runtime: Arc<ServerRuntime>, listener: TcpListener, mut s
                 let runtime = runtime.clone();
                 tasks.spawn(async move {
                     if let Ok(tls) = accept_tls(&acceptor, socket).await {
-                        let _ = handle_connection(tls, runtime).await;
+                        if let Err(err) = handle_connection(tls, runtime).await {
+                            log_connection_error(&err);
+                        }
                     }
                 });
             }
@@ -720,6 +722,39 @@ pub async fn serve_tcp(runtime: Arc<ServerRuntime>, listener: TcpListener, mut s
     }
     tasks.shutdown().await;
     Ok(addr)
+}
+
+
+#[cfg(test)]
+mod connection_log_tests {
+    #[test]
+    fn transport_closes_are_filtered_but_protocol_errors_kept() {
+        assert!(super::is_routine_disconnect("peer closed connection without sending TLS close_notify"));
+        assert!(super::is_routine_disconnect("Broken pipe (os error 32)"));
+        assert!(super::is_routine_disconnect("上传流中途断开"));
+        assert!(!super::is_routine_disconnect("上传块超出文件声明大小"));
+        assert!(!super::is_routine_disconnect("暂存内容摘要与声明不符"));
+    }
+}
+
+static LAST_CONN_ERR_LOG_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn is_routine_disconnect(err: &str) -> bool {
+    ["without sending TLS close_notify", "Broken pipe", "Connection reset by peer", "Connection aborted", "上传流中途断开"]
+        .iter().any(|text| err.contains(text))
+}
+
+fn log_connection_error(err: &str) {
+    if is_routine_disconnect(err) {
+        return;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let last = LAST_CONN_ERR_LOG_SECS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 5
+        && LAST_CONN_ERR_LOG_SECS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        eprintln!("同步连接异常断开：{err}");
+    }
 }
 
 fn err_envelope(code: ErrorCode, message: impl Into<String>) -> ServerEnvelope {
@@ -1347,12 +1382,11 @@ async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, sp
                 // batch hostage: it is reported as a failed transfer and the client
                 // retries it, while the other files of the batch still commit.
                 let verify_deadline = std::time::Instant::now() + FINISH_VERIFY_TIMEOUT;
-                for handle in handles {
+                let mut handles_iter = handles.into_iter();
+                while let Some(handle) = handles_iter.next() {
                     let remaining = verify_deadline.saturating_duration_since(std::time::Instant::now());
                     if remaining.is_zero() {
-                        // Out of time: stop waiting, drop the rest of the batch.
-                        // The remaining files stay at state=0 and the client retries
-                        // them in a later round.
+                        for queued in handles_iter { queued.abort(); }
                         break;
                     }
                     match tokio::time::timeout(remaining, handle).await {
@@ -1362,13 +1396,11 @@ async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, sp
                             results.push(UploadResult { transfer_id: tid, ok: false, error: err });
                         }
                         Ok(Err(join_err)) => {
-                            // The task itself panicked or was cancelled; every file it
-                            // covered is still at state=0, so the client retries them.
+                            for queued in handles_iter { queued.abort(); }
                             return Err(format!("上传收尾任务异常：{join_err}"));
                         }
                         Err(_) => {
-                            // Verification timed out for this file. Report it as
-                            // failed so the client retries it instead of hanging.
+                            for queued in handles_iter { queued.abort(); }
                             break;
                         }
                     }

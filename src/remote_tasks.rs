@@ -1,13 +1,13 @@
-use hoping_sync_client_engine::{ClientEngine, ClientEngineConfig, MigrationPreview, SyncReport};
+use hoping_sync_client_engine::{ClientEngine, ClientEngineConfig, MigrationPreview, SyncProgress, SyncReport};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::id as process_id;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 const DB_BUSY_TIMEOUT: &str = "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;";
@@ -164,6 +164,7 @@ impl Entry {
 enum WorkerEvent {
     Preview { id: i64, gen: u64, result: Result<MigrationPreview, String> },
     Round { id: i64, gen: u64, result: Result<SyncReport, String> },
+    Progress { id: i64, gen: u64, progress: SyncProgress },
 }
 
 const SCHEMA: &str = r#"
@@ -198,6 +199,7 @@ pub struct RemoteTasks {
     tx: mpsc::Sender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
     last_error: BTreeMap<i64, String>,
+    last_progress_at: BTreeMap<i64, (String, Instant)>,
     quitting: bool,
 }
 
@@ -223,6 +225,7 @@ impl RemoteTasks {
             tx,
             rx,
             last_error: BTreeMap::new(),
+            last_progress_at: BTreeMap::new(),
             quitting: false,
         };
         mgr.load_rows()?;
@@ -348,7 +351,13 @@ impl RemoteTasks {
             let Ok(rt) = Self::runtime_for_worker(id) else { return };
             rt.block_on(async move {
                 let mut engine = match ClientEngine::new(cfg) {
-                    Ok(e) => e,
+                    Ok(mut e) => {
+                        let progress_sender = sender.clone();
+                        e.set_progress_callback(Some(Arc::new(move |progress| {
+                            let _ = progress_sender.send(WorkerEvent::Progress { id, gen, progress });
+                        })));
+                        e
+                    }
                     Err(err) => {
                         let _ = sender.send(WorkerEvent::Round { id, gen, result: Err(err) });
                         return;
@@ -472,6 +481,23 @@ impl RemoteTasks {
                     }
                     if let Some(err) = log_error {
                         self.insert_log(&self.items[&id].status.job.name, &Err(err.clone()), &err);
+                    }
+                }
+                WorkerEvent::Progress { id, gen, progress } => {
+                    if let Some(entry) = self.items.get_mut(&id) {
+                        if entry.generation != gen {
+                            continue;
+                        }
+                        let now_instant = Instant::now();
+                        let allowed = match self.last_progress_at.get(&id) {
+                            Some((prev_stage, at)) => prev_stage != &progress.stage || now_instant.duration_since(*at) >= Duration::from_millis(300),
+                            None => true,
+                        };
+                        if allowed {
+                            entry.status.message = progress.message();
+                            entry.status.updated = now();
+                            self.last_progress_at.insert(id, (progress.stage, now_instant));
+                        }
                     }
                 }
             }
@@ -1073,6 +1099,39 @@ mod startup_recovery_tests {
 
     /// A task that failed to start (server unreachable, for example) must stay
     /// enabled, otherwise the automatic sync never comes back after a restart.
+    #[test]
+    fn progress_events_update_memory_without_persisting_or_crossing_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("app-data");
+        let bundle = dir.path().join("bundle.json");
+        fs::write(&bundle, "{\"server_addr\":\"127.0.0.1:19999\",\"space_name\":\"docs\",\"device_name\":\"pc\",\"auth_token\":\"tok\",\"ca_pem\":\"pem\"}").unwrap();
+        let local = dir.path().join("local");
+        fs::create_dir(&local).unwrap();
+        let mut mgr = RemoteTasks::open(data).unwrap();
+        let id = mgr.save(None, RemoteJobInput {
+            name: "进度测试".into(), bundle_path: bundle.to_string_lossy().into_owned(),
+            local_root: local.to_string_lossy().into_owned(), auto: false, poll_ms: 1000,
+        }).unwrap();
+        let db_before: String = mgr.db.query_row("SELECT message FROM server_tasks WHERE id=?1", rusqlite::params![id], |r| r.get(0)).unwrap();
+        mgr.items.get_mut(&id).unwrap().generation = 7;
+        mgr.tx.send(WorkerEvent::Progress { id, gen: 6, progress: SyncProgress {
+            stage: "过期阶段".into(), detail: String::new(), done_items: 1, total_items: 10, done_bytes: 0, total_bytes: 0,
+        } }).unwrap();
+        mgr.drain().unwrap();
+        assert_ne!(mgr.items[&id].status.message, "过期阶段 1/10 项");
+
+        let progress = SyncProgress {
+            stage: "服务端正在核验上传批次".into(), detail: "本组 500 个文件".into(),
+            done_items: 500, total_items: 500, done_bytes: 32 * 1024 * 1024, total_bytes: 32 * 1024 * 1024,
+        };
+        let expected = progress.message();
+        mgr.tx.send(WorkerEvent::Progress { id, gen: 7, progress }).unwrap();
+        mgr.drain().unwrap();
+        assert_eq!(mgr.items[&id].status.message, expected);
+        let db_after: String = mgr.db.query_row("SELECT message FROM server_tasks WHERE id=?1", rusqlite::params![id], |r| r.get(0)).unwrap();
+        assert_eq!(db_after, db_before);
+    }
+
     #[test]
     fn a_failed_start_keeps_the_task_enabled() {
         let dir = tempfile::tempdir().unwrap();

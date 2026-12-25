@@ -85,6 +85,8 @@ sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server space set-policy 
 - **块级差分与秒传**：≥ 4 MiB 文件上传附带叶哈希，服务端从本地旧文件或同 Space 相同 `(size, content_hash)` 活文件复制未变叶，只传输变化叶区间；整文件秒传网络传输为 0 字节。摘要显示「本地复用省传 N 字节」。
 - **多文件多流并发**：默认 4 条独立 TLS 连接（范围 1–8），按文件大小 LPT 均衡分组，单文件独占一条连接；服务端叶区间落库已采用批量事务（`record_ingest_leaf_batch`）。
 - **低延迟触发**：本机 `notify` 监听约 120ms 静默去抖；独立空长轮询即时唤醒远端提交；服务端对每个 Space 运行外部目录 watcher（120ms 去抖、最多积压 1s、启动全量核对）。监听只用于加速唤醒，每轮本地扫描差分兜底正确性。
+- **轮内实时进度展示**：桌面卡片在一轮进行中实时显示当前阶段（扫描本机、拉取快照、准备/打包上传、服务端核验批次、分块/小文件下载、提交批次）与已处理项数/字节量；进度事件只在后端内存更新（按阶段变化或 200ms 限频），不逐次写 SQLite，前端在卡片结构未变时原位更新文本、不打断最近记录滚动。仅真正空闲长轮询时才显示「长轮询实时推送」。
+- **服务端 watcher 自反馈修复与超时错开**：服务端 watcher 忽略 `Access`（打开/读取关闭）事件，不再因自身哈希读取产生 `IN_OPEN` 循环；上传核验服务端预算 120s、客户端等待响应超时 180s 错开，超时后未启动的排队核验任务会被取消，协议/校验异常按 5s 限频写服务端日志。
 
 ## 当前边界与数据安全注意事项
 
@@ -112,6 +114,54 @@ sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server space set-policy 
   hoping-sync-client run --bundle /tmp/hs-pc-a.json --local-root /绝对/本机目录 --data-dir /tmp/hs-client-a --poll-ms 2000
   ```
 
+## NAS Agent 方案（已恢复，与内置引擎并存）
+
+旧的 NAS Agent 引擎已从统一内置引擎前的版本恢复，与 `hoping-sync-server` 方案并存，用于实际对比和按需回退：
+
+- 恢复内容：`agent/` crate（inotify 变更序号、SQLite 变更队列、最多 50,000 条保留）、`agent/prebuilt/` 双架构静态 musl Agent、`src/bidirectional*`（SSH + rsync 批次传输、块差分、SHA-256 校验、暂存与版本副本、删除保护/传播、小文件 tar 打包与大文件 16 MiB 分块加速）以及无头 CLI 子命令。
+- 当前入口：无头客户端（`--no-default-features`）和带 GUI 的桌面二进制（带子命令直接执行后退出）均可调用；桌面图形界面的任务表目前仍只管理内置 sync-server 任务，避免两套引擎同时写同一目录。
+- NAS 侧要求：Linux inotify、`/usr/bin/bash`、GNU find/coreutils、`flock`、`setsid`、`rsync` 和 `tar`（小文件打包时），客户端需 `ssh` 与 `rsync`（macOS 需 rsync ≥ 3.2.7）。自动后台运行建议配置 SSH 免密密钥登录。Agent 首次连接自动安装/升级到客户端版本对应的 `~/.local/bin/hoping-sync-agent`，共用 `PROTOCOL` 协议校验。
+
+```sh
+cargo build --release -p hoping-sync-client --no-default-features
+
+# 只读预览（不写文件、不推进基线）
+./target/release/hoping-sync-client agent-preview \
+  --local-root /绝对/本机目录 --nas-root /绝对/NAS目录 \
+  --host 192.168.1.10 --user hoping --port 22 \
+  --device my-pc --data-dir /tmp/hs-agent-a
+
+# 单次双向同步（删除默认保护，加 --delete-propagation 才传播未改动文件删除）
+./target/release/hoping-sync-client agent-sync-once \
+  --local-root /绝对/本机目录 --nas-root /绝对/NAS目录 \
+  --host 192.168.1.10 --user hoping --port 22 \
+  --device my-pc --data-dir /tmp/hs-agent-a
+
+# 持续后台增量同步：本机 notify + NAS Agent inotify 游标，空闲只查序号，SIGINT/SIGTERM 安全退出
+./target/release/hoping-sync-client agent-run \
+  --local-root /绝对/本机目录 --nas-root /绝对/NAS目录 \
+  --host 192.168.1.10 --user hoping --port 22 \
+  --device my-pc --data-dir /tmp/hs-agent-a --poll-ms 1000
+```
+
+- 基线保存在 `--data-dir/agent_baseline.json`；同一 `data_dir` 不要交给多个进程同时运行。端点、账号或设备名改变会自动丢弃旧基线重新全量核对。
+- 可选加速参数：`--pack-small-files`（≤ 256 KiB、同批 ≥ 4 个时 tar 打包传输）和 `--chunk-large-files`（≥ 64 MiB 按 16 MiB 分块走 4 条独立 SSH 连接）。
+- 自动化环境可设置 `HOPING_SYNC_SSH_IDENTITY`（私钥路径）和 `HOPING_SYNC_SSH_KNOWN_HOSTS`（独立 known_hosts 路径）隔离 SSH 凭据，默认不影响 `~/.ssh/config` 以外的 `ssh_options` 行为（仍使用 `-F /dev/null` 与严格主机密钥校验）。
+
+### Agent vs sync-server 弱网对比压测
+
+`scripts/bench_agent_vs_server.py` 在 Linux NAS 上创建独立 network namespace、veth 对、专用 sshd（测试账号 `hsbench`，结束后清理）和每个用例独立的 cgroup v2；客户端在 NAS 本机网络命名空间运行，经过 veth 对时用 `tc netem` 对两个方向分别施加延迟、抖动、丢包和限速。脚本计量 NAS 侧被测服务的 cgroup CPU 时间、进程 RSS 总和峰值、网卡实际收发字节（含重传与协议开销）以及 SIGKILL 中断后的恢复表现，并校验文件树哈希一致。内置引擎结果与 `--pack-small-files` 的 Agent 加速结果会分别列出。
+
+```sh
+# 需要 root（netns / tc / cgroup），不会改动生产端口、生产 Space 或宿主主网卡 qdisc
+sudo python3 scripts/bench_agent_vs_server.py \
+  --client-bin /path/to/linux/hoping-sync-client \
+  --server-bin /path/to/linux/hoping-sync-server \
+  --work-dir /tmp/hs-ab-bench \
+  --results-json /tmp/hs-ab-results.json \
+  --suite standard   # quick 快速验证 / standard 默认对比 / severe 5Mbps+丢包压力档 / full 全量
+```
+
 ## 构建、打包与验证
 
 客户端与服务端均不依赖外部同步命令行工具；桌面 GUI 构建需要各平台的 WebView/窗口系统开发库，无头客户端和服务端不需要图形库。详细构建与系统要求见 [环境需求](docs/ENVIRONMENT.md)。
@@ -121,7 +171,7 @@ sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server space set-policy 
 python3 scripts/check_environment.py
 python3 scripts/check_environment.py --server 203.0.113.10:8443
 
-# 桌面 GUI 打包（客户端包内无外部同步组件，package.py 校验客户端/服务端与 tauri.conf.json 版本一致）
+# 桌面 GUI 打包（sync-server 模式无外部组件；客户端内嵌 NAS Agent，package.py 校验客户端/服务端/Agent 版本与预编译哈希）
 ./scripts/package.sh --dry-run
 ./scripts/package.sh
 

@@ -1397,3 +1397,48 @@ async fn a_vanished_queued_file_does_not_block_the_round() {
 
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn progress_callback_reports_pack_verify_and_download_phases() {
+    use hoping_sync_client_engine::SyncProgress;
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("progress-device");
+    let mut a = make_client(&temp, "pa", &server, &token);
+    let mut b = make_client(&temp, "pb", &server, &token);
+
+    let up_events: Arc<std::sync::Mutex<Vec<SyncProgress>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let down_events: Arc<std::sync::Mutex<Vec<SyncProgress>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let events = up_events.clone();
+        a.set_progress_callback(Some(Arc::new(move |p| events.lock().unwrap().push(p))));
+    }
+    {
+        let events = down_events.clone();
+        b.set_progress_callback(Some(Arc::new(move |p| events.lock().unwrap().push(p))));
+    }
+
+    for i in 0..60 {
+        let data: Vec<u8> = (0..8192u32).map(|j| (i as u32 * 37 + j * 13) as u8).collect();
+        fs::write(temp.path().join("pa-root").join(format!("small-{i:03}.bin")), data).unwrap();
+    }
+    let report = a.sync_once().await.unwrap();
+    assert_eq!(report.uploaded_files, 60);
+    {
+        let up = up_events.lock().unwrap();
+        let stages: Vec<&str> = up.iter().map(|p| p.stage.as_str()).collect();
+        assert!(stages.contains(&"正在打包上传小文件"), "missing pack progress: {stages:?}");
+        assert!(stages.contains(&"服务端正在核验上传批次"), "missing verify progress: {stages:?}");
+        assert!(stages.contains(&"正在提交变更批次到服务端"), "missing commit progress: {stages:?}");
+        assert!(up.iter().any(|p| p.stage == "服务端正在核验上传批次" && p.message().contains("本组")), "message should render detail");
+    }
+
+    let report_b = b.sync_once().await.unwrap();
+    assert_eq!(report_b.downloaded_files, 60);
+    {
+        let down = down_events.lock().unwrap();
+        let down_stages: Vec<&str> = down.iter().map(|p| p.stage.as_str()).collect();
+        assert!(down_stages.contains(&"正在下载文件"), "missing download progress: {down_stages:?}");
+    }
+    server.stop().await;
+}

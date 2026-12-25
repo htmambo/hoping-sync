@@ -75,7 +75,7 @@
 - **落盘频率（按实际代码）**：`PrepareUploads` 批量创建/核对会话使用 `open_ingest_batch` 在**单个 SQLite 事务**中完成；数据面 `recv_upload_stream` 在当前连接缓存已打开的暂存文件句柄与 `expected_size`，用位置写 `write_at` 写块字节，计算叶哈希后在内存累积：单 tid 达到 **32 MiB** 或全部暂存 tid 合计达到 **128 MiB** 时通过 `record_ingest_leaf_batches_multi` **单事务批量写入所有 `ingest_chunks` 并用 `RangeSet` 内存合并区间后批量替换 `ingest_ranges` 与精确 `received_bytes`**；`FinishUploads` 前把所有剩余 pending 跨 tid 合并为一次单事务落库。全程保持“先写文件数据，后提交 SQLite 记录”的不变量。
 - **小文件 zstd 聚合上传（`CAP_ZSTD_SMALL`，协议 1.1）**：客户端把“整文件缺失且 `0 < size <= SMALL_PACK_MAX_FILE`（256 KiB）”的文件按未压缩总量约 `SMALL_PACK_TARGET_BYTES`（2 MiB）切包，以 zstd level 1 压缩为单帧 `SmallPackUpload { codec = "zstd", uncompressed_size, payload, entries[] }`；每个 `SmallPackEntry { transfer_id, path, size, mtime_ns, content_hash, offset }` 描述该文件在解压缓冲中的位置。打包帧与 `UploadChunk` 一样只是数据帧（不单独回包），其 `transfer_id` 并入**同一条 `FinishUploads`**——上传流收到第一个 `FinishUploads` 即结束，所以打包项不得提前单独 `FinishUploads`，否则后续块帧无处可写。打包按连接各自进行：主会话连接与每条辅助并发流都只打包本组文件（保持多流并行度），不跨连接合并。服务端收到打包帧后先完整校验再落盘：`codec` 必须为 `zstd`、`entries` 非空、`0 < uncompressed_size <= SMALL_PACK_MAX_UNCOMPRESSED`（32 MiB）、每个条目 `0 < size <= SMALL_PACK_MAX_FILE`、`offset + size <= uncompressed_size`、条目区间互不重叠，并逐条核对会话归属（本连接 `PrepareUploads` 注册）、`space_id`/目标路径/`expected_size`/`expected_hash`/`mtime_ns` 与会话一致；随后以 `uncompressed_size` 为解压上限调用 `zstd::bulk::decompress`（压缩炸弹在此被拒），全部通过后才按条目 `write_at_pos` 写入暂存并登记 pending，走与 `UploadChunk` 相同的叶哈希、落库与 `FinishUploads` 收尾校验。
 - `UploadChunk` 校验：非空、不超出声明 `expected_size`，落库批量接口统一校验 `offset` 为 1 MiB 整数倍、块 ≤ 1 MiB、非最后一个叶块满 1 MiB。
-- `FinishUploads` 先释放对应缓存文件句柄，再在 `spawn_blocking` 线程中并发校验本批文件，每条连接最多同时进行 16 个（一个完成即补下一个，不按固定批次等待）：核对区间覆盖完整、设置 mtime 并 `sync_all`，优先用 `ingest_chunks` 已有叶哈希聚合计算 `content_hash`（缺叶清单时如跨路径克隆则直接顺序读暂存文件计算全部叶哈希）并与 `expected_hash` 比对。**全部文件校验并刷盘之后**，才在单个事务内把通过校验的会话的叶哈希缓存进 `file_blocks`（`INSERT OR IGNORE`）并一并置 `state=1`；因此 `state=1` 仍然只在暂存内容已刷盘之后出现，校验阶段只走只读连接、不占用写锁。哈希或尺寸不符的文件单独记为失败，无人共享的暂存会话与 `.part` 会被清理，不影响同批其他文件。
+- `FinishUploads` 先释放对应缓存文件句柄，再在 `spawn_blocking` 线程中并发校验本批文件（整批总核验预算 `FINISH_VERIFY_TIMEOUT` 120s；到达预算后尚未出结果的剩余排队任务会被 `abort`，其中已在运行的阻塞哈希任务跑完即丢弃结果、不会写新核验任务；未核验项留在 `state=0` 由客户端重试。客户端等待 `UploadsFinished` 的专用超时为 180s，大于服务端 120s 预算以避免两侧同时超时重试），每条连接最多同时进行 16 个（一个完成即补下一个，不按固定批次等待）：核对区间覆盖完整、设置 mtime 并 `sync_all`，优先用 `ingest_chunks` 已有叶哈希聚合计算 `content_hash`（缺叶清单时如跨路径克隆则直接顺序读暂存文件计算全部叶哈希）并与 `expected_hash` 比对。**全部文件校验并刷盘之后**，才在单个事务内把通过校验的会话的叶哈希缓存进 `file_blocks`（`INSERT OR IGNORE`）并一并置 `state=1`；因此 `state=1` 仍然只在暂存内容已刷盘之后出现，校验阶段只走只读连接、不占用写锁。哈希或尺寸不符的文件单独记为失败，无人共享的暂存会话与 `.part` 会被清理，不影响同批其他文件。
 
 ## 7. 冲突与删除裁决（`hoping-sync-core::merge`）
 
@@ -175,6 +175,7 @@
 服务端为每个 Space 启动递归 `notify` 监听，并在启动时先做一次全量核对覆盖停机期间的外部修改：
 
 - 忽略 `.hoping-sync-` 内部目录和 Space 过滤规则排除项；目录纯 mtime 元数据事件忽略。
+- 忽略全部 `EventKind::Access(_)` 事件（`notify` 在 Linux 默认监听 `IN_OPEN`，不排除会导致 `hash_stable` 自己 `File::open` 触发下一轮 `pending` 无限自反馈哈希）；保留 Create/Modify/Remove 与文件元数据变更。
 - 去抖窗口 120ms，持续写入最多积压 1s 强制出一批；事件通道溢出或 `notify` 报告 `need_rescan` 时触发整根增量重扫，进程不退出。
 - 自写抑制用**预期状态比对**：协议提交在 FS 操作前记录目标路径预期的 `(ino, size, mtime_ns)` 或删除项的 `Absent`（TTL 30s）。去抖扫描时对比实际磁盘 `stat` 状态，相符才跳过。父目录事件合并子路径时逐文件比对，不会把外部并发写入误判为自写而漏掉。
 - 外部变更按脏路径子树归并扫描，与 `entries` 缓存的 `(size, mtime_ns)` 比对复用哈希，仅对新/变文件流式算 BLAKE3；算哈希前后校验 `size/mtime_ns` 不变，写库前在 Space 短锁内再次 `stat` 复核。根目录 `dev:ino` 与 Space 创建时记录不一致（根被替换/挂载切换）时跳过提交，绝不把根目录缺失误判为全量删除。

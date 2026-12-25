@@ -1528,24 +1528,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hoping-sync-agent"
+version = "0.7.0"
+dependencies = [
+ "glob",
+ "notify",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "walkdir",
+]
+
+[[package]]
 name = "hoping-sync-client"
 version = "0.7.0"
 dependencies = [
  "clap",
+ "dunce",
+ "hoping-sync-agent",
  "hoping-sync-client-engine",
  "hoping-sync-core",
  "hoping-sync-net",
  "hoping-sync-proto",
  "hoping-sync-server",
+ "hostname",
+ "notify",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "tempfile",
  "tokio",
+ "unicode-normalization",
+ "walkdir",
 ]
 
 [[package]]
@@ -1628,6 +1647,17 @@ dependencies = [
  "toml 0.8.23",
  "walkdir",
  "zstd",
+]
+
+[[package]]
+name = "hostname"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "617aaa3557aef3810a6369d0a99fac8a080891b68bd9f9812a1eeda0c0730cbd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

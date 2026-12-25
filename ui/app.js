@@ -2,7 +2,7 @@ const { invoke } = window.__TAURI__.core;
 const byId = id => document.getElementById(id);
 let busy = false;
 let srvEditingId = null;
-let lastSrvSerialized = '';
+let lastSrvStructure = '';
 const recentViewState = new Map();
 const RECENT_PAGE_SIZE = 20;
 
@@ -507,13 +507,16 @@ async function srvAction(task, action, label) {
 async function refreshServerTasks() {
   try {
     const tasks = await invoke('list_server_tasks');
-    const serialized = JSON.stringify(tasks);
-    if (serialized !== lastSrvSerialized) {
+    const structure = JSON.stringify(tasks.map(task => {
+      const { message, updated, ...rest } = task;
+      return rest;
+    }));
+    if (structure !== lastSrvStructure) {
       const ids = new Set(tasks.map(task => task.id));
       for (const id of recentViewState.keys()) if (!ids.has(id)) recentViewState.delete(id);
       byId('serverTasks').replaceChildren(...tasks.map(srvRow));
       byId('srvCount').textContent = `${tasks.length} 项 · 自动运行 ${tasks.filter(t => t.auto_running).length}`;
-      lastSrvSerialized = serialized;
+      lastSrvStructure = structure;
     } else {
       for (const task of tasks) {
         const p = byId('serverTasks').querySelector(`[data-sid="${task.id}"] p`);

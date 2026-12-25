@@ -93,6 +93,118 @@ pub struct SyncReport {
     pub items: Vec<SyncFileItem>,
 }
 
+pub type ProgressCallback = Arc<dyn Fn(SyncProgress) + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncProgress {
+    pub stage: String,
+    pub detail: String,
+    pub done_items: u64,
+    pub total_items: u64,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl SyncProgress {
+    pub fn message(&self) -> String {
+        let mut text = self.stage.clone();
+        if self.total_items > 0 {
+            text.push_str(&format!(" {}/{} 项", self.done_items.min(self.total_items), self.total_items));
+        }
+        if self.total_bytes > 0 {
+            text.push_str(&format!(" · {} / {}", format_progress_bytes(self.done_bytes), format_progress_bytes(self.total_bytes)));
+        }
+        if !self.detail.is_empty() {
+            text.push_str(&format!(" · {}", self.detail));
+        }
+        text
+    }
+}
+
+fn format_progress_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let units = ["KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64 / 1024.0;
+    for unit in units {
+        if value < 1024.0 || unit == "TiB" {
+            return format!("{value:.1} {unit}");
+        }
+        value /= 1024.0;
+    }
+    format!("{bytes} B")
+}
+
+#[derive(Clone)]
+struct WorkProgress {
+    cb: ProgressCallback,
+    done_items: Arc<AtomicU64>,
+    done_bytes: Arc<AtomicU64>,
+    total_items: u64,
+    total_bytes: u64,
+    last_emit: Arc<Mutex<(Instant, String)>>,
+}
+
+impl WorkProgress {
+    fn new(cb: &Option<ProgressCallback>, total_items: u64, total_bytes: u64, initial_stage: &str) -> Option<Self> {
+        let p = Self {
+            cb: cb.clone()?,
+            done_items: Arc::new(AtomicU64::new(0)),
+            done_bytes: Arc::new(AtomicU64::new(0)),
+            total_items,
+            total_bytes,
+            last_emit: Arc::new(Mutex::new((Instant::now() - Duration::from_secs(1), String::new()))),
+        };
+        p.emit(initial_stage, "", true);
+        Some(p)
+    }
+
+    fn emit(&self, stage: &str, detail: &str, force: bool) {
+        let should_emit = self.last_emit.lock().map(|mut state| {
+            if force || state.1 != stage || state.0.elapsed() >= Duration::from_millis(200) {
+                *state = (Instant::now(), stage.to_owned());
+                true
+            } else {
+                false
+            }
+        }).unwrap_or(false);
+        if should_emit {
+            (self.cb)(SyncProgress {
+                stage: stage.to_owned(),
+                detail: detail.to_owned(),
+                done_items: self.done_items.load(Ordering::Relaxed),
+                total_items: self.total_items,
+                done_bytes: self.done_bytes.load(Ordering::Relaxed),
+                total_bytes: self.total_bytes,
+            });
+        }
+    }
+
+    fn notify(&self, stage: &str, detail: &str) {
+        self.emit(stage, detail, true);
+    }
+
+    fn bump(&self, stage: &str, items: u64, bytes: u64) {
+        self.done_items.fetch_add(items, Ordering::Relaxed);
+        self.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.emit(stage, "", false);
+    }
+}
+
+fn report_stage(cb: &Option<ProgressCallback>, stage: &str, detail: &str) {
+    if let Some(cb) = cb {
+        cb(SyncProgress {
+            stage: stage.to_owned(),
+            detail: detail.to_owned(),
+            done_items: 0,
+            total_items: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+        });
+    }
+}
+
 struct Session {
     framed: TlsFramed,
     space_key: String,
@@ -115,6 +227,7 @@ pub struct ClientEngine {
     self_writes: Arc<std::sync::Mutex<HashSet<String>>>,
     local_notify: Option<Arc<tokio::sync::Notify>>,
     local_stop: Option<Arc<AtomicBool>>,
+    progress_cb: Option<ProgressCallback>,
 }
 
 #[derive(Clone, Debug)]
@@ -213,12 +326,16 @@ impl ClientEngine {
         Ok(Self {
             config, store, root, local_identity, session: None, failed_cooldown: HashMap::new(),
             leaves_cache: HashMap::new(), self_writes: Arc::new(std::sync::Mutex::new(HashSet::new())),
-            local_notify: None, local_stop: None,
+            local_notify: None, local_stop: None, progress_cb: None,
         })
     }
 
     pub fn store(&self) -> &ClientStore {
         &self.store
+    }
+
+    pub fn set_progress_callback(&mut self, cb: Option<ProgressCallback>) {
+        self.progress_cb = cb;
     }
 
     pub async fn sync_once(&mut self) -> Result<SyncReport, String> {
@@ -311,6 +428,7 @@ impl ClientEngine {
     fn sync_once_inner(&mut self) -> Result<SyncReport, String> {
         let rt = Handle::current();
         if self.session.is_none() {
+            report_stage(&self.progress_cb, "正在连接服务端", &self.config.server_addr);
             match connect_session(&self.store, &self.config, &self.local_identity, &rt) {
                 Ok(session) => self.session = Some(session),
                 Err(err) => {
@@ -329,6 +447,7 @@ impl ClientEngine {
                 leaves_cache: &mut self.leaves_cache,
                 self_writes: &self.self_writes,
                 rt: &rt,
+                progress: &self.progress_cb,
             })
         };
         if result.is_err() {
@@ -793,6 +912,7 @@ fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity
 /// (e.g. the server process is stuck), and the sync worker stops reporting
 /// anything at all — the UI then looks frozen instead of showing a retry.
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
+const FINISH_UPLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Runs a future that talks to the server under [`IO_TIMEOUT`]. A server that
 /// accepts the connection but never answers must not block the sync worker
@@ -855,6 +975,20 @@ fn recv_res(framed: &mut TlsFramed, rt: &Handle) -> Result<ServerPayload, String
         Some(ServerPayload::Error(e)) => Err(format!("服务端返回错误（code={}）：{}", e.code, e.message)),
         Some(payload) => Ok(payload),
         None => Err("服务端返回空消息".into()),
+    }
+}
+
+fn recv_uploads_finished(framed: &mut TlsFramed, rt: &Handle) -> Result<UploadsFinished, String> {
+    let env: ServerEnvelope = rt.block_on(async {
+        tokio::time::timeout(FINISH_UPLOAD_TIMEOUT, framed.recv::<ServerEnvelope>()).await
+    })
+        .map_err(|_| "等待服务端上传核验超时（180 秒未完成核验）".to_string())?
+        .map_err(|err| err.to_string())?
+        .ok_or("服务端关闭了连接")?;
+    match env.payload {
+        Some(ServerPayload::UploadsFinished(fin)) => Ok(fin),
+        Some(ServerPayload::Error(e)) => Err(format!("服务端返回错误（code={}）：{}", e.code, e.message)),
+        _ => Err("上传完成响应类型错误".into()),
     }
 }
 
@@ -1033,14 +1167,34 @@ type GroupUploadResult = (Vec<String>, Vec<(String, String)>, u64);
 type UploadSummary = (HashSet<String>, HashMap<String, String>, u64);
 
 
+#[derive(Clone)]
+struct UploadContext<'a> {
+    rt: &'a Handle,
+    server_caps: u64,
+    progress: Option<WorkProgress>,
+}
+
+impl<'a> UploadContext<'a> {
+    fn for_work(rt: &'a Handle, server_caps: u64, cb: &Option<ProgressCallback>, work: &[UploadWork]) -> Self {
+        let total_bytes = work.iter().map(|w| w.size).sum();
+        Self {
+            rt,
+            server_caps,
+            progress: WorkProgress::new(cb, work.len() as u64, total_bytes, "正在上传文件"),
+        }
+    }
+}
+
 fn upload_group(
     framed: &mut TlsFramed,
     root: &Path,
     items: &[UploadWork],
-    rt: &Handle,
-    server_caps: u64,
+    ctx: &UploadContext<'_>,
     skipped_paths: &mut Vec<String>,
 ) -> Result<GroupUploadResult, String> {
+    let rt = ctx.rt;
+    let server_caps = ctx.server_caps;
+    let progress = ctx.progress.clone();
     // Small-file packing is negotiated per connection: whole-file transfers up to
     // SMALL_PACK_MAX_FILE are buffered and sent as compressed packs, everything
     // else (large, partially resumed, delta-prefilled) keeps chunked upload.
@@ -1055,14 +1209,26 @@ fn upload_group(
     let finish_ids: Vec<String> = items.iter().map(|w| w.transfer_id.clone()).collect();
     let mut bytes_uploaded = 0u64;
     let mut pack = SmallPackBuilder::default();
+    let mut pack_items = 0u64;
+    let mut pack_logical = 0u64;
     for w in items {
         if w.missing_ranges.is_empty() {
+            if let Some(p) = &progress {
+                p.bump("正在上传文件", 1, w.size);
+            }
             continue;
         }
         if packing && is_packable(w) {
             pack.push(w);
+            pack_items += 1;
+            pack_logical += w.size;
             if pack.raw_bytes >= SMALL_PACK_TARGET_BYTES {
                 bytes_uploaded += send_small_pack(framed, root, &mut pack, rt, skipped_paths)?;
+                if let Some(p) = &progress {
+                    p.bump("正在打包上传小文件", pack_items, pack_logical);
+                }
+                pack_items = 0;
+                pack_logical = 0;
             }
             continue;
         }
@@ -1104,25 +1270,33 @@ fn upload_group(
         if after.len() != w.size || system_time_to_nanos(after.modified().map_err(|err| err.to_string())?) != w.mtime_ns {
             return Err(format!("文件在上传读取期间发生变化：{}", w.path));
         }
+        if let Some(p) = &progress {
+            p.bump("正在上传文件", 1, w.size);
+        }
     }
     if !pack.pending.is_empty() {
         bytes_uploaded += send_small_pack(framed, root, &mut pack, rt, skipped_paths)?;
+        if let Some(p) = &progress {
+            p.bump("正在打包上传小文件", pack_items, pack_logical);
+        }
     }
     // Flush all buffered frames before signalling completion. Pack frames are data
     // frames like `UploadChunk`, so their ids join this single `FinishUploads`.
     rt.block_on(with_io_timeout(framed.flush()))?.map_err(|err| err.to_string())?;
     send_req(framed, ClientPayload::FinishUploads(FinishUploadsRequest { transfer_ids: finish_ids }), rt)?;
-    match recv_res(framed, rt)? {
-        ServerPayload::UploadsFinished(fin) => {
-            let mut ok = Vec::new();
-            let mut failed = Vec::new();
-            for r in fin.results {
-                if r.ok { ok.push(r.transfer_id); } else { failed.push((r.transfer_id, r.error)); }
-            }
-            Ok((ok, failed, bytes_uploaded))
-        }
-        _ => Err("上传完成响应类型错误".into()),
+    if let Some(p) = &progress {
+        p.notify("服务端正在核验上传批次", &format!("本组 {} 个文件", items.len()));
     }
+    let fin = recv_uploads_finished(framed, rt)?;
+    if let Some(p) = &progress {
+        p.notify("上传批次核验完成", "");
+    }
+    let mut ok = Vec::new();
+    let mut failed = Vec::new();
+    for r in fin.results {
+        if r.ok { ok.push(r.transfer_id); } else { failed.push((r.transfer_id, r.error)); }
+    }
+    Ok((ok, failed, bytes_uploaded))
 }
 
 /// Whole-file small transfers waiting to be compressed into one `SmallPackUpload`.
@@ -1216,20 +1390,21 @@ fn upload_multi(
     cfg: &ClientEngineConfig,
     root: &Path,
     work: Vec<UploadWork>,
-    rt: &Handle,
-    server_caps: u64,
+    uopts: &UploadContext<'_>,
     skipped_paths: &mut Vec<String>,
 ) -> Result<UploadSummary, String> {
     if work.is_empty() {
         return Ok((HashSet::new(), HashMap::new(), 0));
     }
+    let rt = uopts.rt;
+    let group_ctx = uopts.clone();
     let mut ok_set: HashSet<String> = HashSet::new();
     let mut fail_map: HashMap<String, String> = HashMap::new();
     let mut total_bytes = 0u64;
     let weights: Vec<u64> = work.iter().map(|w| w.pending_bytes().saturating_add(UPLOAD_FIXED_COST_BYTES)).collect();
     let groups = lpt_partition(&work, &weights, cfg.transfer_streams.clamp(1, 8));
     if groups.len() <= 1 {
-        let (ok, failed, bytes) = upload_group(session_framed, root, &work, rt, server_caps, skipped_paths)?;
+        let (ok, failed, bytes) = upload_group(session_framed, root, &work, &group_ctx, skipped_paths)?;
         ok_set.extend(ok);
         fail_map.extend(failed);
         return Ok((ok_set, fail_map, bytes));
@@ -1240,6 +1415,7 @@ fn upload_multi(
     std::thread::scope(|scope| -> Result<(), String> {
         let mut handles: Vec<std::thread::ScopedJoinHandle<'_, UploadHelperOut>> = Vec::new();
         for g in rest_groups {
+            let group_ctx = group_ctx.clone();
             handles.push(scope.spawn(move || {
                 let tids: Vec<String> = g.iter().map(|w| w.transfer_id.clone()).collect();
                 let mut helper_skipped: Vec<String> = Vec::new();
@@ -1261,13 +1437,13 @@ fn upload_multi(
                             helper_work.push(w2);
                         }
                     }
-                    upload_group(&mut helper, root, &helper_work, rt, server_caps, &mut helper_skipped)
+                    upload_group(&mut helper, root, &helper_work, &group_ctx, &mut helper_skipped)
                 })();
                 (tids, (outcome, helper_skipped))
             }));
         }
         // Main thread uploads group 0 concurrently over the session connection.
-        let main_outcome = upload_group(session_framed, root, first_group, rt, server_caps, skipped_paths);
+        let main_outcome = upload_group(session_framed, root, first_group, &group_ctx, skipped_paths);
         match main_outcome {
             Ok((ok, failed, bytes)) => {
                 ok_set.extend(ok);
@@ -1309,37 +1485,41 @@ fn download_multi(
     tasks: Vec<DownloadTask>,
     rt: &Handle,
     server_caps: u64,
+    progress_cb: &Option<ProgressCallback>,
 ) -> Result<(u64, usize), String> {
     if tasks.is_empty() {
         return Ok((0, 0));
     }
+    let total_bytes: u64 = tasks.iter().map(|t| t.size).sum();
+    let progress = WorkProgress::new(progress_cb, tasks.len() as u64, total_bytes, "正在下载文件");
     if server_caps & CAP_RANGE_DOWNLOAD == 0 {
         // Legacy server: whole-file download, one file per stream, no resume.
         if tasks.len() < 2 || cfg.transfer_streams <= 1 {
             let n = tasks.len();
-            let bytes = download_files(session_framed, root, &tasks, rt)?;
+            let bytes = download_files(session_framed, root, &tasks, rt, progress.clone())?;
             return Ok((bytes, n));
         }
         let weights: Vec<u64> = tasks.iter().map(|t| t.size.max(1)).collect();
         let groups = lpt_partition(&tasks, &weights, cfg.transfer_streams.clamp(1, 8));
         if groups.len() <= 1 {
             let n = tasks.len();
-            let bytes = download_files(session_framed, root, &tasks, rt)?;
+            let bytes = download_files(session_framed, root, &tasks, rt, progress.clone())?;
             return Ok((bytes, n));
         }
         let (first_group, rest_groups) = groups.split_first().unwrap();
         return std::thread::scope(|scope| -> Result<(u64, usize), String> {
             let mut handles = Vec::new();
             for g in rest_groups {
+                let progress = progress.clone();
                 handles.push(scope.spawn(move || -> Result<(u64, usize), String> {
                     let mut helper = open_stream_hello(cfg, next_helper_client_id(), rt)?.0;
                     let n = g.len();
-                    let bytes = download_files(&mut helper, root, g, rt)?;
+                    let bytes = download_files(&mut helper, root, g, rt, progress.clone())?;
                     Ok((bytes, n))
                 }));
             }
             let (mut total_bytes, mut total_n) = {
-                let b = download_files(session_framed, root, first_group, rt)?;
+                let b = download_files(session_framed, root, first_group, rt, progress.clone())?;
                 (b, first_group.len())
             };
             for h in handles {
@@ -1350,7 +1530,7 @@ fn download_multi(
             Ok((total_bytes, total_n))
         });
     }
-    download_ranges_multi(session_framed, cfg, root, &tasks, rt)
+    download_ranges_multi(session_framed, cfg, root, &tasks, rt, progress)
 }
 
 /// Range size for downloads (multiple of LEAF_SIZE, so range leaf hashes compose).
@@ -1632,6 +1812,7 @@ fn download_ranges_on_conn(
     work: &[RangeWork],
     staged_files: &HashMap<usize, StageShared>,
     rt: &Handle,
+    progress: Option<WorkProgress>,
 ) -> Result<u64, String> {
     // Invariant: when this returns Err, the caller must NOT reuse `framed` (some
     // DownloadChunk frames of the failed range may still be unread). Both callers
@@ -1662,6 +1843,9 @@ fn download_ranges_on_conn(
         }
         manifest.insert(w.start, w.end, leaves)?;
         net_bytes += got;
+        if let Some(p) = &progress {
+            p.bump("正在分块下载大文件", 0, got);
+        }
     }
     Ok(net_bytes)
 }
@@ -1705,6 +1889,7 @@ fn download_ranges_multi(
     root: &Path,
     tasks: &[DownloadTask],
     rt: &Handle,
+    progress: Option<WorkProgress>,
 ) -> Result<(u64, usize), String> {
     let stage_dir = ensure_stage_dir(root)?;
     let mut net_bytes = 0u64;
@@ -1738,6 +1923,9 @@ fn download_ranges_multi(
                 match download_small_file_to_temp(session_framed, &stage_dir, &tasks[i], rt) {
                     Ok((b, tmp)) => {
                         net_bytes += b;
+                        if let Some(p) = &progress {
+                            p.bump("正在下载文件", 1, b);
+                        }
                         ready_small.push((i, tmp));
                     }
                     Err(err) => {
@@ -1753,6 +1941,7 @@ fn download_ranges_multi(
                 let mut handles = Vec::new();
                 for g in rest_groups {
                     let stage_dir = &stage_dir;
+                    let progress = progress.clone();
                     handles.push(scope.spawn(move || -> (u64, Vec<(usize, PathBuf)>, Vec<String>) {
                         let mut acc = (0u64, Vec::new(), Vec::new());
                         match open_stream_hello(cfg, next_helper_client_id(), rt) {
@@ -1761,6 +1950,9 @@ fn download_ranges_multi(
                                     match download_small_file_to_temp(&mut helper, stage_dir, &tasks[i], rt) {
                                         Ok((b, tmp)) => {
                                             acc.0 += b;
+                                            if let Some(p) = &progress {
+                                                p.bump("正在下载文件", 1, b);
+                                            }
                                             acc.1.push((i, tmp));
                                         }
                                         Err(err) => {
@@ -1781,6 +1973,9 @@ fn download_ranges_multi(
                     match download_small_file_to_temp(session_framed, &stage_dir, &tasks[i], rt) {
                         Ok((b, tmp)) => {
                             acc.0 += b;
+                            if let Some(p) = &progress {
+                                p.bump("正在下载文件", 1, b);
+                            }
                             acc.1.push((i, tmp));
                         }
                         Err(err) => {
@@ -1910,13 +2105,13 @@ fn download_ranges_multi(
         let groups = lpt_partition(&all_missing, &weights, cfg.transfer_streams.clamp(1, 8));
         if groups.len() <= 1 {
             if main_ok {
-                match download_ranges_on_conn(session_framed, tasks, &all_missing, &lookup, rt) {
+                match download_ranges_on_conn(session_framed, tasks, &all_missing, &lookup, rt, progress.clone()) {
                     Ok(b) => net_bytes += b,
                     Err(e) => failures.push(e),
                 }
             } else {
                 match open_stream_hello(cfg, next_helper_client_id(), rt) {
-                    Ok((mut helper, _)) => match download_ranges_on_conn(&mut helper, tasks, &all_missing, &lookup, rt) {
+                    Ok((mut helper, _)) => match download_ranges_on_conn(&mut helper, tasks, &all_missing, &lookup, rt, progress.clone()) {
                         Ok(b) => net_bytes += b,
                         Err(e) => failures.push(e),
                     },
@@ -1929,16 +2124,17 @@ fn download_ranges_multi(
                 let mut handles = Vec::new();
                 for g in rest_groups {
                     let lookup = Arc::clone(&lookup);
+                    let progress = progress.clone();
                     handles.push(scope.spawn(move || {
                         match open_stream_hello(cfg, next_helper_client_id(), rt) {
-                            Ok((mut helper, _)) => download_ranges_on_conn(&mut helper, tasks, g, &lookup, rt),
+                            Ok((mut helper, _)) => download_ranges_on_conn(&mut helper, tasks, g, &lookup, rt, progress.clone()),
                             Err(e) => Err(e),
                         }
                     }));
                 }
                 let mut errs = Vec::new();
                 let mut bytes = if main_ok {
-                    match download_ranges_on_conn(session_framed, tasks, first_group, &lookup, rt) {
+                    match download_ranges_on_conn(session_framed, tasks, first_group, &lookup, rt, progress.clone()) {
                         Ok(b) => b,
                         Err(e) => {
                             errs.push(e);
@@ -2071,7 +2267,7 @@ fn download_small_file_to_temp(
     result.map(|b| (b, tmp))
 }
 
-fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], rt: &Handle) -> Result<u64, String> {
+fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], rt: &Handle, progress: Option<WorkProgress>) -> Result<u64, String> {
     if tasks.is_empty() {
         return Ok(0);
     }
@@ -2143,6 +2339,9 @@ fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], r
         }
         fs::rename(&stage_path, &target).map_err(|err| format!("本地原子落盘失败 {}：{err}", task.path))?;
         bytes += task.size;
+        if let Some(p) = &progress {
+            p.bump("正在下载文件", 1, task.size);
+        }
     }
     Ok(bytes)
 }
@@ -2162,10 +2361,11 @@ struct RoundContext<'a> {
     leaves_cache: &'a mut HashMap<String, Vec<Digest>>,
     self_writes: &'a Arc<std::sync::Mutex<HashSet<String>>>,
     rt: &'a Handle,
+    progress: &'a Option<ProgressCallback>,
 }
 
 fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport, String> {
-    let RoundContext { store, root, cfg, failed_cooldown, leaves_cache, self_writes, rt } = ctx;
+    let RoundContext { store, root, cfg, failed_cooldown, leaves_cache, self_writes, rt, progress } = ctx;
     let mut report = SyncReport::default();
     let client_salt = store.client_id()?;
     let space_key = session.space_key.clone();
@@ -2183,6 +2383,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         #[cfg(not(unix))]
         { 0 }
     };
+    report_stage(progress, "正在扫描本机目录并比对差异", "");
     let (mut local_map, local_records, skipped) = scan_local(root, &rules, &cached_local, root_dev)?;
     // Report the files that could not be synced so the user learns about them
     // instead of silently wondering why a file never appears on the server.
@@ -2195,6 +2396,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
 
     let need_snapshot = !state.base_initialized || session.need_snapshot;
     if need_snapshot {
+        report_stage(progress, "正在拉取服务端快照", "");
         let (snapshot_rev, fv, fj, entries) = fetch_snapshot(&mut session.framed, state.filter_version as u32, rt)?;
         let mut server_map = HashMap::new();
         for entry in entries {
@@ -2234,7 +2436,10 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 stamp: String::new(), content_hash: Some(dl.hash), dirty: false,
             }));
         }
-        let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.clone(), rt, session.server_caps)?;
+        let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.clone(), rt, session.server_caps, progress)?;
+        if !downloads.is_empty() {
+        report_stage(progress, "下载传输完成，正在落盘更新索引", "");
+    }
         {
             let mut guard = self_writes.lock().unwrap_or_else(|e| e.into_inner());
             for dl in &downloads {
@@ -2386,8 +2591,10 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             }
         }
         let mut upload_skipped: Vec<String> = Vec::new();
+        report_stage(progress, "正在准备并上传变更文件", &format!("{} 个待上传文件", work.len()));
+        let upload_ctx = UploadContext::for_work(rt, session.server_caps, progress, &work);
         let (ok_set, fail_map, sent_bytes) =
-            upload_multi(&mut session.framed, cfg, root, work, rt, session.server_caps, &mut upload_skipped)?;
+            upload_multi(&mut session.framed, cfg, root, work, &upload_ctx, &mut upload_skipped)?;
         // A file that vanished or changed while it was queued must not stay in
         // the outbox forever: its upload can never succeed. Drop those entries so
         // the next round recomputes the diff from the files that really exist.
@@ -2453,6 +2660,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         report.messages.push(format!("上传失败（transfer {tid}）：{err}"));
     }
 
+    report_stage(progress, "正在提交变更批次到服务端", &format!("{} 项操作", client_ops.len()));
     send_req(&mut session.framed, ClientPayload::ClientBatch(ClientBatch {
         client_cursor: state.last_server_rev,
         filter_version: session.filter_version,
@@ -2636,7 +2844,10 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     }
 
     // Snapshot and base updates for downloads happen only after every byte is verified.
-    let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt, session.server_caps)?;
+    let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt, session.server_caps, progress)?;
+    if !downloads.is_empty() {
+        report_stage(progress, "下载传输完成，正在落盘更新索引", "");
+    }
     {
         let mut guard = self_writes.lock().unwrap_or_else(|e| e.into_inner());
         for dl in downloads.values() {
