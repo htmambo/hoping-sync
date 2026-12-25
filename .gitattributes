@@ -1,2 +1,0 @@
-src/bidirectional/endpoint.sh text eol=lf
-agent/prebuilt/hoping-sync-agent-* binary

@@ -10,6 +10,8 @@
 
 ## 已完成（历史归档，保留当时记录）
 
+- 2026-12-25 [移除 NAS Agent，仅保留 sync-server](Archive/2026-12/REMOVE_NAS_AGENT_PLAN.md)
+
 - 2026-12-25 [小文件下载抗断流、流水线预取与全局限速方案](Archive/2026-12/DOWNLOAD_DERP_RESILIENCE_PLAN.md)
 
 - 2026-12-24 [服务端同步性能第二轮优化与传输内核加固](Archive/2026-12/SERVER_SYNC_PERF_V2_PLAN.md)

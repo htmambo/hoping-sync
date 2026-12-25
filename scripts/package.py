@@ -2,7 +2,6 @@
 """在本机为多端同步打包桌面客户端。"""
 
 import argparse
-import hashlib
 import json
 import os
 import platform
@@ -13,7 +12,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PREBUILT = ROOT / "agent/prebuilt"
 FORMATS = {
     "Linux": ("appimage", "deb", "pacman", "rpm"),
     "Darwin": ("dmg", "app"),
@@ -77,18 +75,6 @@ def package_pacman(folder):
         print(f"安装包  {path}")
 
 
-def verify_agent_prebuilt(version):
-    manifest = json.loads((PREBUILT / "manifest.json").read_text(encoding="utf-8"))
-    source = (ROOT / "agent/src/lib.rs").read_text(encoding="utf-8")
-    protocol = re.search(r'pub const PROTOCOL: &str = "([0-9]+)";', source)
-    if manifest["version"] != version or not protocol or manifest["protocol"] != protocol[1]:
-        raise ValueError("预编译 NAS Agent 的版本或协议与源码不匹配，请更新 agent/prebuilt")
-    for arch in ("x86_64", "aarch64"):
-        path = PREBUILT / f"hoping-sync-agent-{arch}"
-        if hashlib.sha256(path.read_bytes()).hexdigest() != manifest["sha256"][arch]:
-            raise ValueError(f"NAS Agent SHA-256 校验失败：{path}")
-
-
 def main():
     if sys.version_info < (3, 10):
         sys.exit("打包需要 Python 3.10 或更高版本")
@@ -109,9 +95,8 @@ def main():
     metadata = json.loads(subprocess.check_output(command, cwd=ROOT))
     version = json.loads((ROOT / "tauri.conf.json").read_text(encoding="utf-8"))["version"]
     versions = {p["name"]: p["version"] for p in metadata["packages"]}
-    if any(versions[name] != version for name in ("hoping-sync-client", "hoping-sync-server", "hoping-sync-agent")):
+    if any(versions[name] != version for name in ("hoping-sync-client", "hoping-sync-server")):
         raise ValueError("请统一 Cargo 工作区和 tauri.conf.json 的版本")
-    verify_agent_prebuilt(version)
     output = Path(metadata["target_directory"]) / host / "release/bundle"
     print(f"{release.get('PRETTY_NAME', system)} · {host} · {fmt} · {version}")
     print(f"输出目录  {output}", flush=True)
