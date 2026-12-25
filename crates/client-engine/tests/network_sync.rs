@@ -83,6 +83,7 @@ fn make_client(temp: &TempDir, name: &str, server: &TestServer, token: &str) -> 
         device_name: name.into(),
         poll_interval_ms: 100,
         transfer_streams: 4,
+        download_limit_kbps: 0,
         long_poll_ms: 0,
     })
     .unwrap()
@@ -423,6 +424,7 @@ async fn daemon_run_loop_auto_syncs_and_survives_server_restart() {
             device_name: name.into(),
             poll_interval_ms: 50,
         transfer_streams: 4,
+        download_limit_kbps: 0,
             long_poll_ms: 2_000,
         }).unwrap()
     };
@@ -518,6 +520,7 @@ async fn external_smb_changes_push_via_long_poll_to_online_client() {
         device_name: "pc-a".into(),
         poll_interval_ms: 50,
         transfer_streams: 4,
+        download_limit_kbps: 0,
         long_poll_ms: 2_000,
     }).unwrap();
 
@@ -711,6 +714,7 @@ async fn local_watcher_interrupts_long_long_poll_for_fast_local_upload() {
         poll_interval_ms: 50,
         long_poll_ms: 15_000, // Without local watcher wakeup this would block ~15s.
         transfer_streams: 4,
+        download_limit_kbps: 0,
     }).unwrap();
     client.sync_once().await.unwrap();
 
@@ -1113,6 +1117,7 @@ async fn range_download_resumes_only_missing_ranges_across_rounds_after_connecti
         device_name: "cut-dst".into(),
         poll_interval_ms: 100,
         transfer_streams: 1,
+        download_limit_kbps: 0,
         long_poll_ms: 0,
     })
     .unwrap();
@@ -1221,6 +1226,7 @@ async fn multi_stream_range_download_resumes_after_single_connection_drop() {
         device_name: "h-dst".into(),
         poll_interval_ms: 100,
         transfer_streams: 4,
+        download_limit_kbps: 0,
         long_poll_ms: 0,
     })
     .unwrap();
@@ -1440,5 +1446,253 @@ async fn progress_callback_reports_pack_verify_and_download_phases() {
         let down_stages: Vec<&str> = down.iter().map(|p| p.stage.as_str()).collect();
         assert!(down_stages.contains(&"正在下载文件"), "missing download progress: {down_stages:?}");
     }
+    server.stop().await;
+}
+
+
+struct SmallCutProxy {
+    addr: std::net::SocketAddr,
+    cuts_done: Arc<std::sync::atomic::AtomicUsize>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// Spawns a TCP forwarder that cuts server->client bytes after `cut_after_bytes`
+/// on each connection. `max_total_cuts` bounds how many connections ever get cut
+/// (testing in-round reconnect); `None` cuts every connection while `active` is
+/// true (testing cross-round staged resume). Already-established connections
+/// re-check `active` so flipping it off stops further cuts cleanly.
+async fn spawn_small_cut_proxy(
+    server_addr: std::net::SocketAddr,
+    cut_after_bytes: u64,
+    max_total_cuts: Option<usize>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+) -> SmallCutProxy {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cuts_done = Arc::new(AtomicUsize::new(0));
+    let cuts_claimed = Arc::new(AtomicUsize::new(0));
+    let proxy_cuts_done = Arc::clone(&cuts_done);
+    let proxy_claimed = Arc::clone(&cuts_claimed);
+    let proxy_active = Arc::clone(&active);
+    let upstream_addr = server_addr.to_string();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((downstream, _)) = listener.accept().await else { break };
+            let upstream_addr = upstream_addr.clone();
+            let cuts_done = Arc::clone(&proxy_cuts_done);
+            let cuts_claimed = Arc::clone(&proxy_claimed);
+            let active = Arc::clone(&proxy_active);
+            tokio::spawn(async move {
+                let cut_this = if !active.load(Ordering::SeqCst) {
+                    false
+                } else if let Some(max) = max_total_cuts {
+                    cuts_claimed.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        (n < max).then(|| n + 1)
+                    }).is_ok()
+                } else {
+                    true
+                };
+                let Ok(upstream) = tokio::net::TcpStream::connect(&upstream_addr).await else { return };
+                let (mut cr, mut cw) = downstream.into_split();
+                let (mut sr, mut sw) = upstream.into_split();
+                let c2 = tokio::spawn(async move {
+                    let mut sent = 0u64;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match sr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if cw.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                                sent += n as u64;
+                                if cut_this && active.load(Ordering::SeqCst) && sent >= cut_after_bytes {
+                                    cuts_done.fetch_add(1, Ordering::SeqCst);
+                                    let _ = cw.shutdown().await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                let c1 = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut cr, &mut sw).await;
+                });
+                let _ = c2.await;
+                c1.abort();
+            });
+        }
+    });
+    SmallCutProxy { addr, cuts_done, handle }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_small_files_converge_with_streams_and_rate_limit() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let mut a = make_client(&temp, "pl-a", &server, &server.issue_token("pl-a"));
+    let a_root = temp.path().join("pl-a-root");
+    for i in 0..290usize {
+        let sub = a_root.join(format!("dir-{:02}", i % 11));
+        fs::create_dir_all(&sub).unwrap();
+        let size = (i % 9 + 1) * 3_333 + 17;
+        let body: Vec<u8> = (0..size).map(|j| ((j * (i + 7) + i * 31) % 251) as u8).collect();
+        fs::write(sub.join(format!("f-{i:04}.bin")), body).unwrap();
+    }
+    fs::write(a_root.join("zero.bin"), b"").unwrap();
+    fs::write(a_root.join("mid-400k.bin"), vec![42u8; 400 * 1024]).unwrap();
+    let r_up = a.sync_once().await.unwrap();
+    assert_eq!(r_up.uploaded_files, 292, "{r_up:?}");
+
+    let b_root = temp.path().join("pl-b-root");
+    fs::create_dir_all(&b_root).unwrap();
+    let mut b = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("pl-b-data"),
+        local_root: b_root.clone(),
+        server_addr: server.addr.to_string(),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: server.issue_token("pl-b"),
+        space_name: "docs".into(),
+        device_name: "pl-b".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 3,
+        download_limit_kbps: 200_000, // 200 Mbps: exercises limiter without slowing loopback
+        long_poll_ms: 0,
+    }).unwrap();
+    let r_dl = b.sync_once().await.unwrap();
+    assert_eq!(r_dl.downloaded_files, 292, "{r_dl:?}");
+    assert_eq!(tree_files(&b_root), tree_files(&a_root));
+
+    // Single-stream branch over the same shared-queue/pipeline worker path.
+    let c_root = temp.path().join("pl-c-root");
+    fs::create_dir_all(&c_root).unwrap();
+    let mut c = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("pl-c-data"),
+        local_root: c_root.clone(),
+        server_addr: server.addr.to_string(),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: server.issue_token("pl-c"),
+        space_name: "docs".into(),
+        device_name: "pl-c".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 1,
+        download_limit_kbps: 0,
+        long_poll_ms: 0,
+    }).unwrap();
+    let r_c = c.sync_once().await.unwrap();
+    assert_eq!(r_c.downloaded_files, 292, "{r_c:?}");
+    assert_eq!(tree_files(&c_root), tree_files(&a_root));
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_file_cuts_recover_in_round_and_leave_main_session_clean() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let mut a = make_client(&temp, "sc-a", &server, &server.issue_token("sc-a"));
+    let a_root = temp.path().join("sc-a-root");
+    for i in 0..160usize {
+        let size = 256 * 1024;
+        let body: Vec<u8> = (0..size).map(|j| ((j * 131 + i * 17) % 251) as u8).collect();
+        fs::create_dir_all(a_root.join(format!("d{:02}", i % 8))).unwrap();
+        fs::write(a_root.join(format!("d{:02}/f-{i:04}.bin", i % 8)), body).unwrap();
+    }
+    a.sync_once().await.unwrap();
+
+    // First four accepted TCP connections are the main session + three helper streams.
+    // Snapshot metadata (~tens of KB) stays below the 1.5 MB cut threshold, so all four
+    // get cut mid-download and must reconnect independently within round 1.
+    let proxy = spawn_small_cut_proxy(server.addr, 1_500_000, Some(4), Arc::new(std::sync::atomic::AtomicBool::new(true))).await;
+    let b_root = temp.path().join("sc-b-root");
+    fs::create_dir_all(&b_root).unwrap();
+    let mut b = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("sc-b-data"),
+        local_root: b_root.clone(),
+        server_addr: proxy.addr.to_string(),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: server.issue_token("sc-b"),
+        space_name: "docs".into(),
+        device_name: "sc-b".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 4,
+        download_limit_kbps: 0,
+        long_poll_ms: 0,
+    }).unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(45), b.sync_once())
+        .await.expect("round 1 must not hang after cuts")
+        .expect("round 1 recovers from all four connection cuts in-round");
+    assert_eq!(first.downloaded_files, 160, "{first:?}");
+    assert_eq!(proxy.cuts_done.load(std::sync::atomic::Ordering::SeqCst), 4, "all four streams were cut");
+    assert_eq!(tree_files(&b_root), tree_files(&a_root));
+
+    // Main session was cut during download and replaced: subsequent rounds on the
+    // same engine session must keep issuing ClientBatch RPCs without frame desync.
+    let second = b.sync_once().await.expect("replaced main session stays clean for later RPCs");
+    assert_eq!(second.downloaded_files, 0, "{second:?}");
+    assert_eq!(tree_files(&b_root), tree_files(&a_root));
+
+    proxy.handle.abort();
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_small_file_cuts_keep_staged_parts_for_next_round() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let mut a = make_client(&temp, "pc-a", &server, &server.issue_token("pc-a"));
+    let a_root = temp.path().join("pc-a-root");
+    let size = 64 * 1024usize;
+    let mut total_payload = 0u64;
+    for i in 0..80usize {
+        let body: Vec<u8> = (0..size).map(|j| ((j * 73 + i * 41) % 251) as u8).collect();
+        fs::write(a_root.join(format!("f-{i:03}.bin")), body).unwrap();
+        total_payload += size as u64;
+    }
+    a.sync_once().await.unwrap();
+
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let proxy = spawn_small_cut_proxy(server.addr, 200_000, None, Arc::clone(&active)).await;
+    let b_root = temp.path().join("pc-b-root");
+    fs::create_dir_all(&b_root).unwrap();
+    let mut b = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("pc-b-data"),
+        local_root: b_root.clone(),
+        server_addr: proxy.addr.to_string(),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: server.issue_token("pc-b"),
+        space_name: "docs".into(),
+        device_name: "pc-b".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 2,
+        download_limit_kbps: 0,
+        long_poll_ms: 0,
+    }).unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(30), b.sync_once())
+        .await.expect("persistent cuts must terminate in bounded retries, not loop forever");
+    assert!(first.is_err(), "round 1 must fail while every connection is cut: {first:?}");
+    let stage_dir = b_root.join(".hoping-sync-stage");
+    let part_count = fs::read_dir(&stage_dir).unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("dl-one-") && e.file_name().to_string_lossy().ends_with(".part"))
+        .count();
+    assert!(part_count > 0, "verified .part files from failed round must survive on disk");
+    assert_eq!(tree_files(&b_root), BTreeMap::new(), "failed round must not place partial files into root");
+
+    active.store(false, std::sync::atomic::Ordering::SeqCst);
+    let second = tokio::time::timeout(Duration::from_secs(30), b.sync_once())
+        .await.expect("round 2 must not hang after cuts stop")
+        .expect("round 2 resumes once network recovers");
+    assert_eq!(second.downloaded_files, 80, "{second:?}");
+    assert!(second.bytes_downloaded < total_payload, "already staged .part files must be reused instead of re-downloaded: {second:?}");
+    assert_eq!(tree_files(&b_root), tree_files(&a_root));
+
+    proxy.handle.abort();
     server.stop().await;
 }

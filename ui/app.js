@@ -98,6 +98,7 @@ function resetServerFormFields() {
   byId('srvBundle').value = '';
   byId('srvAuto').checked = true;
   byId('srvPoll').value = '2000';
+  byId('srvDlLimit').value = '0';
   byId('local').value = '';
   byId('scan').textContent = '保存任务';
   byId('srvBundleHint').textContent = '由服务端管理员运行 hoping-sync-server client invite --out 生成。令牌只从注册文件读取，不写入本机数据库。';
@@ -116,6 +117,7 @@ function openTaskForm(task = null) {
     byId('local').value = job.local_root;
     byId('srvAuto').checked = job.auto;
     byId('srvPoll').value = String(job.poll_ms);
+    byId('srvDlLimit').value = String((job.download_limit_kbps || 0) / 1000);
     inspectTypedBundle();
   }
   byId('job').hidden = false;
@@ -145,6 +147,7 @@ byId('job').onsubmit = async event => {
     local_root: byId('local').value.trim(),
     auto: byId('srvAuto').checked,
     poll_ms: Number(byId('srvPoll').value) || 2000,
+    download_limit_kbps: Math.round(Math.max(0, Number(byId('srvDlLimit').value) || 0) * 1000),
   };
   busy = true;
   byId('settings').disabled = true;
@@ -439,7 +442,7 @@ function srvRow(task) {
   const state = task.auto_running ? '自动同步中' : task.busy ? '处理中' : task.previewed ? '预览待确认' : task.initialized ? '已暂停' : '待首次预览';
   row.append(
     node('h2', `${job.name} · ${state}`),
-    node('small', `${task.server_addr} · Space「${task.space_name}」 ⇄ ${job.local_root}`),
+    node('small', `${task.server_addr} · Space「${task.space_name}」 ⇄ ${job.local_root}${job.download_limit_kbps > 0 ? ` · 下载限速 ${(job.download_limit_kbps / 1000).toFixed(2)} Mbps` : ''}`),
     node('p', `${new Date(task.updated * 1000).toLocaleString()} · ${task.message}`),
   );
   if (task.summary) row.append(node('strong', task.summary));

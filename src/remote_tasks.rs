@@ -23,6 +23,8 @@ pub struct RemoteJobInput {
     pub local_root: String,
     pub auto: bool,
     pub poll_ms: u64,
+    #[serde(default)]
+    pub download_limit_kbps: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -182,7 +184,8 @@ CREATE TABLE IF NOT EXISTS server_tasks (
     server_addr TEXT NOT NULL DEFAULT '',
     space_name TEXT NOT NULL DEFAULT '',
     updated INTEGER NOT NULL,
-    recent_files TEXT NOT NULL DEFAULT '[]'
+    recent_files TEXT NOT NULL DEFAULT '[]',
+    download_limit_kbps INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sync_log(
     id INTEGER PRIMARY KEY, time INTEGER NOT NULL, label TEXT NOT NULL,
@@ -217,6 +220,14 @@ impl RemoteTasks {
             db.execute("ALTER TABLE server_tasks ADD COLUMN recent_files TEXT NOT NULL DEFAULT '[]'", [])
                 .map_err(|err| err.to_string())?;
         }
+        let has_dl_limit_col: bool = db
+            .query_row("SELECT COUNT(*) FROM pragma_table_info('server_tasks') WHERE name='download_limit_kbps'", [], |row| row.get::<_, i64>(0))
+            .map_err(|err| err.to_string())?
+            > 0;
+        if !has_dl_limit_col {
+            db.execute("ALTER TABLE server_tasks ADD COLUMN download_limit_kbps INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(|err| err.to_string())?;
+        }
         let (tx, rx) = mpsc::channel();
         let mut mgr = Self {
             data,
@@ -249,6 +260,7 @@ impl RemoteTasks {
                     local_root: row.get("local_root")?,
                     auto: row.get::<_, i64>("auto")? != 0,
                     poll_ms: row.get::<_, i64>("poll_ms")? as u64,
+                    download_limit_kbps: row.get::<_, i64>("download_limit_kbps")? as u64,
                 },
                 enabled: row.get::<_, i64>("enabled")? != 0,
                 initialized: row.get::<_, i64>("initialized")? != 0,
@@ -287,8 +299,8 @@ impl RemoteTasks {
         let s = &self.items[&id].status;
         let recent_json = serde_json::to_string(&s.recent_files).unwrap_or_else(|_| "[]".into());
         self.db.execute(
-            "UPDATE server_tasks SET name=?2,bundle_path=?3,local_root=?4,auto=?5,poll_ms=?6,enabled=?7,initialized=?8,message=?9,summary=?10,server_addr=?11,space_name=?12,updated=?13,recent_files=?14 WHERE id=?1",
-            params![s.id, s.job.name, s.job.bundle_path, s.job.local_root, s.job.auto, s.job.poll_ms as i64, s.enabled, s.initialized, s.message, s.summary, s.server_addr, s.space_name, s.updated, recent_json],
+            "UPDATE server_tasks SET name=?2,bundle_path=?3,local_root=?4,auto=?5,poll_ms=?6,enabled=?7,initialized=?8,message=?9,summary=?10,server_addr=?11,space_name=?12,updated=?13,recent_files=?14,download_limit_kbps=?15 WHERE id=?1",
+            params![s.id, s.job.name, s.job.bundle_path, s.job.local_root, s.job.auto, s.job.poll_ms as i64, s.enabled, s.initialized, s.message, s.summary, s.server_addr, s.space_name, s.updated, recent_json, s.job.download_limit_kbps as i64],
         ).map_err(|err| err.to_string())?;
         Ok(())
     }
@@ -321,6 +333,7 @@ impl RemoteTasks {
             device_name: if bundle.device_name.is_empty() { entry.status.job.name.clone() } else { bundle.device_name },
             poll_interval_ms: entry.status.job.poll_ms,
             transfer_streams: 4,
+            download_limit_kbps: entry.status.job.download_limit_kbps,
             long_poll_ms,
         })
     }
@@ -556,6 +569,9 @@ impl RemoteTasks {
         if !(100..=15_000).contains(&input.poll_ms) {
             return Err("长轮询挂起上限须为 100–15000 毫秒".into());
         }
+        if input.download_limit_kbps > 100_000 {
+            return Err("下载限速不能超过 100 Mbps（0 表示不限速）".into());
+        }
         let info = bundle_info(&input.bundle_path)?;
         let local = Path::new(&input.local_root);
         if !local.is_dir() {
@@ -579,8 +595,8 @@ impl RemoteTasks {
                 return Err("任务正在运行，请先暂停并等待停止后修改".into());
             }
             self.db.execute(
-                "UPDATE server_tasks SET name=?2,bundle_path=?3,local_root=?4,auto=?5,poll_ms=?6,server_addr=?7,space_name=?8,initialized=CASE WHEN local_root=?4 THEN initialized ELSE 0 END WHERE id=?1",
-                params![edit_id, input.name, input.bundle_path, input.local_root, input.auto, input.poll_ms as i64, info.server_addr, info.space_name],
+                "UPDATE server_tasks SET name=?2,bundle_path=?3,local_root=?4,auto=?5,poll_ms=?6,server_addr=?7,space_name=?8,initialized=CASE WHEN local_root=?4 THEN initialized ELSE 0 END,download_limit_kbps=?9 WHERE id=?1",
+                params![edit_id, input.name, input.bundle_path, input.local_root, input.auto, input.poll_ms as i64, info.server_addr, info.space_name, input.download_limit_kbps as i64],
             ).map_err(|err| err.to_string())?;
             if let Some(entry) = self.items.get_mut(&edit_id) {
                 entry.status.server_addr = info.server_addr;
@@ -596,9 +612,9 @@ impl RemoteTasks {
         }
 
         self.db.execute(
-            "INSERT INTO server_tasks(name,bundle_path,local_root,auto,poll_ms,enabled,initialized,message,server_addr,space_name,updated)
-             VALUES(?1,?2,?3,?4,?5,0,0,'已保存，请只读预览对齐差异后确认同步',?6,?7,?8)",
-            params![input.name, input.bundle_path, input.local_root, input.auto, input.poll_ms as i64, info.server_addr, info.space_name, now()],
+            "INSERT INTO server_tasks(name,bundle_path,local_root,auto,poll_ms,enabled,initialized,message,server_addr,space_name,updated,download_limit_kbps)
+             VALUES(?1,?2,?3,?4,?5,0,0,'已保存，请只读预览对齐差异后确认同步',?6,?7,?8,?9)",
+            params![input.name, input.bundle_path, input.local_root, input.auto, input.poll_ms as i64, info.server_addr, info.space_name, now(), input.download_limit_kbps as i64],
         ).map_err(|err| err.to_string())?;
         let new_id = self.db.last_insert_rowid();
         let status = RemoteTaskStatus {
@@ -835,7 +851,7 @@ mod tests {
     }
 
     fn input(name: &str, bundle: &str, local: &Path) -> RemoteJobInput {
-        RemoteJobInput { name: name.into(), bundle_path: bundle.into(), local_root: local.to_string_lossy().into_owned(), auto: true, poll_ms: 300 }
+        RemoteJobInput { name: name.into(), bundle_path: bundle.into(), local_root: local.to_string_lossy().into_owned(), auto: true, poll_ms: 300, download_limit_kbps: 0 }
     }
 
     fn wait_until(label: &str, mut condition: impl FnMut() -> bool) {
@@ -1054,6 +1070,7 @@ mod tests {
                 poll_interval_ms: 1000,
                 long_poll_ms: 0,
                 transfer_streams: 2,
+                download_limit_kbps: 0,
             };
             let peer_rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
             let mut peer = ClientEngine::new(peer_cfg).unwrap();
@@ -1110,7 +1127,7 @@ mod startup_recovery_tests {
         let mut mgr = RemoteTasks::open(data).unwrap();
         let id = mgr.save(None, RemoteJobInput {
             name: "进度测试".into(), bundle_path: bundle.to_string_lossy().into_owned(),
-            local_root: local.to_string_lossy().into_owned(), auto: false, poll_ms: 1000,
+            local_root: local.to_string_lossy().into_owned(), auto: false, poll_ms: 1000, download_limit_kbps: 0,
         }).unwrap();
         let db_before: String = mgr.db.query_row("SELECT message FROM server_tasks WHERE id=?1", rusqlite::params![id], |r| r.get(0)).unwrap();
         mgr.items.get_mut(&id).unwrap().generation = 7;
@@ -1157,5 +1174,50 @@ mod startup_recovery_tests {
             "a task whose start failed must stay enabled so it resumes on the next start"
         );
         assert!(!entry.status.auto_running, "the worker cannot be running after a failed start");
+    }
+
+    #[test]
+    fn download_limit_kbps_migrates_from_old_schema_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("legacy-data");
+        fs::create_dir_all(&data).unwrap();
+        let local = dir.path().join("local");
+        fs::create_dir(&local).unwrap();
+        let bundle = dir.path().join("bundle.json");
+        fs::write(&bundle, "{\"server_addr\":\"127.0.0.1:19999\",\"space_name\":\"docs\",\"device_name\":\"pc\",\"auth_token\":\"tok\",\"ca_pem\":\"pem\"}").unwrap();
+        {
+            let conn = Connection::open(data.join("tasks.sqlite3")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE server_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, bundle_path TEXT NOT NULL,
+                    local_root TEXT NOT NULL, auto INTEGER NOT NULL DEFAULT 1, poll_ms INTEGER NOT NULL DEFAULT 2000,
+                    enabled INTEGER NOT NULL DEFAULT 0, initialized INTEGER NOT NULL DEFAULT 1, message TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '', server_addr TEXT NOT NULL DEFAULT '', space_name TEXT NOT NULL DEFAULT '',
+                    updated INTEGER NOT NULL, recent_files TEXT NOT NULL DEFAULT '[]');
+                 CREATE TABLE sync_log(id INTEGER PRIMARY KEY, time INTEGER NOT NULL, label TEXT NOT NULL, failed INTEGER NOT NULL, message TEXT NOT NULL);",
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO server_tasks(id,name,bundle_path,local_root,auto,poll_ms,enabled,initialized,message,summary,server_addr,space_name,updated,recent_files)
+                 VALUES(1,'legacy',?1,?2,0,2000,0,1,'saved','','127.0.0.1:19999','docs',1,'[]')",
+                params![bundle.to_string_lossy().as_ref(), local.to_string_lossy().as_ref()],
+            ).unwrap();
+        }
+
+        let mut mgr = RemoteTasks::open(data.clone()).unwrap();
+        assert_eq!(mgr.items[&1].status.job.download_limit_kbps, 0, "legacy rows default to unlimited");
+        let mut edited = mgr.items[&1].status.job.clone();
+        edited.download_limit_kbps = 1500;
+        mgr.save(Some(1), edited).unwrap();
+        assert_eq!(mgr.engine_config(1, 0).unwrap().download_limit_kbps, 1500);
+
+        let mut too_high = mgr.items[&1].status.job.clone();
+        too_high.download_limit_kbps = 100_001;
+        assert!(mgr.save(Some(1), too_high).is_err());
+        mgr.shutdown();
+        drop(mgr);
+
+        let mut reopened = RemoteTasks::open(data).unwrap();
+        assert_eq!(reopened.list().unwrap()[0].job.download_limit_kbps, 1500);
+        reopened.shutdown();
     }
 }

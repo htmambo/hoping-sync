@@ -10,6 +10,8 @@
 
 ## 已完成（历史归档，保留当时记录）
 
+- 2026-12-25 [小文件下载抗断流、流水线预取与全局限速方案](Archive/2026-12/DOWNLOAD_DERP_RESILIENCE_PLAN.md)
+
 - 2026-12-24 [服务端同步性能第二轮优化与传输内核加固](Archive/2026-12/SERVER_SYNC_PERF_V2_PLAN.md)
 - 2026-12-24 [小文件 zstd 聚合上传方案](Archive/2026-12/SMALL_PACK_ZSTD_PLAN.md)
 - 2026-12-24 [小文件每文件固定开销优化方案](Archive/2026-12/SMALL_FILE_FIXED_COST_PLAN.md)

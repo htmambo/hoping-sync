@@ -47,6 +47,8 @@ pub enum HeadlessCommand {
         local_root: PathBuf,
         #[arg(long)]
         data_dir: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        download_limit_kbps: u64,
     },
     /// 使用服务端签发的注册文件持续运行同步，直到收到 Ctrl+C
     Run {
@@ -58,6 +60,8 @@ pub enum HeadlessCommand {
         data_dir: PathBuf,
         #[arg(long, default_value = "1000")]
         poll_ms: u64,
+        #[arg(long, default_value_t = 0)]
+        download_limit_kbps: u64,
     },
     /// 使用 NAS Agent 引擎只读预览与 Linux NAS 目录的差异
     AgentPreview(AgentSyncArgs),
@@ -115,7 +119,7 @@ struct EnrollmentFile {
     ca_pem: String,
 }
 
-fn load_engine_config(bundle: &Path, local_root: PathBuf, data_dir: PathBuf, poll_ms: u64) -> Result<ClientEngineConfig, String> {
+fn load_engine_config(bundle: &Path, local_root: PathBuf, data_dir: PathBuf, poll_ms: u64, download_limit_kbps: u64) -> Result<ClientEngineConfig, String> {
     let text = std::fs::read_to_string(bundle).map_err(|err| format!("读取注册文件 {} 失败：{err}", bundle.display()))?;
     let file: EnrollmentFile = serde_json::from_str(&text).map_err(|err| format!("注册文件格式无效：{err}"))?;
     Ok(ClientEngineConfig {
@@ -128,6 +132,7 @@ fn load_engine_config(bundle: &Path, local_root: PathBuf, data_dir: PathBuf, pol
         device_name: file.device_name,
         poll_interval_ms: poll_ms,
         transfer_streams: 4,
+        download_limit_kbps,
         long_poll_ms: if poll_ms > 0 { poll_ms.clamp(50, 15_000) } else { 0 },
     })
 }
@@ -398,15 +403,15 @@ pub fn execute(command: HeadlessCommand) -> Result<String, String> {
                 Ok(format!("{}\nclient_id：{client_id}\nSpace 数量：{spaces}\n待上报变更：{pending}", banner()))
             }
         }
-        HeadlessCommand::SyncOnce { bundle, local_root, data_dir } => {
-            let cfg = load_engine_config(&bundle, local_root, data_dir, 1000)?;
+        HeadlessCommand::SyncOnce { bundle, local_root, data_dir, download_limit_kbps } => {
+            let cfg = load_engine_config(&bundle, local_root, data_dir, 1000, download_limit_kbps)?;
             let mut engine = ClientEngine::new(cfg)?;
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|err| err.to_string())?;
             let report = rt.block_on(engine.sync_once())?;
             serde_json::to_string_pretty(&report).map_err(|err| err.to_string())
         }
-        HeadlessCommand::Run { bundle, local_root, data_dir, poll_ms } => {
-            let cfg = load_engine_config(&bundle, local_root, data_dir, poll_ms)?;
+        HeadlessCommand::Run { bundle, local_root, data_dir, poll_ms, download_limit_kbps } => {
+            let cfg = load_engine_config(&bundle, local_root, data_dir, poll_ms, download_limit_kbps)?;
             let mut engine = ClientEngine::new(cfg)?;
             let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|err| err.to_string())?;
             rt.block_on(async move {

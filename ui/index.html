@@ -41,6 +41,7 @@
         <div class="serverFlags">
           <label><input id="srvAuto" type="checkbox" checked> 确认预览后自动同步</label>
           <label>长轮询挂起上限 <input id="srvPoll" type="number" min="100" max="15000" step="100" value="2000"> ms</label>
+          <label title="多条下载流共享的总带宽上限，0 表示不限速；瓶颈队列容易打满时可先试瓶颈带宽的 70–80%">下载限速 <input id="srvDlLimit" type="number" min="0" max="100" step="0.1" value="0"> Mbps</label>
         </div>
         <div class="path"><label for="local">本机目录</label><input id="local" placeholder="请选择本机文件夹" required><button type="button" id="pickLocal">选择…</button></div>
         <div class="info">
