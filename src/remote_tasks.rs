@@ -268,9 +268,12 @@ impl RemoteTasks {
         Ok(())
     }
 
+    /// Records a failed start WITHOUT clearing the enabled flag. A task that
+    /// could not start (e.g. the server was unreachable at that moment) must
+    /// still be picked up on the next start; clearing `enabled` here would
+    /// permanently stop the automatic sync and the task would never run again.
     fn fail_start(&mut self, id: i64, err: String) {
         if let Some(entry) = self.items.get_mut(&id) {
-            entry.status.enabled = false;
             entry.status.busy = false;
             entry.status.message = err;
         }
@@ -1060,5 +1063,40 @@ mod tests {
         assert!(restored.recent_files.iter().any(|f| f.name == "下载文件.txt" && f.direction == "del_down"));
         mgr2.shutdown();
         drop(server);
+    }
+}
+
+
+#[cfg(test)]
+mod startup_recovery_tests {
+    use super::*;
+
+    /// A task that failed to start (server unreachable, for example) must stay
+    /// enabled, otherwise the automatic sync never comes back after a restart.
+    #[test]
+    fn a_failed_start_keeps_the_task_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_path_buf();
+        {
+            let conn = Connection::open(data.join("tasks.sqlite3")).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO server_tasks(id,name,bundle_path,local_root,auto,poll_ms,enabled,initialized,message,summary,server_addr,space_name,updated,recent_files)
+                 VALUES(1,'t','/nonexistent/bundle.json','/tmp',1,2000,1,1,'已确认，启动自动同步…','','','',0,'[]')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Opening the manager starts the enabled tasks; the start fails because
+        // the bundle file does not exist, but the task must stay enabled so the
+        // next start tries again.
+        let mgr = RemoteTasks::open(data).unwrap();
+        let entry = mgr.items.get(&1).unwrap();
+        assert!(
+            entry.status.enabled,
+            "a task whose start failed must stay enabled so it resumes on the next start"
+        );
+        assert!(!entry.status.auto_running, "the worker cannot be running after a failed start");
     }
 }
