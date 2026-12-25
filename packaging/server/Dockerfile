@@ -7,6 +7,7 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY agent ./agent
 COPY src ./src
 COPY ui ./ui
 COPY icons ./icons
