@@ -1490,7 +1490,7 @@ async fn spawn_small_cut_proxy(
                 let cut_this = if !active.load(Ordering::SeqCst) {
                     false
                 } else if let Some(max) = max_total_cuts {
-                    cuts_claimed.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    cuts_claimed.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                         (n < max).then(|| n + 1)
                     }).is_ok()
                 } else {

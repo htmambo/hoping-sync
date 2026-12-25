@@ -2492,10 +2492,8 @@ impl SmallWorkQueue {
         if s.aborted.is_some() {
             return None;
         }
-        let fits = match s.queue.front() {
-            Some(front) => force || batch_bytes(front, tasks) <= max_bytes,
-            None => return None,
-        };
+        let front = s.queue.front()?;
+        let fits = force || batch_bytes(front, tasks) <= max_bytes;
         if !fits {
             return None;
         }
