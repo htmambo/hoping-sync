@@ -554,13 +554,20 @@ impl ServerStore {
         if space.filter_version != filter_version {
             return Err(format!("过滤规则版本不一致（客户端 {filter_version}，服务端 {}）", space.filter_version));
         }
-        let mut reserved: BTreeSet<String> = BTreeSet::new();
+        // Pre-reserve every request path so conflict copies can never collide
+        // with another operation's target path in the same batch.
+        let mut reserved: BTreeSet<String> = ops.iter().map(|input| input.path.clone()).collect();
+        let mut seen_op_ids: BTreeSet<&str> = BTreeSet::new();
+        let mut seen_input_paths: BTreeSet<&str> = BTreeSet::new();
 
         let mut planned = Vec::with_capacity(ops.len());
         for input in ops {
             validate_relative_path(&input.path)?;
             if input.op_id.trim().is_empty() {
                 return Err("op_id 不能为空".into());
+            }
+            if !seen_op_ids.insert(input.op_id.as_str()) || !seen_input_paths.insert(input.path.as_str()) {
+                continue;
             }
             let current = Self::current_entry(&self.conn, space_id, &input.path)?;
             let expected_entry_rev = current.as_ref().map(|entry| entry.entry_rev);
@@ -2189,6 +2196,26 @@ mod tests {
         let planned = store.plan_client_batch(space_id, 1, "pc-a", &ops).unwrap();
         assert!(store.commit_planned(space_id, "client-a", 1, &planned).is_err());
         assert_eq!(store.entries_for_space(space_id, false).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn plan_client_batch_dedupes_repeated_paths_and_op_ids() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        let ops = vec![
+            put_op("op-1", "笔记/a.md", 1, None),
+            put_op("op-2", "笔记/a.md", 2, None),
+            put_op("op-1", "笔记/b.md", 3, None),
+            put_op("op-3", "笔记/c.md", 4, None),
+        ];
+        let planned = store.plan_client_batch(space_id, 1, "pc-a", &ops).unwrap();
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].op_id, "op-1");
+        assert_eq!(planned[0].path, "笔记/a.md");
+        assert_eq!(planned[1].op_id, "op-3");
+        let outcome = store.commit_planned(space_id, "client-a", 1, &planned).unwrap();
+        assert_eq!(outcome.results.len(), 2);
+        assert!(store.entry_at(space_id, "笔记/b.md").unwrap().is_none());
     }
 
     #[test]

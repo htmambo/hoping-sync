@@ -200,6 +200,16 @@ class PackageServerTests(unittest.TestCase):
             status2 = json.loads(run([str(installed), "--data-dir", str(data_dir), "status", "--json"]).stdout)
             self.assertEqual(status2["spaces"][0]["name"], "docs")
 
+            # A broken candidate failing init must not clobber the installed binary.
+            broken = tmp / "broken-server"
+            broken.write_text("#!/bin/sh\necho candidate-crash >&2\nexit 139\n")
+            broken.chmod(0o755)
+            before_hash = hashlib.sha256(installed.read_bytes()).hexdigest()
+            bad_run = run(base_cmd + ["--bin", str(broken)], check=False)
+            self.assertNotEqual(bad_run.returncode, 0)
+            self.assertEqual(hashlib.sha256(installed.read_bytes()).hexdigest(), before_hash)
+            self.assertFalse(list((prefix / "bin").glob(".hoping-sync-server.install.*")))
+
             # Entrypoint delegates non-serve commands to server binary via env override.
             env = dict(os.environ, HOPING_SYNC_SERVER_BIN=str(installed), HOPING_SYNC_DATA_DIR=str(data_dir))
             r_ep = run(["sh", str(ENTRYPOINT), "--data-dir", str(data_dir), "protocol-version"], env=env)

@@ -3,7 +3,7 @@ use crate::watcher::{self, SelfExpectMap};
 use hoping_sync_core::hash::{content_hash_from_leaves, digest_from_slice, expected_leaves, hex_digest, leaf_hash, Digest, LEAF_SIZE};
 use hoping_sync_core::merge::{ClientIntent, FileMeta};
 use hoping_sync_core::rules::{
-    checked_join, ensure_parent_dirs, system_time_from_nanos, system_time_to_nanos, validate_relative_path,
+    checked_join, ensure_parent_dirs, path_norm, system_time_from_nanos, system_time_to_nanos, validate_relative_path,
 };
 use hoping_sync_core::store::{
     ClientBatchCommit,
@@ -333,8 +333,15 @@ impl ServerRuntime {
         self.recover_pending_batches(None)
     }
 
-    fn recover_space(&self, space_id: i64) -> Result<(), String> {
-        self.recover_pending_batches(Some(space_id))
+    fn recover_space_locked(&self, space_id: i64) -> Result<(), String> {
+        let journals = self.store().batch_journals()?;
+        for (journal_id, json) in journals {
+            let batch: RecoveryBatch = serde_json::from_str(&json).map_err(|err| format!("恢复日志 {journal_id} 损坏：{err}"))?;
+            if batch.space_id == space_id {
+                self.recover_batch_locked(&journal_id, &batch)?;
+            }
+        }
+        Ok(())
     }
 
     fn recover_pending_batches(&self, only_space: Option<i64>) -> Result<(), String> {
@@ -346,36 +353,102 @@ impl ServerRuntime {
             }
             let lock = self.space_lock(batch.space_id);
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let root = self.space_root_checked(batch.space_id)?;
-            let ids: Vec<String> = batch.planned.iter().map(|p| p.op_id.clone()).collect();
-            let done = match self.reader() {
-                Some(r) => r.processed_results(&batch.client_id, &ids)?,
-                None => self.store().processed_results(&batch.client_id, &ids)?,
-            };
-            let keep: Vec<usize> = (0..batch.planned.len()).filter(|&i| !done.contains_key(&batch.planned[i].op_id)).collect();
-            let fs_batch = RecoveryBatch {
-                space_id: batch.space_id,
-                client_id: batch.client_id.clone(),
-                filter_version: batch.filter_version,
-                planned: keep.iter().map(|&i| batch.planned[i].clone()).collect(),
-                items: keep.iter().map(|&i| batch.items[i].clone()).collect(),
-                consumed_transfers: batch.consumed_transfers.clone(),
-                trash_subfolder: batch.trash_subfolder.clone(),
-            };
-            apply_batch_fs(&root, &fs_batch, batch.space_id, &self.self_expected)?;
-            let mut store = self.store();
-            store.commit_client_batch(&ClientBatchCommit {
-                space_id: batch.space_id,
-                client_id: &batch.client_id,
-                filter_version: batch.filter_version,
-                planned: &batch.planned,
-                consumed_tids: &batch.consumed_transfers,
-                retain_tids: &HashSet::new(),
-                journal_id: &journal_id,
-            })?;
-            drop(store);
-            self.signal_commit_for(batch.space_id);
+            self.recover_batch_locked(&journal_id, &batch)?;
         }
+        Ok(())
+    }
+
+    /// Caller must hold `space_lock` for `batch.space_id` (Rust mutexes are not reentrant).
+    fn recover_batch_locked(&self, journal_id: &str, batch: &RecoveryBatch) -> Result<(), String> {
+        let root = self.space_root_checked(batch.space_id)?;
+        let (done, filter_version) = {
+            let store = self.store();
+            let ids: Vec<String> = batch.planned.iter().map(|p| p.op_id.clone()).collect();
+            let done = store.processed_results(&batch.client_id, &ids)?;
+            let filter_version = store
+                .space_by_id(batch.space_id)?
+                .ok_or("Space 不存在")?
+                .filter_version;
+            (done, filter_version)
+        };
+
+        // Only replay items that have not already been committed. Legacy journals can
+        // contain duplicate paths/op_ids (e.g. mixed spaces from one client) whose
+        // original `expected_entry_rev` can never all pass CAS together; keep FS replay
+        // ordered and make sure the commit list has at most one write per target path.
+        let mut keep: Vec<usize> = Vec::new();
+        let mut seen_op_ids: HashSet<&str> = HashSet::new();
+        for (i, p) in batch.planned.iter().enumerate() {
+            let Some(item) = batch.items.get(i) else { break };
+            if done.contains_key(&p.op_id) || !seen_op_ids.insert(p.op_id.as_str()) {
+                continue;
+            }
+            if let PlannedKind::PutEntry { value, .. } = &p.kind {
+                if value.kind == KIND_FILE {
+                    let src_available = item.staged_path.as_ref().is_some_and(|src| Path::new(src).is_file());
+                    let target_available = checked_join(&root, &item.write_path).map(|t| t.is_file()).unwrap_or(false);
+                    if !src_available && !target_available {
+                        // Staged bytes are gone and target was never written. Leave the
+                        // op out of `processed_ops` and drop its ingest session below so
+                        // the client cleanly re-uploads it on its next batch.
+                        continue;
+                    }
+                }
+            }
+            keep.push(i);
+        }
+        let fs_batch = RecoveryBatch {
+            space_id: batch.space_id,
+            client_id: batch.client_id.clone(),
+            filter_version,
+            planned: keep.iter().map(|&i| batch.planned[i].clone()).collect(),
+            items: keep.iter().map(|&i| batch.items[i].clone()).collect(),
+            consumed_transfers: batch.consumed_transfers.clone(),
+            trash_subfolder: batch.trash_subfolder.clone(),
+        };
+        apply_batch_fs(&root, &fs_batch, batch.space_id, &self.self_expected)?;
+
+        let mut commit_planned = fs_batch.planned.clone();
+        let mut last_pos_by_path: HashMap<String, usize> = HashMap::new();
+        let mut last_pos_by_live_norm: HashMap<String, usize> = HashMap::new();
+        for (idx, p) in commit_planned.iter().enumerate() {
+            if let PlannedKind::PutEntry { value, .. } = &p.kind {
+                last_pos_by_path.insert(p.path.clone(), idx);
+                if value.kind != KIND_DELETED {
+                    last_pos_by_live_norm.insert(path_norm(&p.path), idx);
+                }
+            }
+        }
+        {
+            let store = self.store();
+            for (idx, p) in commit_planned.iter_mut().enumerate() {
+                if let PlannedKind::PutEntry { value, .. } = &p.kind {
+                    let norm_clash = value.kind != KIND_DELETED
+                        && last_pos_by_live_norm.get(&path_norm(&p.path)).copied() != Some(idx);
+                    if last_pos_by_path.get(&p.path).copied() != Some(idx) || norm_clash {
+                        p.kind = PlannedKind::Noop { outcome: "already_converged".into() };
+                    } else {
+                        // Re-anchor CAS to current state under space_lock: external
+                        // watcher or another client may have touched the path after the
+                        // original batch crashed mid-commit.
+                        p.expected_entry_rev = store.entry_at(batch.space_id, &p.path)?.map(|e| e.entry_rev);
+                    }
+                }
+            }
+        }
+
+        let mut store = self.store();
+        store.commit_client_batch(&ClientBatchCommit {
+            space_id: batch.space_id,
+            client_id: &batch.client_id,
+            filter_version,
+            planned: &commit_planned,
+            consumed_tids: &batch.consumed_transfers,
+            retain_tids: &HashSet::new(),
+            journal_id,
+        })?;
+        drop(store);
+        self.signal_commit_for(batch.space_id);
         Ok(())
     }
 
@@ -1529,11 +1602,11 @@ fn handle_client_batch_sync(
     if batch.ops.len() > MAX_BATCH_OPS {
         return Err("单批操作数超过上限".into());
     }
-    if runtime.has_space_journals(session_space_id)? {
-        runtime.recover_space(session_space_id)?;
-    }
     let space_lock = runtime.space_lock(session_space_id);
     let _guard = space_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if runtime.has_space_journals(session_space_id)? {
+        runtime.recover_space_locked(session_space_id)?;
+    }
 
     let (space_id, planned, batch_id, consumed_transfers, recovery_batch, cached_results) = {
         let store = runtime.store();
@@ -1670,7 +1743,11 @@ fn handle_client_batch_sync(
         lookup_paths.dedup();
         let entries_map = store.entries_at_many(space_id, &lookup_paths)?;
         let mut ack_items = Vec::with_capacity(batch.ops.len());
+        let mut acked_op_ids = HashSet::with_capacity(batch.ops.len());
         for op in &batch.ops {
+            if !acked_op_ids.insert(op.op_id.as_str()) {
+                continue;
+            }
             let (r, detail_path): (&hoping_sync_core::store::OpResult, String) =
                 if let Some((p, r)) = fresh_by_op.get(op.op_id.as_str()).copied() {
                     (r, p.path.clone())
@@ -2090,5 +2167,306 @@ mod small_pack_tests {
         let mut p = pack(data, vec![entry("tr-a", data.len() as u64, 0)], data.len() as u64);
         p.payload.truncate(p.payload.len() / 2);
         assert!(inflate_small_pack(&p).is_err());
+    }
+}
+
+#[cfg(test)]
+mod batch_recovery_tests {
+    use super::*;
+    use hoping_sync_core::hash::content_hash_bytes;
+    use hoping_sync_core::store::{EntryValue, EVENT_UPSERT_FILE};
+
+    const MTIME_NS: i64 = 1_767_758_028_000_000_000;
+
+    fn make_runtime(temp: &Path, root: &Path) -> (Arc<ServerRuntime>, i64, String, String) {
+        let (canonical, dev, ino) = crate::inspect_root(root).unwrap();
+        let mut store = ServerStore::open_memory().unwrap();
+        let space_id = store.create_space("docs", &canonical.to_string_lossy(), dev, ino, "{}", true).unwrap();
+        let token = store.issue_space_token(space_id, "pc-test").unwrap();
+        let identity = store.authenticate_token(&token, space_id).unwrap().unwrap();
+        let runtime = Arc::new(ServerRuntime {
+            data_dir: temp.to_path_buf(),
+            store: Arc::new(Mutex::new(store)),
+            space_locks: Mutex::new(HashMap::new()),
+            self_expected: Arc::new(Mutex::new(SelfExpectMap::default())),
+            space_signals: Mutex::new(HashMap::new()),
+            watcher_stops: Mutex::new(HashMap::new()),
+            reader: None,
+            next_conn_id: AtomicU64::new(1),
+            ingest_owners: Mutex::new(HashMap::new()),
+            advertised_caps: AtomicU64::new(0),
+        });
+        (runtime, space_id, identity.client_id, identity.device_name)
+    }
+
+    fn stage_put(runtime: &ServerRuntime, stage_root: &Path, space_id: i64, tid: &str, target_path: &str, data: &[u8]) -> String {
+        let part = stage_root.join(format!("{tid}.part"));
+        fs::write(&part, data).unwrap();
+        let mut store = runtime.store();
+        store
+            .open_ingest(&IngestSpec {
+                transfer_id: tid.into(),
+                space_id,
+                target_path: target_path.into(),
+                expected_size: data.len() as u64,
+                expected_hash: content_hash_bytes(data),
+                mtime_ns: MTIME_NS,
+                temp_path: part.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        store.mark_ingest_ready(tid).unwrap();
+        part.to_string_lossy().into_owned()
+    }
+
+    fn put_planned(op_id: &str, path: &str, data: &[u8], expected_rev: Option<i64>) -> PlannedOp {
+        PlannedOp {
+            op_id: op_id.into(),
+            request_path: path.into(),
+            path: path.into(),
+            expected_entry_rev: expected_rev,
+            kind: PlannedKind::PutEntry {
+                value: EntryValue { kind: KIND_FILE, size: data.len() as u64, mtime_ns: MTIME_NS, hash: Some(content_hash_bytes(data)) },
+                event_kind: EVENT_UPSERT_FILE,
+            },
+        }
+    }
+
+    fn recovery_item(write_path: &str, staged: Option<String>) -> RecoveryItem {
+        RecoveryItem { write_path: write_path.into(), staged_path: staged, is_delete: false, mtime_ns: MTIME_NS }
+    }
+
+    fn save_journal(
+        runtime: &ServerRuntime,
+        space_id: i64,
+        client_id: &str,
+        journal_id: &str,
+        planned: Vec<PlannedOp>,
+        items: Vec<RecoveryItem>,
+        tids: Vec<String>,
+    ) {
+        let rb = RecoveryBatch {
+            space_id,
+            client_id: client_id.into(),
+            filter_version: 1,
+            planned,
+            items,
+            consumed_transfers: tids,
+            trash_subfolder: journal_id.into(),
+        };
+        runtime.store().save_batch_journal(journal_id, space_id, &serde_json::to_string(&rb).unwrap()).unwrap();
+    }
+
+    fn client_op(op_id: &str, path: &str, tid: &str, data: &[u8]) -> ClientOp {
+        ClientOp {
+            op_id: op_id.into(),
+            path: path.into(),
+            op: op_kind::PUT,
+            base_kind: 0,
+            base_size: 0,
+            base_hash: Vec::new(),
+            size: data.len() as u64,
+            mtime_ns: MTIME_NS,
+            content_hash: content_hash_bytes(data).to_vec(),
+            transfer_id: tid.into(),
+        }
+    }
+
+    fn run_batch(runtime: &ServerRuntime, root: &Path, space_id: i64, client_id: &str, device: &str, ops: Vec<ClientOp>) -> Result<ClientBatchResult, String> {
+        handle_client_batch_sync(
+            runtime,
+            root,
+            space_id,
+            client_id,
+            device,
+            ClientBatch { client_cursor: 0, filter_version: 1, ops, wait_ms: 0 },
+            7,
+        )
+    }
+
+    #[test]
+    fn recover_now_heals_duplicate_path_and_stale_rev_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let stage = temp.path().join("stage");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        let (runtime, space_id, client_id, device) = make_runtime(temp.path(), &root);
+        let target_rel = "笔记/obsidian/笔记/工作/其它/Chromium优化方案.md";
+
+        let seed = vec![put_planned("seed", target_rel, b"version-0", None)];
+        runtime.store().commit_planned(space_id, &client_id, 1, &seed).unwrap();
+
+        let s1 = stage_put(&runtime, &stage, space_id, "tr-1", target_rel, b"version-1-a");
+        let s2 = stage_put(&runtime, &stage, space_id, "tr-2", target_rel, b"version-1-b");
+        let s3 = stage_put(&runtime, &stage, space_id, "tr-3", "notes/other.txt", b"other-content");
+        save_journal(
+            &runtime,
+            space_id,
+            &client_id,
+            "b-poison",
+            vec![
+                put_planned("op-a", target_rel, b"version-1-a", None),
+                put_planned("op-b", target_rel, b"version-1-b", None),
+                put_planned("op-c", "notes/other.txt", b"other-content", Some(999)),
+            ],
+            vec![recovery_item(target_rel, Some(s1)), recovery_item(target_rel, Some(s2)), recovery_item("notes/other.txt", Some(s3))],
+            vec!["tr-1".into(), "tr-2".into(), "tr-3".into()],
+        );
+
+        runtime.recover_now().unwrap();
+        assert!(runtime.store().batch_journals().unwrap().is_empty());
+        let ids = vec!["op-a".to_string(), "op-b".to_string(), "op-c".to_string()];
+        let done = runtime.store().processed_results(&client_id, &ids).unwrap();
+        assert_eq!(done.len(), 3, "every recovered op_id must be ackable for client retries");
+        assert_eq!(fs::read(root.join(target_rel)).unwrap(), b"version-1-b");
+        let entry = runtime.store().entry_at(space_id, target_rel).unwrap().unwrap();
+        assert_eq!(entry.content_hash, Some(content_hash_bytes(b"version-1-b")));
+
+        let ack = run_batch(&runtime, &root, space_id, &client_id, &device, vec![client_op("op-next", "notes/next.txt", "tr-next", b"next")]).unwrap_err();
+        assert!(ack.contains("暂存"), "missing upload should fail cleanly before batch commit: {ack}");
+        assert!(runtime.store().batch_journals().unwrap().is_empty());
+        stage_put(&runtime, &stage, space_id, "tr-next", "notes/next.txt", b"next");
+        let ack = run_batch(&runtime, &root, space_id, &client_id, &device, vec![client_op("op-next", "notes/next.txt", "tr-next", b"next")]).unwrap();
+        assert!(ack.ack.unwrap().items.iter().any(|i| i.op_id == "op-next"));
+        assert!(runtime.store().batch_journals().unwrap().is_empty());
+    }
+
+    #[test]
+    fn server_open_recovers_poison_journal_on_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let root = temp.path().join("root");
+        let stage = temp.path().join("stage");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        crate::init_data_dir(&data_dir, Some("127.0.0.1:0")).unwrap();
+
+        {
+            let (_, mut store) = crate::open_store(&data_dir).unwrap();
+            let (canonical, dev, ino) = crate::inspect_root(&root).unwrap();
+            let space_id = store.create_space("docs", &canonical.to_string_lossy(), dev, ino, "{}", true).unwrap();
+            let token = store.issue_space_token(space_id, "pc-test").unwrap();
+            let identity = store.authenticate_token(&token, space_id).unwrap().unwrap();
+
+            let part1 = stage.join("tr-s1.part");
+            let part2 = stage.join("tr-s2.part");
+            fs::write(&part1, b"body-a").unwrap();
+            fs::write(&part2, b"body-b").unwrap();
+            for (tid, part, data) in [("tr-s1", &part1, b"body-a".as_slice()), ("tr-s2", &part2, b"body-b".as_slice())] {
+                store
+                    .open_ingest(&IngestSpec {
+                        transfer_id: tid.into(),
+                        space_id,
+                        target_path: "a.md".into(),
+                        expected_size: data.len() as u64,
+                        expected_hash: content_hash_bytes(data),
+                        mtime_ns: MTIME_NS,
+                        temp_path: part.to_string_lossy().into_owned(),
+                    })
+                    .unwrap();
+            }
+            let rb = RecoveryBatch {
+                space_id,
+                client_id: identity.client_id.clone(),
+                filter_version: 1,
+                planned: vec![put_planned("op-dup", "a.md", b"body-a", Some(42)), put_planned("op-dup", "b.md", b"body-b", Some(43))],
+                items: vec![
+                    RecoveryItem { write_path: "a.md".into(), staged_path: Some(part1.to_string_lossy().into_owned()), is_delete: false, mtime_ns: MTIME_NS },
+                    RecoveryItem { write_path: "b.md".into(), staged_path: Some(part2.to_string_lossy().into_owned()), is_delete: false, mtime_ns: MTIME_NS },
+                ],
+                consumed_transfers: vec!["tr-s1".into(), "tr-s2".into()],
+                trash_subfolder: "b-start".into(),
+            };
+            store.save_batch_journal("b-start", space_id, &serde_json::to_string(&rb).unwrap()).unwrap();
+        }
+
+        let runtime = ServerRuntime::open(&data_dir).expect("startup must heal legacy journals instead of refusing to boot");
+        assert!(runtime.store().batch_journals().unwrap().is_empty());
+        assert_eq!(fs::read(root.join("a.md")).unwrap(), b"body-a");
+        assert!(!root.join("b.md").exists(), "duplicate op_id second entry must not replay FS writes");
+        drop(runtime);
+    }
+
+    #[test]
+    fn client_batch_with_duplicate_paths_does_not_create_poison_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let stage = temp.path().join("stage");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        let (runtime, space_id, client_id, device) = make_runtime(temp.path(), &root);
+
+        stage_put(&runtime, &stage, space_id, "tr-a1", "same.md", b"content-a1");
+        stage_put(&runtime, &stage, space_id, "tr-a2", "same.md", b"content-a2");
+        let result = run_batch(
+            &runtime,
+            &root,
+            space_id,
+            &client_id,
+            &device,
+            vec![
+                client_op("op-1", "same.md", "tr-a1", b"content-a1"),
+                client_op("op-2", "same.md", "tr-a2", b"content-a2"),
+                client_op("op-1", "same.md", "tr-a1", b"content-a1"),
+            ],
+        )
+        .expect("duplicate paths in one batch must not self-CAS-fail");
+        let ack = result.ack.unwrap();
+        assert_eq!(ack.items.len(), 1);
+        assert_eq!(ack.items[0].op_id, "op-1");
+        assert!(runtime.store().batch_journals().unwrap().is_empty());
+
+        let result2 = run_batch(&runtime, &root, space_id, &client_id, &device, vec![client_op("op-2", "same.md", "tr-a2", b"content-a2")]).unwrap();
+        assert_eq!(result2.ack.unwrap().items.len(), 1);
+        assert!(runtime.store().batch_journals().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recover_now_skips_vanished_staged_bytes_without_wedging_space() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let stage = temp.path().join("stage");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        let (runtime, space_id, client_id, device) = make_runtime(temp.path(), &root);
+
+        let gone_part = stage.join("tr-gone.part").to_string_lossy().into_owned();
+        let s_ok = stage_put(&runtime, &stage, space_id, "tr-ok", "ok.md", b"ok-body");
+        {
+            let mut store = runtime.store();
+            store
+                .open_ingest(&IngestSpec {
+                    transfer_id: "tr-gone".into(),
+                    space_id,
+                    target_path: "gone.md".into(),
+                    expected_size: 9,
+                    expected_hash: content_hash_bytes(b"gone-body"),
+                    mtime_ns: MTIME_NS,
+                    temp_path: gone_part.clone(),
+                })
+                .unwrap();
+        }
+        save_journal(
+            &runtime,
+            space_id,
+            &client_id,
+            "b-missing",
+            vec![put_planned("op-gone", "gone.md", b"gone-body", None), put_planned("op-ok", "ok.md", b"ok-body", None)],
+            vec![recovery_item("gone.md", Some(gone_part)), recovery_item("ok.md", Some(s_ok))],
+            vec!["tr-gone".into(), "tr-ok".into()],
+        );
+
+        runtime.recover_now().unwrap();
+        assert!(runtime.store().batch_journals().unwrap().is_empty());
+        assert_eq!(fs::read(root.join("ok.md")).unwrap(), b"ok-body");
+        let done = runtime.store().processed_results(&client_id, &["op-gone".to_string(), "op-ok".to_string()]).unwrap();
+        assert!(done.contains_key("op-ok"));
+        assert!(!done.contains_key("op-gone"), "unrestorable item must remain retryable");
+        assert!(runtime.store().ingest_info("tr-gone").unwrap().is_none());
+
+        stage_put(&runtime, &stage, space_id, "tr-gone-retry", "gone.md", b"gone-body");
+        let retry = run_batch(&runtime, &root, space_id, &client_id, &device, vec![client_op("op-gone", "gone.md", "tr-gone-retry", b"gone-body")]).unwrap();
+        assert_eq!(retry.ack.unwrap().items.len(), 1);
+        assert_eq!(fs::read(root.join("gone.md")).unwrap(), b"gone-body");
     }
 }

@@ -159,15 +159,17 @@ run_cmd mkdir -p "$PREFIX/bin" "$DATA_DIR"
 run_cmd chmod 700 "$DATA_DIR"
 run_cmd cp "$BIN_SRC" "$TMP_BIN"
 run_cmd chmod 0755 "$TMP_BIN"
-run_cmd mv -f "$TMP_BIN" "$BIN_PATH"
-
+# Validate the candidate binary before replacing an existing installation so a
+# broken build aborts cleanly instead of clobbering the working binary.
+run_cmd "$TMP_BIN" --version >/dev/null
 if [ "$NO_INIT" -eq 0 ]; then
     if [ -n "$LISTEN" ]; then
-        run_cmd "$BIN_PATH" --data-dir "$DATA_DIR" init --listen "$LISTEN"
+        run_cmd "$TMP_BIN" --data-dir "$DATA_DIR" init --listen "$LISTEN"
     else
-        run_cmd "$BIN_PATH" --data-dir "$DATA_DIR" init
+        run_cmd "$TMP_BIN" --data-dir "$DATA_DIR" init
     fi
 fi
+run_cmd mv -f "$TMP_BIN" "$BIN_PATH"
 
 if [ "$SERVICE_USER" != "root" ]; then
     run_cmd chown -R "$SERVICE_USER:$GROUP_NAME" "$DATA_DIR"
