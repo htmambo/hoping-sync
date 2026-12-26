@@ -84,6 +84,9 @@ enum ClientCommand {
         /// 客户端连接地址（写入注册文件），默认取服务端监听配置
         #[arg(long)]
         server_addr: Option<String>,
+        /// 同一服务端的额外候选连接地址（逗号分隔，主地址不可达时自动切换）
+        #[arg(long, value_delimiter = ',')]
+        server_addrs: Vec<String>,
         /// 注册文件输出路径（权限 0600）
         #[arg(long)]
         out: Option<PathBuf>,
@@ -97,6 +100,8 @@ enum ClientCommand {
 #[derive(Serialize)]
 pub struct EnrollmentBundle {
     pub server_addr: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_addrs: Vec<String>,
     pub space_name: String,
     pub device_name: String,
     pub auth_token: String,
@@ -187,13 +192,21 @@ fn run() -> Result<String, String> {
             }
         },
         Command::Client { command } => match command {
-            ClientCommand::Invite { space, device, server_addr, out } => {
+            ClientCommand::Invite { space, device, server_addr, server_addrs, out } => {
                 let (config, _) = open_store(&data_dir)?;
                 let runtime = ServerRuntime::open(&data_dir)?;
                 let token = runtime.issue_token(&space, &device)?;
                 let addr = server_addr.unwrap_or(config.listen);
+                let mut extra_addrs: Vec<String> = Vec::new();
+                for candidate in server_addrs {
+                    let trimmed = candidate.trim();
+                    if !trimmed.is_empty() && trimmed != addr && !extra_addrs.iter().any(|item| item == trimmed) {
+                        extra_addrs.push(trimmed.to_owned());
+                    }
+                }
                 let bundle = EnrollmentBundle {
                     server_addr: addr,
+                    server_addrs: extra_addrs,
                     space_name: space.clone(),
                     device_name: device.clone(),
                     auth_token: token,

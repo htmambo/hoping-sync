@@ -65,6 +65,8 @@ pub enum HeadlessCommand {
 #[derive(Deserialize)]
 struct EnrollmentFile {
     server_addr: String,
+    #[serde(default)]
+    server_addrs: Vec<String>,
     space_name: String,
     device_name: String,
     auth_token: String,
@@ -86,6 +88,8 @@ fn load_engine_config(
         data_dir,
         local_root,
         server_addr: file.server_addr,
+        server_addrs: file.server_addrs,
+        bundle_path: Some(bundle.to_path_buf()),
         server_ca_pem: file.ca_pem.into_bytes(),
         auth_token: file.auth_token,
         space_name: file.space_name,

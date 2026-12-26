@@ -49,6 +49,31 @@ fn server_cli_initializes_and_manages_spaces_end_to_end() {
     assert_eq!(value["spaces"][0]["name"], "docs");
     assert_eq!(value["spaces"][0]["head_rev"], 0);
 }
+
+#[test]
+fn invite_bundle_records_extra_candidate_server_addrs() {
+    let temp = tempdir().unwrap();
+    let data = temp.path().join("data");
+    let root = temp.path().join("sync-root");
+    std::fs::create_dir(&root).unwrap();
+    let ds = data.to_str().unwrap();
+    let rs = root.to_str().unwrap();
+
+    run(&["--data-dir", ds, "init"]);
+    run(&["--data-dir", ds, "space", "add", "--name", "docs", "--root", rs]);
+    let bundle = temp.path().join("bundle.json");
+    let (ok, out) = run(&[
+        "--data-dir", ds, "client", "invite", "--space", "docs", "--device", "pc-a",
+        "--server-addr", "192.168.1.10:8443",
+        "--server-addrs", "203.0.113.10:8443, 100.64.1.20:8443,192.168.1.10:8443",
+        "--out", bundle.to_str().unwrap(),
+    ]);
+    assert!(ok, "{out}");
+    let value: Value = serde_json::from_str(&std::fs::read_to_string(bundle).unwrap()).unwrap();
+    assert_eq!(value["server_addr"], "192.168.1.10:8443");
+    assert_eq!(value["server_addrs"], serde_json::json!(["203.0.113.10:8443", "100.64.1.20:8443"]));
+}
+
 #[test]
 fn space_set_policy_updates_existing_space_via_cli() {
     let temp = tempdir().unwrap();

@@ -1,4 +1,4 @@
-use crate::hash::{digest_from_slice, Digest};
+use crate::hash::{digest_from_hex, digest_from_slice, hex_digest, Digest};
 use crate::store::{EntryRecord, EntryValue};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,115 @@ impl ClientStore {
             )
             .map_err(|err| err.to_string())?;
         Ok(())
+    }
+
+    /// Atomically moves a legacy per-address Space key onto its canonical key.
+    /// Cursor and base entries are always kept from the same side; outbox rows are
+    /// merged per path with their JSON `space_id` rewritten to match the row key.
+    pub fn rekey_space(&self, from_space: &str, to_space: &str, filter_version: i64, root_identity: &str) -> Result<bool, String> {
+        if from_space == to_space {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction().map_err(|err| err.to_string())?;
+        let read_state = |key: &str| -> Result<Option<(i64, i64, i64)>, String> {
+            tx.query_row(
+                "SELECT last_server_rev, base_initialized, filter_version FROM spaces_state WHERE space_id=?1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|err| err.to_string())
+        };
+        let Some((source_rev, source_initialized, source_fv)) = read_state(from_space)? else {
+            return Ok(false);
+        };
+        let target_state = read_state(to_space)?;
+        tx.execute(
+            "INSERT INTO spaces_state(space_id,filter_version,root_identity) VALUES(?1,?2,?3) ON CONFLICT(space_id) DO NOTHING",
+            params![to_space, filter_version, root_identity],
+        )
+        .map_err(|err| err.to_string())?;
+
+        let source_wins = match target_state {
+            None => true,
+            Some((target_rev, target_initialized, _)) => {
+                (source_initialized != 0 && target_initialized == 0)
+                    || (source_initialized != 0 && target_initialized != 0 && source_rev > target_rev)
+            }
+        };
+        if source_wins {
+            tx.execute("DELETE FROM base_entries WHERE space_id=?1", params![to_space]).map_err(|err| err.to_string())?;
+            tx.execute(
+                "UPDATE base_entries SET space_id=?1 WHERE space_id=?2",
+                params![to_space, from_space],
+            )
+            .map_err(|err| err.to_string())?;
+            tx.execute("DELETE FROM local_entries WHERE space_id=?1", params![to_space]).map_err(|err| err.to_string())?;
+            tx.execute(
+                "UPDATE local_entries SET space_id=?1 WHERE space_id=?2",
+                params![to_space, from_space],
+            )
+            .map_err(|err| err.to_string())?;
+            tx.execute(
+                "UPDATE spaces_state SET last_server_rev=?2, filter_version=?3, root_identity=?4, base_initialized=?5 WHERE space_id=?1",
+                params![to_space, source_rev, source_fv, root_identity, source_initialized],
+            )
+            .map_err(|err| err.to_string())?;
+        } else {
+            tx.execute("DELETE FROM base_entries WHERE space_id=?1", params![from_space]).map_err(|err| err.to_string())?;
+            tx.execute("DELETE FROM local_entries WHERE space_id=?1", params![from_space]).map_err(|err| err.to_string())?;
+        }
+
+        let source_outbox = {
+            let mut stmt = tx
+                .prepare("SELECT seq, payload_json FROM outbox WHERE space_id=?1 ORDER BY seq")
+                .map_err(|err| err.to_string())?;
+            let rows = stmt
+                .query_map(params![from_space], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|err| err.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?
+        };
+        let client_id = self.client_id()?;
+        for (seq, payload) in source_outbox {
+            let mut op: LocalOutboxOp = serde_json::from_str(&payload).map_err(|err| err.to_string())?;
+            let target_has_path: bool = tx
+                .query_row(
+                    "SELECT 1 FROM outbox WHERE space_id=?1 AND path=?2",
+                    params![to_space, op.path],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|err| err.to_string())?
+                .unwrap_or(false);
+            if target_has_path {
+                tx.execute("DELETE FROM outbox WHERE seq=?1", params![seq]).map_err(|err| err.to_string())?;
+            } else {
+                op.space_id = to_space.to_owned();
+                if op.kind == "put" {
+                    if let Ok(hash) = digest_from_hex(&op.hash_hex) {
+                        let mut tr_material = Vec::new();
+                        tr_material.extend_from_slice(to_space.as_bytes());
+                        tr_material.push(0);
+                        tr_material.extend_from_slice(client_id.as_bytes());
+                        tr_material.push(0);
+                        tr_material.extend_from_slice(op.path.as_bytes());
+                        tr_material.extend_from_slice(&hash);
+                        op.transfer_id = format!("tr-{}", hex_digest(blake3::hash(&tr_material).as_bytes()));
+                    }
+                }
+                let updated = serde_json::to_string(&op).map_err(|err| err.to_string())?;
+                tx.execute(
+                    "UPDATE outbox SET space_id=?1, payload_json=?2 WHERE seq=?3",
+                    params![to_space, updated, seq],
+                )
+                .map_err(|err| err.to_string())?;
+            }
+        }
+
+        tx.execute("DELETE FROM outbox WHERE space_id=?1", params![from_space]).map_err(|err| err.to_string())?;
+        tx.execute("DELETE FROM spaces_state WHERE space_id=?1", params![from_space]).map_err(|err| err.to_string())?;
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(true)
     }
 
     pub fn space_state(&self, space_id: &str) -> Result<Option<ClientSpaceState>, String> {
@@ -437,13 +546,34 @@ impl ClientStore {
     }
 
     pub fn outbox_batch(&self, limit: usize) -> Result<Vec<LocalOutboxOp>, String> {
-        let mut stmt = self.conn.prepare("SELECT payload_json FROM outbox ORDER BY seq LIMIT ?1").map_err(|err| err.to_string())?;
-        let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0)).map_err(|err| err.to_string())?;
-        rows.map(|row| {
-            let text = row.map_err(|err| err.to_string())?;
-            serde_json::from_str(&text).map_err(|err| err.to_string())
-        })
-        .collect()
+        self.read_outbox_batch(None, limit)
+    }
+
+    pub fn outbox_batch_for_space(&self, space_id: &str, limit: usize) -> Result<Vec<LocalOutboxOp>, String> {
+        self.read_outbox_batch(Some(space_id), limit)
+    }
+
+    fn read_outbox_batch(&self, space_id: Option<&str>, limit: usize) -> Result<Vec<LocalOutboxOp>, String> {
+        let sql = match space_id {
+            Some(_) => "SELECT payload_json FROM outbox WHERE space_id=?1 ORDER BY seq LIMIT ?2",
+            None => "SELECT payload_json FROM outbox ORDER BY seq LIMIT ?1",
+        };
+        let payloads = {
+            let mut stmt = self.conn.prepare(sql).map_err(|err| err.to_string())?;
+            match space_id {
+                Some(space_id) => {
+                    let rows = stmt.query_map(params![space_id, limit as i64], |row| row.get::<_, String>(0))
+                        .map_err(|err| err.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?
+                }
+                None => {
+                    let rows = stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0))
+                        .map_err(|err| err.to_string())?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?
+                }
+            }
+        };
+        payloads.into_iter().map(|text| serde_json::from_str(&text).map_err(|err| err.to_string())).collect()
     }
 
     pub fn outbox_all(&self) -> Result<Vec<LocalOutboxOp>, String> {
@@ -492,13 +622,13 @@ mod tests {
         let id1 = store.client_id().unwrap();
         let op1 = LocalOutboxOp { op_id: "template1".into(), space_id: "s".into(), path: "a.txt".into(), kind: "put".into(), size: 3, mtime_ns: 5, hash_hex: "aa".into(), base_kind: 0, base_size: 0, base_hash_hex: String::new(), transfer_id: "t1".into() };
         store.enqueue_outbox(&op1).unwrap();
-        let assigned1 = store.outbox_batch(10).unwrap()[0].op_id.clone();
+        let assigned1 = store.outbox_batch_for_space("s", 10).unwrap()[0].op_id.clone();
 
         // Same intent re-enqueued by periodic scan keeps the SAME op_id for idempotent server retries.
         let mut retry = op1.clone();
         retry.mtime_ns = 99;
         store.enqueue_outbox(&retry).unwrap();
-        let kept = store.outbox_batch(10).unwrap();
+        let kept = store.outbox_batch_for_space("s", 10).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].op_id, assigned1);
 
@@ -506,7 +636,7 @@ mod tests {
         let mut op2 = op1.clone();
         op2.hash_hex = "bb".into();
         store.enqueue_outbox(&op2).unwrap();
-        let assigned2 = store.outbox_batch(10).unwrap()[0].op_id.clone();
+        let assigned2 = store.outbox_batch_for_space("s", 10).unwrap()[0].op_id.clone();
         assert_ne!(assigned2, assigned1);
         store.ack_outbox(&[assigned1]).unwrap();
         assert_eq!(store.outbox_count().unwrap(), 1, "stale ack must not delete superseding outbox op");
@@ -514,14 +644,98 @@ mod tests {
 
         let mut reopened = ClientStore::open(&db).unwrap();
         assert_eq!(reopened.client_id().unwrap(), id1);
-        assert_eq!(reopened.outbox_batch(10).unwrap()[0].op_id, assigned2);
+        assert_eq!(reopened.outbox_batch_for_space("s", 10).unwrap()[0].op_id, assigned2);
         reopened.ack_outbox(std::slice::from_ref(&assigned2)).unwrap();
         assert_eq!(reopened.outbox_count().unwrap(), 0);
 
         // A genuinely new user action after ack (identical content deleted again) gets a FRESH op_id.
         reopened.enqueue_outbox(&op2).unwrap();
-        let assigned3 = reopened.outbox_batch(10).unwrap()[0].op_id.clone();
+        let assigned3 = reopened.outbox_batch_for_space("s", 10).unwrap()[0].op_id.clone();
         assert_ne!(assigned3, assigned2);
+    }
+
+    #[test]
+    fn outbox_batches_are_isolated_by_space_and_limit() {
+        let mut store = ClientStore::open_memory().unwrap();
+        for (space, path) in [("old-server#1", "old.txt"), ("new-server#1", "new.txt")] {
+            store.enqueue_outbox(&LocalOutboxOp {
+                op_id: format!("{space}-op"),
+                space_id: space.into(),
+                path: path.into(),
+                kind: "put".into(),
+                size: 1,
+                mtime_ns: 1,
+                hash_hex: "aa".into(),
+                base_kind: 0,
+                base_size: 0,
+                base_hash_hex: String::new(),
+                transfer_id: format!("{space}-transfer"),
+            }).unwrap();
+        }
+
+        let current = store.outbox_batch_for_space("new-server#1", 1).unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].path, "new.txt");
+        assert!(store.outbox_batch_for_space("missing#1", 10).unwrap().is_empty());
+        assert_eq!(store.outbox_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn rekey_space_moves_cursor_base_and_outbox_json_and_merges_paths() {
+        let mut store = ClientStore::open_memory().unwrap();
+        let legacy_a = "10.0.0.1:8443#7";
+        let canonical = "ca-abc#7";
+        let legacy_b = "10.0.0.2:8443#7";
+
+        store.replace_base_snapshot(legacy_a, 42, 1, "1:2", &[EntryRecord {
+            path: "a.txt".into(), kind: KIND_FILE, size: 3, mtime_ns: 10, content_hash: Some([1; 32]), entry_rev: 42,
+        }]).unwrap();
+        let op_a = LocalOutboxOp {
+            op_id: "op-a".into(), space_id: legacy_a.into(), path: "a.txt".into(), kind: "put".into(),
+            size: 4, mtime_ns: 20, hash_hex: hex_digest(&[0xbb; 32]), base_kind: 0, base_size: 0, base_hash_hex: String::new(), transfer_id: "tr-a".into(),
+        };
+        store.enqueue_outbox(&op_a).unwrap();
+        let stored_a_op_id = store.outbox_batch_for_space(legacy_a, 10).unwrap()[0].op_id.clone();
+
+        assert!(store.rekey_space(legacy_a, canonical, 1, "1:2").unwrap());
+        assert!(store.space_state(legacy_a).unwrap().is_none());
+        assert!(store.outbox_batch_for_space(legacy_a, 10).unwrap().is_empty());
+        let moved = store.space_state(canonical).unwrap().unwrap();
+        assert_eq!(moved.last_server_rev, 42);
+        assert!(moved.base_initialized);
+        assert_eq!(store.all_base_entries(canonical).unwrap().len(), 1);
+        let canonical_ops = store.outbox_batch_for_space(canonical, 10).unwrap();
+        assert_eq!(canonical_ops.len(), 1);
+        assert_eq!(canonical_ops[0].op_id, stored_a_op_id);
+        assert_eq!(canonical_ops[0].space_id, canonical);
+        assert_ne!(canonical_ops[0].transfer_id, "tr-a");
+        let refreshed = LocalOutboxOp { transfer_id: canonical_ops[0].transfer_id.clone(), ..canonical_ops[0].clone() };
+        assert!(canonical_ops[0].same_intent(&refreshed));
+        assert!(!store.rekey_space(legacy_a, canonical, 1, "1:2").unwrap());
+
+        store.replace_base_snapshot(legacy_b, 50, 2, "1:2", &[EntryRecord {
+            path: "b.txt".into(), kind: KIND_FILE, size: 5, mtime_ns: 30, content_hash: Some([2; 32]), entry_rev: 50,
+        }]).unwrap();
+        let mut op_b_dup = op_a.clone();
+        op_b_dup.space_id = legacy_b.into();
+        let mut op_b_new = op_b_dup.clone();
+        op_b_new.path = "b.txt".into();
+        store.enqueue_outbox_batch(&[op_b_dup, op_b_new]).unwrap();
+
+        assert!(store.rekey_space(legacy_b, canonical, 2, "1:2").unwrap());
+        let after_merge = store.space_state(canonical).unwrap().unwrap();
+        assert_eq!(after_merge.last_server_rev, 50);
+        assert_eq!(after_merge.filter_version, 2);
+        assert!(after_merge.base_initialized);
+        assert_eq!(store.all_base_entries(canonical).unwrap().len(), 1);
+        assert!(store.all_base_entries(canonical).unwrap().iter().any(|e| e.path == "b.txt"));
+        let mut merged_paths: Vec<String> = store.outbox_batch_for_space(canonical, 10).unwrap().into_iter().map(|o| {
+            assert_eq!(o.space_id, canonical);
+            o.path
+        }).collect();
+        merged_paths.sort();
+        assert_eq!(merged_paths, vec!["a.txt", "b.txt"]);
+        assert_eq!(store.outbox_count().unwrap(), 2);
     }
 
     #[test]

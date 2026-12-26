@@ -120,6 +120,10 @@ pub fn server_tls_name() -> Result<ServerName<'static>, String> {
 
 pub fn ca_fingerprint_hex(data_dir: &Path) -> Result<String, String> {
     let pem = fs::read(ca_cert_path(data_dir)).map_err(|err| err.to_string())?;
+    ca_pem_fingerprint_hex(&pem)
+}
+
+pub fn ca_pem_fingerprint_hex(pem: &[u8]) -> Result<String, String> {
     let certs = rustls_pemfile::certs(&mut &pem[..]).collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?;
     let first = certs.into_iter().next().ok_or("ca.pem 为空")?;
     Ok(hex_lower(&Sha256::digest(first.as_ref())))

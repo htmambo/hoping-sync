@@ -10,6 +10,8 @@
 
 ## 已完成（历史归档，保留当时记录）
 
+- 2026-12-26 [同服务器多 IP 切换与跨 Space 队列串用修复](Archive/2026-12/IP_CHANGE_RESILIENCE_PLAN.md)
+- 2026-12-25 [切换服务器后的队列隔离与弱网上传进度修复](Archive/2026-12/SERVER_SWITCH_PROGRESS_PLAN.md)
 - 2026-12-25 [移除 NAS Agent，仅保留 sync-server](Archive/2026-12/REMOVE_NAS_AGENT_PLAN.md)
 
 - 2026-12-25 [小文件下载抗断流、流水线预取与全局限速方案](Archive/2026-12/DOWNLOAD_DERP_RESILIENCE_PLAN.md)

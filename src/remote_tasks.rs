@@ -70,6 +70,8 @@ pub struct RemoteTaskStatus {
 #[derive(serde::Deserialize)]
 struct BundleFile {
     server_addr: String,
+    #[serde(default)]
+    server_addrs: Vec<String>,
     space_name: String,
     device_name: String,
     auth_token: String,
@@ -78,6 +80,7 @@ struct BundleFile {
 
 struct LoadedBundle {
     server_addr: String,
+    server_addrs: Vec<String>,
     space_name: String,
     device_name: String,
     auth_token: String,
@@ -92,6 +95,7 @@ fn load_bundle(path: &str) -> Result<LoadedBundle, String> {
     }
     Ok(LoadedBundle {
         server_addr: raw.server_addr,
+        server_addrs: raw.server_addrs,
         space_name: raw.space_name,
         device_name: raw.device_name,
         auth_token: raw.auth_token,
@@ -327,6 +331,8 @@ impl RemoteTasks {
             data_dir: self.data.join("server_tasks").join(id.to_string()),
             local_root: PathBuf::from(&entry.status.job.local_root),
             server_addr: bundle.server_addr,
+            server_addrs: bundle.server_addrs,
+            bundle_path: Some(PathBuf::from(&entry.status.job.bundle_path)),
             server_ca_pem: bundle.ca_pem,
             auth_token: bundle.auth_token,
             space_name: bundle.space_name,
@@ -1063,6 +1069,8 @@ mod tests {
                 data_dir: peer_data,
                 local_root: peer_local.clone(),
                 server_addr: server.addr.clone(),
+                server_addrs: Vec::new(),
+                bundle_path: None,
                 server_ca_pem: server.ca_pem.clone().into_bytes(),
                 auth_token: server.runtime.issue_token("docs", "peer-device").unwrap(),
                 space_name: "docs".into(),

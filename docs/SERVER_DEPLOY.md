@@ -87,6 +87,17 @@ sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server client invite \
 # 安全地把 /tmp/office-pc.json 交给该台电脑（0400/0600 权限），在桌面端导入注册文件。
 ```
 
+同一台服务器有公网、内网或 Tailscale 等多个可达 IP 时，可在签发时写入额外候选地址（服务端需监听 `0.0.0.0` 或覆盖这些网卡地址）：
+
+```sh
+sudo hoping-sync-server --data-dir /var/lib/hoping-sync-server client invite \
+  --space docs --device office-pc \
+  --server-addr 192.168.1.50:8443 --server-addrs 203.0.113.10:8443,100.64.1.20:8443 \
+  --out /tmp/office-pc.json
+```
+
+客户端在主地址不可达时自动尝试候选地址；运行中的连续任务在断线重连时会重新读取该 bundle 文件，因此直接修改文件里的 `server_addr` / `server_addrs` 也会生效，无需重启客户端。本地同步基线、游标与待上传队列按“CA 指纹 + `space_id`”识别，同一服务器换 IP 不会分裂本地 Space；若把 bundle 换成另一台服务器（CA 不同）或另一个 Space，则使用独立 Space 键，旧服务器的队列不会被发送到新服务器。
+
 ### 修改已创建 Space 的删除策略（无需重建、无需重启服务）
 
 `hoping-sync-server` 支持运行中直接修改 Space 的删除策略：

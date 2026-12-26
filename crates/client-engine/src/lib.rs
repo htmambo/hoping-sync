@@ -7,7 +7,7 @@ use hoping_sync_core::rules::{
     ensure_parent_dirs, system_time_from_nanos, system_time_to_nanos, validate_relative_path, CompiledFilters, FilterRules,
 };
 use hoping_sync_core::store::{EntryRecord, EntryValue, KIND_DELETED, KIND_DIR, KIND_FILE};
-use hoping_sync_net::tls::{client_connector, connect_tls};
+use hoping_sync_net::tls::{ca_pem_fingerprint_hex, client_connector, connect_tls};
 use notify::Watcher;
 use hoping_sync_net::FramedStream;
 use hoping_sync_proto::*;
@@ -34,6 +34,10 @@ pub struct ClientEngineConfig {
     pub data_dir: PathBuf,
     pub local_root: PathBuf,
     pub server_addr: String,
+    /// Additional addresses of the same server used when `server_addr` is unreachable.
+    pub server_addrs: Vec<String>,
+    /// Optional enrollment bundle reloaded before establishing a new session.
+    pub bundle_path: Option<PathBuf>,
     pub server_ca_pem: Vec<u8>,
     pub auth_token: String,
     pub space_name: String,
@@ -201,10 +205,10 @@ impl WorkProgress {
     }
 
     fn emit(&self, stage: &str, detail: &str, force: bool, record_speed: bool) {
-        let done_items = self.done_items.load(Ordering::Relaxed);
-        let done_bytes = self.done_bytes.load(Ordering::Relaxed);
         let mut extra_detail = detail.to_owned();
-        let should_emit = self.meter.lock().map(|mut m| {
+        let _ = self.meter.lock().map(|mut m| {
+            let done_items = self.done_items.load(Ordering::Relaxed);
+            let done_bytes = self.done_bytes.load(Ordering::Relaxed);
             let now = Instant::now();
             if record_speed {
                 m.samples.push_back((now, done_bytes));
@@ -235,18 +239,17 @@ impl WorkProgress {
                     }
                 }
             }
-            fire
-        }).unwrap_or(false);
-        if should_emit {
-            (self.cb)(SyncProgress {
-                stage: stage.to_owned(),
-                detail: extra_detail,
-                done_items,
-                total_items: self.total_items,
-                done_bytes,
-                total_bytes: self.total_bytes,
-            });
-        }
+            if fire {
+                (self.cb)(SyncProgress {
+                    stage: stage.to_owned(),
+                    detail: extra_detail,
+                    done_items,
+                    total_items: self.total_items,
+                    done_bytes,
+                    total_bytes: self.total_bytes,
+                });
+            }
+        });
     }
 
     fn notify(&self, stage: &str, detail: &str) {
@@ -255,6 +258,11 @@ impl WorkProgress {
 
     fn bump(&self, stage: &str, items: u64, bytes: u64) {
         self.done_items.fetch_add(items, Ordering::Relaxed);
+        self.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.emit(stage, "", false, true);
+    }
+
+    fn bump_bytes(&self, stage: &str, bytes: u64) {
         self.done_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.emit(stage, "", false, true);
     }
@@ -325,7 +333,7 @@ struct DownloadTask {
 
 fn idle_long_poll_sync(
     store: &ClientStore,
-    cfg: &ClientEngineConfig,
+    cfg: &mut ClientEngineConfig,
     local_identity: &str,
     session_slot: &mut Option<Session>,
     wait_ms: u32,
@@ -559,7 +567,7 @@ impl ClientEngine {
         let rt = Handle::current();
         if self.session.is_none() {
             report_stage(&self.progress_cb, "正在连接服务端", &self.config.server_addr);
-            match connect_session(&self.store, &self.config, &self.local_identity, &rt) {
+            match connect_session(&self.store, &mut self.config, &self.local_identity, &rt) {
                 Ok(session) => self.session = Some(session),
                 Err(err) => {
                     self.session = None;
@@ -624,7 +632,7 @@ impl ClientEngine {
             if wait_ms > 0 {
                 let wakeup = self.local_notify.clone();
                 let stop_rx = shutdown.clone();
-                tokio::task::block_in_place(|| idle_long_poll_sync(&self.store, &self.config, &self.local_identity, &mut self.session, wait_ms, wakeup, stop_rx));
+                tokio::task::block_in_place(|| idle_long_poll_sync(&self.store, &mut self.config, &self.local_identity, &mut self.session, wait_ms, wakeup, stop_rx));
             } else {
                 let interval = Duration::from_millis(self.config.poll_interval_ms.max(50));
                 tokio::select! {
@@ -641,7 +649,8 @@ impl ClientEngine {
 
     pub fn preview_migration_sync(&self) -> Result<MigrationPreview, String> {
         let rt = Handle::current();
-        let mut session = connect_session(&self.store, &self.config, &self.local_identity, &rt)?;
+        let mut cfg = self.config.clone();
+        let mut session = connect_session(&self.store, &mut cfg, &self.local_identity, &rt)?;
         let filter_rules: FilterRules = serde_json::from_str(&session.filter_json).unwrap_or_default();
         let rules = filter_rules.compile()?;
         let cached = self.store.all_local_entries(&session.space_key)?;
@@ -664,7 +673,7 @@ impl ClientEngine {
         }
 
         let mut preview = MigrationPreview {
-            server_addr: self.config.server_addr.clone(),
+            server_addr: cfg.server_addr.clone(),
             space_name: self.config.space_name.clone(),
             upload_files: 0,
             download_files: 0,
@@ -985,12 +994,76 @@ fn make_outbox_remove(space_key: &str, path: &str, base: &EntryRecord) -> LocalO
     }
 }
 
-fn open_stream_hello(cfg: &ClientEngineConfig, client_id: String, rt: &Handle) -> Result<(TlsFramed, Welcome), String> {
+#[derive(serde::Deserialize)]
+struct BundleConnectionParams {
+    #[serde(default)]
+    server_addr: String,
+    #[serde(default)]
+    server_addrs: Vec<String>,
+    #[serde(default)]
+    ca_pem: String,
+    #[serde(default)]
+    auth_token: String,
+    #[serde(default)]
+    space_name: String,
+}
+
+fn push_unique_addr(list: &mut Vec<String>, addr: &str) {
+    let trimmed = addr.trim();
+    if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
+        list.push(trimmed.to_owned());
+    }
+}
+
+pub fn space_key_for_server(server_ca_pem: &[u8], server_space_id: i64) -> Result<String, String> {
+    Ok(format!("ca-{}#{}", ca_pem_fingerprint_hex(server_ca_pem)?, server_space_id))
+}
+
+fn reload_connection_from_bundle(cfg: &mut ClientEngineConfig) {
+    let Some(path) = cfg.bundle_path.as_ref() else { return };
+    let Ok(text) = fs::read_to_string(path) else { return };
+    let Ok(file) = serde_json::from_str::<BundleConnectionParams>(&text) else { return };
+
+    let mut file_addrs = Vec::new();
+    push_unique_addr(&mut file_addrs, &file.server_addr);
+    for addr in &file.server_addrs {
+        push_unique_addr(&mut file_addrs, addr);
+    }
+    if !file_addrs.is_empty() {
+        let previous = cfg.server_addr.trim().to_owned();
+        if file_addrs.contains(&previous) {
+            cfg.server_addr = previous;
+        } else {
+            cfg.server_addr = file_addrs[0].clone();
+        }
+        cfg.server_addrs = file_addrs;
+    }
+    if !file.ca_pem.trim().is_empty() {
+        cfg.server_ca_pem = file.ca_pem.into_bytes();
+    }
+    if !file.auth_token.trim().is_empty() {
+        cfg.auth_token = file.auth_token;
+    }
+    if !file.space_name.trim().is_empty() {
+        cfg.space_name = file.space_name;
+    }
+}
+
+fn candidate_addrs(cfg: &ClientEngineConfig) -> Vec<String> {
+    let mut addrs = Vec::new();
+    push_unique_addr(&mut addrs, &cfg.server_addr);
+    for addr in &cfg.server_addrs {
+        push_unique_addr(&mut addrs, addr);
+    }
+    addrs
+}
+
+fn open_stream_hello_at(cfg: &ClientEngineConfig, addr: &str, client_id: String, rt: &Handle) -> Result<(TlsFramed, Welcome), String> {
     let tcp = rt.block_on(async {
-        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&cfg.server_addr)).await
+        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await
     })
-        .map_err(|_| format!("连接服务端 {} 超时（{}秒）", cfg.server_addr, CONNECT_TIMEOUT.as_secs()))?
-        .map_err(|err| format!("连接服务端 {} 失败：{err}", cfg.server_addr))?;
+        .map_err(|_| format!("连接服务端 {addr} 超时（{}秒）", CONNECT_TIMEOUT.as_secs()))?
+        .map_err(|err| format!("连接服务端 {addr} 失败：{err}"))?;
     tcp.set_nodelay(true).ok();
     let connector = client_connector(&cfg.server_ca_pem)?;
     let tls = rt.block_on(async {
@@ -1029,10 +1102,50 @@ fn open_stream_hello(cfg: &ClientEngineConfig, client_id: String, rt: &Handle) -
     }
 }
 
-fn connect_session(store: &ClientStore, cfg: &ClientEngineConfig, local_identity: &str, rt: &Handle) -> Result<Session, String> {
+fn open_stream_hello(cfg: &ClientEngineConfig, client_id: String, rt: &Handle) -> Result<(TlsFramed, Welcome), String> {
+    let addrs = candidate_addrs(cfg);
+    let mut last_err = None;
+    for addr in &addrs {
+        match open_stream_hello_at(cfg, addr, client_id.clone(), rt) {
+            Ok(ok) => return Ok(ok),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(format!("候选服务端地址均连接失败（{}）：{}", addrs.join("、"), last_err.unwrap_or_else(|| "无可用地址".into())))
+}
+
+fn connect_session(store: &ClientStore, cfg: &mut ClientEngineConfig, local_identity: &str, rt: &Handle) -> Result<Session, String> {
     let cid = store.client_id()?;
-    let (framed, w) = open_stream_hello(cfg, cid.clone(), rt)?;
-    let space_key = format!("{}#{}", cfg.server_addr, w.space_id);
+    reload_connection_from_bundle(cfg);
+    let addrs = candidate_addrs(cfg);
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in &addrs {
+        match open_stream_hello_at(cfg, addr, cid.clone(), rt) {
+            Ok(ok) => {
+                connected = Some((ok, addr.clone()));
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let ((framed, w), connected_addr) = connected.ok_or_else(|| {
+        format!("候选服务端地址均连接失败（{}）：{}", addrs.join("、"), last_err.unwrap_or_else(|| "无可用地址".into()))
+    })?;
+    cfg.server_addr = connected_addr.clone();
+    let space_key = space_key_for_server(&cfg.server_ca_pem, w.space_id)?;
+    let legacy_key = format!("{connected_addr}#{}", w.space_id);
+    if let Some(canonical_state) = store.space_state(&space_key)? {
+        if !root_identity_matches(&canonical_state.root_identity, local_identity) {
+            return Err("本机同步目录标识已变化，请检查挂载或新建数据目录绑定".into());
+        }
+    }
+    if let Some(legacy_state) = store.space_state(&legacy_key)? {
+        if !root_identity_matches(&legacy_state.root_identity, local_identity) {
+            return Err("本机同步目录标识已变化，请检查挂载或新建数据目录绑定".into());
+        }
+    }
+    store.rekey_space(&legacy_key, &space_key, w.filter_version as i64, local_identity)?;
     store.ensure_space(&space_key, w.filter_version as i64, local_identity)?;
     if let Some(state) = store.space_state(&space_key)? {
         if !root_identity_matches(&state.root_identity, local_identity) {
@@ -1415,6 +1528,7 @@ fn upload_group(
             continue;
         }
         let mut reusable = vec![0u8; WIRE_CHUNK_SIZE as usize];
+        let mut transmitted_this_file = 0u64;
         for pair in w.missing_ranges.as_chunks::<2>().0.iter() {
             let (start, end) = (pair[0], pair[1]);
             let mut offset = start;
@@ -1423,10 +1537,14 @@ fn upload_group(
                 let data = &mut reusable[..len];
                 file.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
                 file.read_exact(data).map_err(|err| err.to_string())?;
-                bytes_uploaded += len as u64;
                 send_chunk_no_flush(framed, ClientPayload::UploadChunk(UploadChunk {
                     transfer_id: w.transfer_id.clone(), offset, data: data.to_vec(),
                 }), rt)?;
+                bytes_uploaded += len as u64;
+                transmitted_this_file += len as u64;
+                if let Some(p) = &progress {
+                    p.bump_bytes("正在上传文件", len as u64);
+                }
                 offset += len as u64;
             }
         }
@@ -1435,7 +1553,7 @@ fn upload_group(
             return Err(format!("文件在上传读取期间发生变化：{}", w.path));
         }
         if let Some(p) = &progress {
-            p.bump("正在上传文件", 1, w.size);
+            p.bump("正在上传文件", 1, w.size.saturating_sub(transmitted_this_file));
         }
     }
     if !pack.pending.is_empty() {
@@ -3073,7 +3191,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         store.ack_outbox(&stale_outbox)?;
     }
 
-    let outbox = store.outbox_batch(MAX_BATCH_OPS)?;
+    let outbox = store.outbox_batch_for_space(&space_key, MAX_BATCH_OPS)?;
     let mut skip_upload_ids = HashSet::new();
     let mut ok_transfers = HashSet::new();
     let mut failed_transfers: HashMap<String, String> = HashMap::new();
@@ -3431,6 +3549,30 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
 #[cfg(test)]
 mod progress_speed_tests {
     use super::*;
+
+    #[test]
+    fn upload_bytes_advance_before_file_completion_and_callbacks_stay_ordered() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let capture = events.clone();
+        let callback: ProgressCallback = Arc::new(move |progress| capture.lock().unwrap().push(progress));
+        let progress = WorkProgress::new(&Some(callback), 2, 100, "正在上传文件").unwrap();
+
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let progress = progress.clone();
+            workers.push(std::thread::spawn(move || {
+                progress.bump_bytes("正在上传文件", 10);
+                progress.notify("正在上传文件", "");
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| event.done_items == 0 && event.done_bytes > 0));
+        assert!(events.windows(2).all(|pair| pair[0].done_bytes <= pair[1].done_bytes));
+    }
 
     #[test]
     fn rolling_speed_and_eta_are_computed_from_window_and_need_half_second() {

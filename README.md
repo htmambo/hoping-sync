@@ -34,6 +34,8 @@
      --space docs --device office-pc --server-addr 203.0.113.10:8443 --out /tmp/office-pc.json
    ```
 
+   同一服务器有多个可达 IP（如内网、公网、Tailscale）时，可加 `--server-addrs ip1:8443,ip2:8443` 写入候选地址；客户端按可达性自动切换，断线重连也会重读 bundle 中的地址变更。同一服务器换 IP 复用原有同步进度与待上传队列。
+
    完整安装、systemd、Docker / Compose、Tailscale 直连与备份说明见 [服务端部署指南](docs/SERVER_DEPLOY.md)。
 
 2. 把 `office-pc.json` 安全拷贝到客户端电脑并放在固定位置（建议不要留在 `/tmp`）。打开桌面应用默认显示**任务列表**（不常驻表单）：点击右上角「新建任务」展开表单，填写任务名称、选择注册文件和本机同步目录。设备名使用注册文件签发时的 `--device`，不可在桌面单独修改；选择注册文件后会显示服务器、Space 和登记设备名。

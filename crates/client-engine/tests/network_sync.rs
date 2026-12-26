@@ -1,4 +1,5 @@
-use hoping_sync_client_engine::{ClientEngine, ClientEngineConfig, SyncReport};
+use hoping_sync_client_engine::{space_key_for_server, ClientEngine, ClientEngineConfig, SyncReport};
+use hoping_sync_core::client_store::{ClientStore, LocalOutboxOp};
 use hoping_sync_core::hash::{hex_digest, leaf_hash, ContentHasher, LEAF_SIZE};
 use hoping_sync_core::store::{IngestSpec, PrefillLeaf};
 use hoping_sync_proto::CAP_ZSTD_SMALL;
@@ -77,6 +78,8 @@ fn make_client(temp: &TempDir, name: &str, server: &TestServer, token: &str) -> 
         data_dir,
         local_root,
         server_addr: server.addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
         server_ca_pem: server.ca_pem.clone(),
         auth_token: token.to_string(),
         space_name: "docs".into(),
@@ -181,7 +184,7 @@ async fn upload_resumes_only_missing_ranges_and_enforces_tokens() {
     let mut hasher = ContentHasher::new(total_size);
     hasher.update(&data).unwrap();
     let expected_hash = hasher.finalize().unwrap();
-    let space_key_prefix = format!("{}#1", server.addr);
+    let space_key_prefix = space_key_for_server(&server.ca_pem, 1).unwrap();
     let local_client_id = client.store().client_id().unwrap();
     let mut tr_material = Vec::new();
     tr_material.extend_from_slice(space_key_prefix.as_bytes());
@@ -254,7 +257,7 @@ async fn repeated_prepare_after_instant_prefill_resumes_without_clobber_error() 
     };
     let local_client_id = client.store().client_id().unwrap();
     let tid_for = |path: &str, hash: &[u8]| {
-        let space_key = format!("{}#1", server.addr);
+        let space_key = space_key_for_server(&server.ca_pem, 1).unwrap();
         let mut material = Vec::new();
         material.extend_from_slice(space_key.as_bytes());
         material.push(0);
@@ -418,6 +421,8 @@ async fn daemon_run_loop_auto_syncs_and_survives_server_restart() {
             data_dir: base.join(format!("{name}-data")),
             local_root,
             server_addr: addr.to_string(),
+            server_addrs: Vec::new(),
+            bundle_path: None,
             server_ca_pem: ca_pem.clone(),
             auth_token: token.to_string(),
             space_name: "docs".into(),
@@ -514,6 +519,8 @@ async fn external_smb_changes_push_via_long_poll_to_online_client() {
         data_dir: data_dir.clone(),
         local_root: local_root.clone(),
         server_addr: server.addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
         server_ca_pem: server.ca_pem.clone(),
         auth_token: token_a.clone(),
         space_name: "docs".into(),
@@ -707,8 +714,10 @@ async fn local_watcher_interrupts_long_long_poll_for_fast_local_upload() {
         data_dir: temp.path().join("wake-data"),
         local_root: local_root.clone(),
         server_addr: server.addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
         server_ca_pem: server.ca_pem.clone(),
-        auth_token: token,
+        auth_token: token.clone(),
         space_name: "docs".into(),
         device_name: "wake-pc".into(),
         poll_interval_ms: 50,
@@ -1111,6 +1120,8 @@ async fn range_download_resumes_only_missing_ranges_across_rounds_after_connecti
         data_dir: b_data,
         local_root: b_root.clone(),
         server_addr: proxy_addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
         server_ca_pem: server.ca_pem.clone(),
         auth_token: token_b,
         space_name: "docs".into(),
@@ -1220,6 +1231,8 @@ async fn multi_stream_range_download_resumes_after_single_connection_drop() {
         data_dir: temp.path().join("h-dst-data"),
         local_root: b_root.clone(),
         server_addr: proxy_addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
         server_ca_pem: server.ca_pem.clone(),
         auth_token: server.issue_token("h-dst"),
         space_name: "docs".into(),
@@ -1554,6 +1567,8 @@ async fn pipelined_small_files_converge_with_streams_and_rate_limit() {
         data_dir: temp.path().join("pl-b-data"),
         local_root: b_root.clone(),
         server_addr: server.addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
         server_ca_pem: server.ca_pem.clone(),
         auth_token: server.issue_token("pl-b"),
         space_name: "docs".into(),
@@ -1574,6 +1589,8 @@ async fn pipelined_small_files_converge_with_streams_and_rate_limit() {
         data_dir: temp.path().join("pl-c-data"),
         local_root: c_root.clone(),
         server_addr: server.addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
         server_ca_pem: server.ca_pem.clone(),
         auth_token: server.issue_token("pl-c"),
         space_name: "docs".into(),
@@ -1614,6 +1631,8 @@ async fn small_file_cuts_recover_in_round_and_leave_main_session_clean() {
         data_dir: temp.path().join("sc-b-data"),
         local_root: b_root.clone(),
         server_addr: proxy.addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
         server_ca_pem: server.ca_pem.clone(),
         auth_token: server.issue_token("sc-b"),
         space_name: "docs".into(),
@@ -1664,6 +1683,8 @@ async fn persistent_small_file_cuts_keep_staged_parts_for_next_round() {
         data_dir: temp.path().join("pc-b-data"),
         local_root: b_root.clone(),
         server_addr: proxy.addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
         server_ca_pem: server.ca_pem.clone(),
         auth_token: server.issue_token("pc-b"),
         space_name: "docs".into(),
@@ -1710,7 +1731,7 @@ async fn macos_legacy_dev_ino_root_identity_migrates_after_device_number_change(
     let ino = fs::metadata(&local_root).unwrap().ino();
 
     client.preview_migration().await.unwrap();
-    let space_key = format!("{}#1", server.addr);
+    let space_key = space_key_for_server(&server.ca_pem, 1).unwrap();
     let migrated = client.store().space_state(&space_key).unwrap().unwrap().root_identity;
     assert!(migrated.starts_with("macvol:"), "expected macvol identity, got {migrated}");
 
@@ -1725,6 +1746,208 @@ async fn macos_legacy_dev_ino_root_identity_migrates_after_device_number_change(
     client.store().update_space_root_identity(&space_key, &format!("macvol:00000000000000000000000000000000:{ino}")).unwrap();
     let err = client.preview_migration().await.unwrap_err();
     assert!(err.contains("本机同步目录标识已变化"), "{err}");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foreign_space_outbox_with_same_path_never_enters_current_batch() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("pc-a");
+    let mut client = make_client(&temp, "pc-a", &server, &token);
+    let local_root = temp.path().join("pc-a-root");
+    let rel = "笔记/obsidian/笔记/工作/其它/Chromium优化方案.md";
+    fs::create_dir_all(local_root.join("笔记/obsidian/笔记/工作/其它")).unwrap();
+    let body = b"# Chromium optimization notes\nsame local content\n";
+    fs::write(local_root.join(rel), body).unwrap();
+
+    let mut hasher = ContentHasher::new(body.len() as u64);
+    hasher.update(body).unwrap();
+    let hash_hex = hex_digest(&hasher.finalize().unwrap());
+
+    let foreign_space = "10.121.21.227:8443#1";
+    {
+        let mut raw_store = ClientStore::open(&temp.path().join("pc-a-data").join("client_index.sqlite3")).unwrap();
+        raw_store.ensure_space(foreign_space, 1, "foreign-root").unwrap();
+        raw_store.enqueue_outbox(&LocalOutboxOp {
+            op_id: "op-from-old-server-ip".into(),
+            space_id: foreign_space.into(),
+            path: rel.into(),
+            kind: "put".into(),
+            size: body.len() as u64,
+            mtime_ns: 123,
+            hash_hex,
+            base_kind: 0,
+            base_size: 0,
+            base_hash_hex: String::new(),
+            transfer_id: "tr-foreign-same-path".into(),
+        }).unwrap();
+    }
+
+    let report = client.sync_once().await.expect("foreign space outbox must not poison current batch");
+    assert_eq!(report.uploaded_files, 1, "{report:?}");
+    assert_eq!(fs::read(server.sync_root.join(rel)).unwrap(), body);
+    assert_eq!(client.store().outbox_batch_for_space(foreign_space, 10).unwrap().len(), 1);
+    assert_eq!(client.store().outbox_all().unwrap().len(), 1, "only the foreign row remains queued");
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_server_address_change_reuses_canonical_space_and_migrates_legacy_rows() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("pc-a");
+    let alias_addr = format!("localhost:{}", server.addr.port());
+    let local_root = temp.path().join("pc-a-root");
+    fs::create_dir_all(&local_root).unwrap();
+    let mut first = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("pc-a-data"),
+        local_root: local_root.clone(),
+        server_addr: alias_addr.clone(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: token.clone(),
+        space_name: "docs".into(),
+        device_name: "pc-a".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 4,
+        download_limit_kbps: 0,
+        long_poll_ms: 0,
+    }).unwrap();
+    fs::write(local_root.join("note.md"), b"first version").unwrap();
+
+    let first_report = first.sync_once().await.unwrap();
+    assert_eq!(first_report.uploaded_files, 1, "{first_report:?}");
+    let canonical_key = space_key_for_server(&server.ca_pem, 1).unwrap();
+    let canonical_before = first.store().space_state(&canonical_key).unwrap().unwrap();
+    assert!(canonical_before.base_initialized);
+    let root_identity = canonical_before.root_identity.clone();
+
+    let legacy_key = format!("{alias_addr}#1");
+    let extra_body = b"queued under legacy address key";
+    fs::write(local_root.join("legacy.md"), extra_body).unwrap();
+    let mut hasher = ContentHasher::new(extra_body.len() as u64);
+    hasher.update(extra_body).unwrap();
+    {
+        let mut raw_store = ClientStore::open(&temp.path().join("pc-a-data").join("client_index.sqlite3")).unwrap();
+        raw_store.ensure_space(&legacy_key, 1, &root_identity).unwrap();
+        raw_store.enqueue_outbox(&LocalOutboxOp {
+            op_id: "op-legacy-address".into(),
+            space_id: legacy_key.clone(),
+            path: "legacy.md".into(),
+            kind: "put".into(),
+            size: extra_body.len() as u64,
+            mtime_ns: 1_700_000_000_000_000_000,
+            hash_hex: hex_digest(&hasher.finalize().unwrap()),
+            base_kind: 0,
+            base_size: 0,
+            base_hash_hex: String::new(),
+            transfer_id: "tr-legacy-address".into(),
+        }).unwrap();
+    }
+
+    let data_dir = temp.path().join("pc-a-data");
+    let mut second = ClientEngine::new(ClientEngineConfig {
+        data_dir: data_dir.clone(),
+        local_root: local_root.clone(),
+        server_addr: alias_addr.clone(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: server.issue_token("pc-a-second-token"),
+        space_name: "docs".into(),
+        device_name: "pc-a".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 4,
+        download_limit_kbps: 0,
+        long_poll_ms: 0,
+    }).unwrap();
+    let second_report = second.sync_once().await.unwrap();
+    assert_eq!(second_report.uploaded_files, 1, "{second_report:?}");
+    assert_eq!(second_report.downloaded_files, 0, "rekey must not force snapshot downloads: {second_report:?}");
+    assert!(second.store().space_state(&legacy_key).unwrap().is_none());
+    assert_eq!(second.store().space_count().unwrap(), 1);
+    assert_eq!(second.store().outbox_count().unwrap(), 0);
+    assert_eq!(fs::read(server.sync_root.join("legacy.md")).unwrap(), extra_body);
+
+    let mut third = ClientEngine::new(ClientEngineConfig {
+        data_dir,
+        local_root,
+        server_addr: server.addr.to_string(),
+        server_addrs: vec![alias_addr.clone()],
+        bundle_path: None,
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: token,
+        space_name: "docs".into(),
+        device_name: "pc-a".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 4,
+        download_limit_kbps: 0,
+        long_poll_ms: 0,
+    }).unwrap();
+    let third_report = third.sync_once().await.unwrap();
+    assert_eq!(third_report.uploaded_files + third_report.downloaded_files, 0, "{third_report:?}");
+    assert_eq!(third.store().space_count().unwrap(), 1);
+    let canonical_after = third.store().space_state(&canonical_key).unwrap().unwrap();
+    assert_eq!(canonical_after.last_server_rev, canonical_before.last_server_rev + 1);
+    assert_eq!(server.runtime.store().entries_for_space(1, false).unwrap().len(), 2);
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn candidate_addresses_and_bundle_reload_follow_ip_changes() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("pc-a");
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = format!("127.0.0.1:{}", dead_listener.local_addr().unwrap().port());
+    drop(dead_listener);
+
+    let good_alias = format!("localhost:{}", server.addr.port());
+    let bundle_path = temp.path().join("bundle.json");
+    let write_bundle = |primary: &str, extras: &[String]| {
+        let text = serde_json::json!({
+            "server_addr": primary,
+            "server_addrs": extras,
+            "space_name": "docs",
+            "device_name": "pc-a",
+            "auth_token": &token,
+            "ca_pem": String::from_utf8(server.ca_pem.clone()).unwrap(),
+        }).to_string();
+        fs::write(&bundle_path, text).unwrap();
+    };
+    write_bundle(&dead_addr, std::slice::from_ref(&good_alias));
+
+    let local_root = temp.path().join("root");
+    fs::create_dir_all(&local_root).unwrap();
+    fs::write(local_root.join("failover.txt"), b"via candidate address").unwrap();
+    let mut engine = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("data"),
+        local_root,
+        server_addr: dead_addr,
+        server_addrs: vec![good_alias.clone()],
+        bundle_path: Some(bundle_path.clone()),
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: token.clone(),
+        space_name: "docs".into(),
+        device_name: "pc-a".into(),
+        poll_interval_ms: 50,
+        transfer_streams: 2,
+        download_limit_kbps: 0,
+        long_poll_ms: 0,
+    }).unwrap();
+    let report = engine.sync_once().await.unwrap();
+    assert_eq!(report.uploaded_files, 1, "{report:?}");
+    assert_eq!(fs::read(server.sync_root.join("failover.txt")).unwrap(), b"via candidate address");
+
+    let direct_addr = server.addr.to_string();
+    write_bundle(&direct_addr, &[]);
+    let preview = engine.preview_migration().await.unwrap();
+    assert_eq!(preview.server_addr, direct_addr, "new session must prefer updated bundle address");
 
     server.stop().await;
 }
