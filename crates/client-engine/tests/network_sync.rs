@@ -747,6 +747,69 @@ async fn local_watcher_interrupts_long_long_poll_for_fast_local_upload() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reading_files_does_not_wake_local_watcher_but_writing_does() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let token = server.issue_token("read-no-wake");
+    let local_root = temp.path().join("read-root");
+    fs::create_dir_all(local_root.join("sub")).unwrap();
+    fs::write(local_root.join("sub/seed.txt"), b"seed content").unwrap();
+    let mut client = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("read-data"),
+        local_root: local_root.clone(),
+        server_addr: server.addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: token,
+        space_name: "docs".into(),
+        device_name: "read-pc".into(),
+        poll_interval_ms: 50,
+        long_poll_ms: 15_000,
+        transfer_streams: 4,
+        download_limit_kbps: 0,
+    }).unwrap();
+
+    let (stop, rx) = watch::channel(false);
+    let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = rounds.clone();
+    let handle = tokio::spawn(async move {
+        client.run_loop_with(rx, move |res| {
+            assert!(res.is_ok(), "round failed: {res:?}");
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }).await.unwrap();
+    });
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(rounds.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    let root_for_reader = local_root.clone();
+    let reader = std::thread::spawn(move || {
+        for _ in 0..15 {
+            let _ = fs::read(root_for_reader.join("sub/seed.txt"));
+            for entry in fs::read_dir(root_for_reader.join("sub")).unwrap() {
+                let _ = fs::read(entry.unwrap().path());
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    });
+    reader.join().unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rounds.load(std::sync::atomic::Ordering::Relaxed), 1, "pure reads must not trigger sync rounds or reconnects");
+
+    fs::write(local_root.join("written.txt"), b"real write wakes long-poll").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fs::read(server.sync_root.join("written.txt")).ok().as_deref() != Some(b"real write wakes long-poll") {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.expect("real write must still wake long-poll and upload");
+
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(5), handle).await.unwrap().unwrap();
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_policy_change_takes_effect_on_running_server_without_restart() {
     let temp = tempdir().unwrap();
     let server = TestServer::start(false).await; // initially protect deletion

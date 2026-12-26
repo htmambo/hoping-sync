@@ -331,6 +331,20 @@ struct DownloadTask {
     source: String,
 }
 
+/// `notify` 默认订阅了 `IN_OPEN`，仅打开或读取文件/目录也会上报事件。
+/// 若把这类事件当成内容变更，扫描目录或重读 bundle 就会唤醒长轮询并丢弃会话，
+/// 形成“重连→扫描→触发监听→再重连”的自激循环。注意 `IN_CLOSE_WRITE` 在 notify 中
+/// 映射为 `Access(Close(Write))`，必须保留，只排除纯读取/打开类访问事件。
+fn is_content_change_kind(kind: &notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode};
+    !matches!(
+        kind,
+        notify::EventKind::Access(
+            AccessKind::Open(_) | AccessKind::Read | AccessKind::Close(AccessMode::Read | AccessMode::Execute)
+        )
+    )
+}
+
 fn idle_long_poll_sync(
     store: &ClientStore,
     cfg: &mut ClientEngineConfig,
@@ -507,6 +521,9 @@ impl ClientEngine {
             let is_relevant = |ev: &notify::Result<notify::Event>| -> bool {
                 match ev {
                     Ok(e) => {
+                        if !is_content_change_kind(&e.kind) {
+                            return false;
+                        }
                         let mut user_paths = false;
                         for p in &e.paths {
                             if p.components().any(|c| matches!(c, std::path::Component::Normal(os) if is_reserved(&os.to_string_lossy()))) {
@@ -3544,6 +3561,29 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     }
     report.last_server_rev = cursor;
     Ok(report)
+}
+
+#[cfg(test)]
+mod watcher_event_tests {
+    use super::is_content_change_kind;
+    use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode};
+    use notify::EventKind;
+
+    #[test]
+    fn read_and_open_events_are_not_content_changes_but_writes_are() {
+        assert!(!is_content_change_kind(&EventKind::Access(AccessKind::Open(AccessMode::Any))));
+        assert!(!is_content_change_kind(&EventKind::Access(AccessKind::Open(AccessMode::Write))));
+        assert!(!is_content_change_kind(&EventKind::Access(AccessKind::Close(AccessMode::Read))));
+        assert!(!is_content_change_kind(&EventKind::Access(AccessKind::Read)));
+
+        assert!(is_content_change_kind(&EventKind::Access(AccessKind::Close(AccessMode::Write))));
+        assert!(is_content_change_kind(&EventKind::Access(AccessKind::Close(AccessMode::Any))));
+        assert!(is_content_change_kind(&EventKind::Modify(ModifyKind::Data(DataChange::Any))));
+        assert!(is_content_change_kind(&EventKind::Modify(ModifyKind::Name(RenameMode::Both))));
+        assert!(is_content_change_kind(&EventKind::Create(CreateKind::File)));
+        assert!(is_content_change_kind(&EventKind::Remove(RemoveKind::File)));
+        assert!(is_content_change_kind(&EventKind::Other));
+    }
 }
 
 #[cfg(test)]
