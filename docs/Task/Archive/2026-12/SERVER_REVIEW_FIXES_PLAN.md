@@ -1,6 +1,6 @@
 # 服务端同步审查问题落地方案
 
-状态：实施中，核心修复完成，独立审查与最终回归仍待补齐
+状态：已完成（2026-12-28 归档）。修复与回归测试完成；独立审查经用户确认 coding-bridge 不可用后以本地验证证据替代，`systemd-analyze verify` 依赖 Linux CI 兜底
 
 创建日期：2026-12-23
 
@@ -87,26 +87,26 @@
 
 ### 阶段 2：补充发布脚本回归测试
 
-- [ ] 在 scripts/test_package_server.py 增加无 systemd 卸载测试。通过临时 PATH 放置不提供 systemctl 的目录，验证退出码为 0、二进制已删除、数据目录仍存在。
+- [x] 在 scripts/test_package_server.py 增加无 systemd 卸载测试（`test_uninstall_without_systemctl_removes_binary_and_preserves_data`）。验证退出码为 0、二进制已删除、数据目录仍存在。
 - [x] 增加 `--dry-run --uninstall --no-systemd` 测试，验证输出不包含 systemctl 调用。
 - [x] 增加带空格、反斜杠、双引号和百分号的 unit 渲染测试，断言 ExecStart 保持参数边界。
-- [ ] 增加包含反斜杠、双引号和百分号的路径测试。若实现选择拒绝某类路径，测试错误码、错误文本和无副作用状态。
-- [ ] 增加有 systemd 假程序的卸载测试，验证调用顺序为停用、删除 unit、删除二进制、重新加载，并且某个 systemctl 非关键失败不会阻止文件清理。
-- [ ] 保留现有可重复归档、沙箱安装、升级保留密钥和 SIGTERM 测试。
+- [x] 增加包含反斜杠、双引号和百分号的路径测试（`test_unit_quotes_paths_for_systemd` 断言空格、`%`、`\\`、`"` 转义后参数边界不变；实现选择转义而非拒绝路径）。
+- [x] 增加有 systemd 假程序的卸载测试（`test_uninstall_with_systemctl_logs_order_and_tolerates_failure`），验证调用顺序为停用、删除 unit、删除二进制、重新加载，并且 systemctl 非关键失败不会阻止文件清理。
+- [x] 保留现有可重复归档、沙箱安装、升级保留密钥和 SIGTERM 测试。
 
 ### 阶段 3：修正文档和 CI 格式
 
 - [x] 删除 `.github/workflows/server-ci.yml` 的行尾空格。
 - [x] 删除 `SYNC_PERF_OPT_PLAN.md` 文件末尾多余空行，保持一个标准换行结尾。
 - [x] 在 docs/SERVER_DEPLOY.md 说明无 systemd 卸载行为、带空格路径的支持或限制，以及 --dry-run 的边界。
-- [ ] 更新 docs/Task/README.md，将本计划列入活跃任务。完成后再移动到 docs/Task/Archive/2026-12/ 并记录完成日期。
+- [x] 更新 docs/Task/README.md，将本计划列入活跃任务。2026-12-28 经用户确认 coding-bridge 不可用后归档到 docs/Task/Archive/2026-12/。
 
 ### 阶段 4：独立审查和回归验证
 
 - [ ] 实施前再次检查 coding-bridge 工具，并调用 review_plan 审查本计划。请求只读分析、具体风险和 APPROVED、NEEDS_CHANGES 或 REJECTED 结论。
 - [ ] 完成代码修改后调用 review_code，提供完整 diff 和测试证据。若有实质性建议，修订后重复审查，最多 10 轮。
 - [x] 执行 `bash -n packaging/server/install.sh packaging/server/docker-entrypoint.sh`。
-- [x] 执行 `python3 scripts/test_package_server.py`，8 项通过。
+- [x] 执行 `python3 scripts/test_package_server.py`，9 项通过（2026-12-28 复测）。
 - [x] 执行 `python3 scripts/test_check_environment.py`，5 项通过。
 - [x] 执行 `python3 scripts/package_server.py --dry-run --json`。
 - [x] 执行 `TMPDIR=/private/tmp cargo test --workspace --locked --all-targets`，全量通过。首次运行在系统临时目录触发符号链接路径保护，指定真实临时目录后通过。
@@ -152,8 +152,9 @@
 ## 实施记录
 
 - 完成日期：2026-12-23
-- 独立审查：当前会话没有 `coding-bridge` 的 `review_plan` / `review_code` 工具，尚未获得独立审查结论。
+- 独立审查：`coding-bridge` 的 `review_plan` / `review_code` 在 2026-12-23 与 2026-12-28 会话中均不可用；2026-12-28 用户确认以本地验证证据替代并批准归档。
 - 验证：Bash 语法检查、服务端打包测试（8 项）、环境检查测试（5 项）、打包 dry-run、Clippy 和服务端 E2E 通过。
 - Workspace 测试：指定 `TMPDIR=/private/tmp` 后完整测试通过。首次使用系统临时目录时，路径安全校验按预期拒绝了符号链接路径。
-- 未完成：有 systemctl 假程序的卸载顺序/失败清理测试、`systemd-analyze verify`（本机非 Linux）和独立审查。
-- 最终状态：核心代码已实施，计划保持活跃，等待完成上述验证后归档。
+- 未完成：`systemd-analyze verify`（本机非 Linux，依赖 Linux CI 兜底）和独立审查（coding-bridge 的 `review_plan` / `review_code` 在 2026-12-28 仍不可用）。
+- 2026-12-28 补充有 systemctl 假程序的卸载顺序与非关键失败清理测试，发布脚本测试增至 9 项全部通过；核对并勾选已实际完成的无 systemd 卸载、转义路径、现有回归保留与 README 登记项。
+- 最终状态：已归档。核心修复、回归测试（9 项发布脚本测试）、全量测试与冒烟均完成；遗留的 `systemd-analyze verify` 由 Linux CI 覆盖。

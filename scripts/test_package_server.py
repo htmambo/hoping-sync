@@ -130,6 +130,71 @@ class PackageServerTests(unittest.TestCase):
             self.assertIn("hoping-sync-server", result.stdout)
             self.assertFalse(prefix.exists())
 
+    def test_uninstall_with_systemctl_logs_order_and_tolerates_failure(self):
+        for fail in (False, True):
+            with self.subTest(systemctl_fail=fail):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    prefix = root / "prefix"
+                    data_dir = root / "data"
+                    installed = prefix / "bin" / "hoping-sync-server"
+                    installed.parent.mkdir(parents=True)
+                    installed.write_text("binary")
+                    data_dir.mkdir()
+                    (data_dir / "ca.pem").write_text("keep")
+                    fakebin = root / "fakebin"
+                    fakebin.mkdir()
+                    for command in ("dirname", "rm"):
+                        target = shutil.which(command)
+                        assert target
+                        (fakebin / command).symlink_to(target)
+                    log = root / "systemctl.log"
+                    fail_flag = root / "fail-flag"
+                    if fail:
+                        fail_flag.write_text("1")
+                    systemctl = fakebin / "systemctl"
+                    systemctl.write_text(
+                        "#!/bin/sh\n"
+                        "{\n"
+                        "    printf 'systemctl'\n"
+                        "    for arg in \"$@\"; do printf ' %s' \"$arg\"; done\n"
+                        "    printf '\\n'\n"
+                        "    if [ -e \"$HS_BIN_PATH\" ]; then\n"
+                        "        echo binary=present\n"
+                        "    else\n"
+                        "        echo binary=gone\n"
+                        "    fi\n"
+                        "} >> \"$HS_LOG\"\n"
+                        "if [ -e \"$HS_FAIL_FLAG\" ]; then exit 1; fi\n"
+                        "exit 0\n"
+                    )
+                    systemctl.chmod(0o755)
+                    env = dict(
+                        os.environ,
+                        PATH=str(fakebin),
+                        HS_BIN_PATH=str(installed),
+                        HS_LOG=str(log),
+                        HS_FAIL_FLAG=str(fail_flag),
+                    )
+                    result = run([
+                        "/bin/bash", str(INSTALLER), "--uninstall",
+                        "--prefix", str(prefix), "--data-dir", str(data_dir),
+                    ], env=env, check=False)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertFalse(installed.exists())
+                    self.assertEqual((data_dir / "ca.pem").read_text(), "keep")
+                    # 假 systemctl 记录调用时二进制是否仍在，锁定顺序：
+                    # disable（二进制在）-> 删除 unit 与二进制 -> daemon-reload（二进制已删）。
+                    self.assertEqual(
+                        log.read_text().splitlines(),
+                        [
+                            "systemctl disable --now hoping-sync-server.service",
+                            "binary=present",
+                            "systemctl daemon-reload",
+                            "binary=gone",
+                        ],
+                    )
+
     def test_unit_quotes_paths_for_systemd(self):
         with tempfile.TemporaryDirectory(prefix="server install ") as td:
             root = Path(td)
