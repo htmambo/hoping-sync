@@ -27,31 +27,40 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub struct FramedStream<S> {
     io: S,
     max_frame: usize,
+    encoded: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> FramedStream<S> {
     pub fn new(io: S) -> Self {
-        Self { io, max_frame: MAX_CONTROL_FRAME }
+        Self::with_max_frame(io, MAX_CONTROL_FRAME)
     }
 
     pub fn with_max_frame(io: S, max_frame: usize) -> Self {
-        Self { io, max_frame }
+        Self { io, max_frame, encoded: Vec::new() }
     }
 
     pub fn into_inner(self) -> S {
         self.io
     }
 
+    fn encode<M: Message>(&mut self, message: &M) -> io::Result<()> {
+        self.encoded.clear();
+        if message.encoded_len() > self.max_frame {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "协议帧超过上限"));
+        }
+        message.encode(&mut self.encoded).map_err(io::Error::other)
+    }
+
     pub async fn send<M: Message>(&mut self, message: &M) -> io::Result<()> {
-        let encoded = message.encode_to_vec();
-        write_frame(&mut self.io, &encoded, self.max_frame).await
+        self.encode(message)?;
+        write_frame(&mut self.io, &self.encoded, self.max_frame).await
     }
 
     /// Like [`send`] but skips the flush. Call [`flush`] once after the last
     /// frame in a burst for efficiency (e.g. UploadChunk streams).
     pub async fn send_no_flush<M: Message>(&mut self, message: &M) -> io::Result<()> {
-        let encoded = message.encode_to_vec();
-        write_frame_no_flush(&mut self.io, &encoded, self.max_frame).await
+        self.encode(message)?;
+        write_frame_no_flush(&mut self.io, &self.encoded, self.max_frame).await
     }
 
     /// Flush the underlying write buffer.

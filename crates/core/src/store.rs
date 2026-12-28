@@ -560,6 +560,8 @@ impl ServerStore {
         let mut seen_op_ids: BTreeSet<&str> = BTreeSet::new();
         let mut seen_input_paths: BTreeSet<&str> = BTreeSet::new();
 
+        let paths: Vec<_> = reserved.iter().cloned().collect();
+        let entries = self.entries_at_many(space_id, &paths)?;
         let mut planned = Vec::with_capacity(ops.len());
         for input in ops {
             validate_relative_path(&input.path)?;
@@ -569,7 +571,7 @@ impl ServerStore {
             if !seen_op_ids.insert(input.op_id.as_str()) || !seen_input_paths.insert(input.path.as_str()) {
                 continue;
             }
-            let current = Self::current_entry(&self.conn, space_id, &input.path)?;
+            let current = entries.get(&input.path);
             let expected_entry_rev = current.as_ref().map(|entry| entry.entry_rev);
             let base = Self::base_state(input)?;
             let server_state = match &current {
@@ -844,39 +846,39 @@ impl ServerStore {
     }
 
     pub fn open_ingest_batch(&mut self, specs: &[IngestSpec]) -> Result<(), String> {
+        self.prepare_ingest_batch(specs).map(|_| ())
+    }
+
+    pub fn prepare_ingest_batch(&mut self, specs: &[IngestSpec]) -> Result<Vec<bool>, String> {
+        let mut fresh = Vec::with_capacity(specs.len());
         if specs.is_empty() {
-            return Ok(());
+            return Ok(fresh);
         }
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let mut insert = tx.prepare(
+            "INSERT INTO ingest_sessions(transfer_id,space_id,target_path,expected_size,expected_hash,mtime_ns,temp_path,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(transfer_id) DO NOTHING"
+        ).map_err(|err| err.to_string())?;
+        let now = now_secs();
         for spec in specs {
-            tx.execute(
-                "INSERT INTO ingest_sessions(transfer_id,space_id,target_path,expected_size,expected_hash,mtime_ns,temp_path,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-                 ON CONFLICT(transfer_id) DO NOTHING",
-                params![
-                    spec.transfer_id,
-                    spec.space_id,
-                    spec.target_path,
-                    to_i64(spec.expected_size)?,
-                    spec.expected_hash.as_slice(),
-                    spec.mtime_ns,
-                    spec.temp_path,
-                    now_secs(),
-                ],
-            )
-            .map_err(|err| err.to_string())?;
-            let (size, hash): (i64, Vec<u8>) = tx
-                .query_row(
-                    "SELECT expected_size, expected_hash FROM ingest_sessions WHERE transfer_id=?1",
-                    params![spec.transfer_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .map_err(|err| err.to_string())?;
-            if from_i64(size)? != spec.expected_size || digest_from_slice(&hash)? != spec.expected_hash {
-                return Err("同一 transfer_id 对应了不同的文件大小或摘要".into());
+            let inserted = insert.execute(params![
+                spec.transfer_id, spec.space_id, spec.target_path, to_i64(spec.expected_size)?,
+                spec.expected_hash.as_slice(), spec.mtime_ns, spec.temp_path, now,
+            ]).map_err(|err| err.to_string())?;
+            if inserted == 1 {
+                fresh.push(true);
+                continue;
             }
+            let info = query_ingest_info(&tx, &spec.transfer_id)?.ok_or("上传会话不存在")?;
+            if info.space_id != spec.space_id || info.target_path != spec.target_path || info.temp_path != spec.temp_path
+                || info.expected_size != spec.expected_size || info.expected_hash != spec.expected_hash {
+                return Err("同一 transfer_id 对应了不同的上传目标或内容".into());
+            }
+            fresh.push(info.received_bytes == 0 && info.state == 0);
         }
-        tx.commit().map_err(|err| err.to_string())
+        drop(insert);
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(fresh)
     }
 
     pub fn record_ingest_range(&mut self, transfer_id: &str, start: u64, end: u64) -> Result<(), String> {
@@ -1353,23 +1355,22 @@ impl ServerStore {
         }
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
         let now = now_secs();
+        let mut insert = tx.prepare("INSERT OR IGNORE INTO file_blocks(content_hash,block_index,size,leaf_hash) VALUES(?1,?2,?3,?4)")
+            .map_err(|err| err.to_string())?;
+        let mut mark = tx.prepare("UPDATE ingest_sessions SET state=1, updated_at=?2 WHERE transfer_id=?1").map_err(|err| err.to_string())?;
+        let mut expected = tx.prepare("SELECT expected_hash FROM ingest_sessions WHERE transfer_id=?1").map_err(|err| err.to_string())?;
         for item in ready {
-            let expected_hash: Option<Vec<u8>> = tx
-                .query_row("SELECT expected_hash FROM ingest_sessions WHERE transfer_id=?1", params![item.transfer_id], |row| row.get(0))
-                .optional()
-                .map_err(|err| err.to_string())?;
+            let expected_hash: Option<Vec<u8>> = expected.query_row(params![item.transfer_id], |row| row.get(0))
+                .optional().map_err(|err| err.to_string())?;
             if let Some(hash) = expected_hash {
-                let mut stmt = tx
-                    .prepare("INSERT OR IGNORE INTO file_blocks(content_hash,block_index,size,leaf_hash) VALUES(?1,?2,?3,?4)")
-                    .map_err(|err| err.to_string())?;
                 for (idx, h) in item.leaves.iter().enumerate() {
-                    stmt.execute(params![hash.as_slice(), to_i64(idx as u64)?, to_i64(item.size)?, h.as_slice()])
+                    insert.execute(params![hash.as_slice(), to_i64(idx as u64)?, to_i64(item.size)?, h.as_slice()])
                         .map_err(|err| err.to_string())?;
                 }
             }
-            tx.execute("UPDATE ingest_sessions SET state=1, updated_at=?2 WHERE transfer_id=?1", params![item.transfer_id, now])
-                .map_err(|err| err.to_string())?;
+            mark.execute(params![item.transfer_id, now]).map_err(|err| err.to_string())?;
         }
+        drop((insert, mark, expected));
         tx.commit().map_err(|err| err.to_string())
     }
 

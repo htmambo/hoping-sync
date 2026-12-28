@@ -285,6 +285,28 @@ pub struct PreparedItem {
 pub struct PreparedUploads {
     #[prost(message, repeated, tag = "1")]
     pub items: Vec<PreparedItem>,
+    #[prost(uint64, tag = "2")]
+    pub upload_id: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct JoinUpload {
+    #[prost(uint64, tag = "1")]
+    pub upload_id: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DownloadBlocks {
+    #[prost(bytes = "vec", tag = "1")]
+    pub leaves: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SmallPackDownload {
+    #[prost(bytes = "vec", tag = "1")]
+    pub payload: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub compressed: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -466,11 +488,17 @@ pub enum ClientPayload {
     /// Only sent when both peers advertise `CAP_ZSTD_SMALL`.
     #[prost(message, tag = "8")]
     SmallPackUpload(SmallPackUpload),
+    #[prost(message, tag = "9")]
+    JoinUpload(JoinUpload),
+    #[prost(message, tag = "10")]
+    DownloadPack(DownloadFilesRequest),
+    #[prost(message, tag = "11")]
+    GetBlocks(DownloadItem),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct ClientEnvelope {
-    #[prost(oneof = "ClientPayload", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+    #[prost(oneof = "ClientPayload", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub payload: Option<ClientPayload>,
 }
 
@@ -494,11 +522,15 @@ pub enum ServerPayload {
     DownloadFileEnd(DownloadFileEnd),
     #[prost(message, tag = "9")]
     Error(ErrorReply),
+    #[prost(message, tag = "10")]
+    DownloadPack(SmallPackDownload),
+    #[prost(message, tag = "11")]
+    Blocks(DownloadBlocks),
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct ServerEnvelope {
-    #[prost(oneof = "ServerPayload", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
+    #[prost(oneof = "ServerPayload", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub payload: Option<ServerPayload>,
 }
 

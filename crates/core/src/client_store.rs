@@ -217,8 +217,7 @@ impl ClientStore {
         let source_wins = match target_state {
             None => true,
             Some((target_rev, target_initialized, _)) => {
-                (source_initialized != 0 && target_initialized == 0)
-                    || (source_initialized != 0 && target_initialized != 0 && source_rev > target_rev)
+                source_initialized != 0 && (target_initialized == 0 || source_rev > target_rev)
             }
         };
         if source_wins {
@@ -390,27 +389,13 @@ impl ClientStore {
     }
 
     pub fn replace_local_cache(&mut self, space_id: &str, records: &[LocalEntryRecord]) -> Result<(), String> {
-        type LocalCacheSig = (i64, i64, String, Option<Vec<u8>>);
+        let cached = self.all_local_entries(space_id)?;
+        self.update_local_cache(space_id, &cached, records)
+    }
+
+    pub fn update_local_cache(&mut self, space_id: &str, cached: &[LocalEntryRecord], records: &[LocalEntryRecord]) -> Result<(), String> {
+        let mut existing: std::collections::HashMap<_, _> = cached.iter().map(|rec| (rec.path.as_str(), rec)).collect();
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
-        let mut existing: std::collections::HashMap<String, LocalCacheSig> = std::collections::HashMap::new();
-        {
-            let mut stmt = tx
-                .prepare("SELECT path,size,mtime_ns,stamp,content_hash FROM local_entries WHERE space_id=?1")
-                .map_err(|err| err.to_string())?;
-            let rows = stmt
-                .query_map(params![space_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<Vec<u8>>>(4)?),
-                    ))
-                })
-                .map_err(|err| err.to_string())?;
-            for row in rows {
-                let (path, sig) = row.map_err(|err| err.to_string())?;
-                existing.insert(path, sig);
-            }
-        }
-        let mut seen = std::collections::HashSet::with_capacity(records.len());
         {
             let mut upsert = tx
                 .prepare(
@@ -420,27 +405,18 @@ impl ClientStore {
                 )
                 .map_err(|err| err.to_string())?;
             for rec in records {
-                seen.insert(rec.path.as_str());
-                let hash_blob = blob_opt(rec.content_hash);
-                let unchanged = existing
-                    .get(&rec.path)
-                    .is_some_and(|(size, mtime_ns, stamp, old_hash)| {
-                        *size == rec.size && *mtime_ns == rec.mtime_ns && *stamp == rec.stamp && *old_hash == hash_blob
-                    });
-                if unchanged {
+                if existing.remove(rec.path.as_str()) == Some(rec) {
                     continue;
                 }
                 upsert
-                    .execute(params![space_id, rec.path, rec.kind, rec.size, rec.mtime_ns, rec.stamp, hash_blob, rec.dirty])
+                    .execute(params![space_id, rec.path, rec.kind, rec.size, rec.mtime_ns, rec.stamp, blob_opt(rec.content_hash), rec.dirty])
                     .map_err(|err| err.to_string())?;
             }
         }
         {
             let mut del = tx.prepare("DELETE FROM local_entries WHERE space_id=?1 AND path=?2").map_err(|err| err.to_string())?;
             for old_path in existing.keys() {
-                if !seen.contains(old_path.as_str()) {
-                    del.execute(params![space_id, old_path]).map_err(|err| err.to_string())?;
-                }
+                del.execute(params![space_id, old_path]).map_err(|err| err.to_string())?;
             }
         }
         tx.commit().map_err(|err| err.to_string())
@@ -528,6 +504,9 @@ impl ClientStore {
                 if let Some(json) = existing {
                     if let Ok(prev) = serde_json::from_str::<LocalOutboxOp>(&json) {
                         if prev.same_intent(op) {
+                            if prev.mtime_ns == op.mtime_ns {
+                                continue;
+                            }
                             chosen.op_id = prev.op_id;
                             keep = true;
                         }
@@ -623,6 +602,9 @@ mod tests {
         let op1 = LocalOutboxOp { op_id: "template1".into(), space_id: "s".into(), path: "a.txt".into(), kind: "put".into(), size: 3, mtime_ns: 5, hash_hex: "aa".into(), base_kind: 0, base_size: 0, base_hash_hex: String::new(), transfer_id: "t1".into() };
         store.enqueue_outbox(&op1).unwrap();
         let assigned1 = store.outbox_batch_for_space("s", 10).unwrap()[0].op_id.clone();
+        let changes = store.conn.total_changes();
+        store.enqueue_outbox(&op1).unwrap();
+        assert_eq!(store.conn.total_changes(), changes);
 
         // Same intent re-enqueued by periodic scan keeps the SAME op_id for idempotent server retries.
         let mut retry = op1.clone();
@@ -631,6 +613,7 @@ mod tests {
         let kept = store.outbox_batch_for_space("s", 10).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].op_id, assigned1);
+        assert_eq!(kept[0].mtime_ns, 99);
 
         // Changed content is a NEW intent and supersedes old op_id; stale ack of old op_id does not delete it.
         let mut op2 = op1.clone();

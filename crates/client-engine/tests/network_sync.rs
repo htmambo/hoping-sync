@@ -1526,6 +1526,48 @@ async fn progress_callback_reports_pack_verify_and_download_phases() {
 }
 
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn negotiated_transfers_reuse_downloads_and_finish_shared_uploads_once() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start_with_caps(temp.path(), true, hoping_sync_proto::SYNC_CAPABILITIES).await;
+    let mut sender = make_client(&temp, "sender", &server, &server.issue_token("sender"));
+    let mut receiver = make_client(&temp, "receiver", &server, &server.issue_token("receiver"));
+    let source = temp.path().join("sender-root");
+    let target = temp.path().join("receiver-root");
+    for index in 0..96 {
+        let content = format!("example.test document {index} ").repeat(1024);
+        fs::write(source.join(format!("file-{index}.txt")), content).unwrap();
+    }
+    fs::write(source.join("empty"), []).unwrap();
+    assert_eq!(sender.sync_once().await.unwrap().uploaded_files, 97);
+    let packed = receiver.sync_once().await.unwrap();
+    assert_eq!(packed.downloaded_files, 97);
+    assert!(packed.bytes_downloaded < 128 * 1024);
+    assert_eq!(tree_files(&source), tree_files(&target));
+
+    let leaf = LEAF_SIZE as usize;
+    let mut content = vec![17; 65 * leaf + 19];
+    fs::write(source.join("large.bin"), &content).unwrap();
+    let upload = sender.sync_once().await.unwrap();
+    assert_eq!(upload.uploaded_files, 1);
+    assert_eq!(upload.bytes_uploaded, content.len() as u64);
+    assert_eq!(receiver.sync_once().await.unwrap().bytes_downloaded, content.len() as u64);
+    content[7 * leaf..8 * leaf].fill(3);
+    fs::write(source.join("large.bin"), &content).unwrap();
+    assert_eq!(sender.sync_once().await.unwrap().bytes_uploaded, LEAF_SIZE);
+    let delta = receiver.sync_once().await.unwrap();
+    assert_eq!(delta.bytes_downloaded, LEAF_SIZE);
+    assert_eq!(fs::read(target.join("large.bin")).unwrap(), content);
+    fs::copy(source.join("large.bin"), source.join("copy.bin")).unwrap();
+    assert_eq!(sender.sync_once().await.unwrap().bytes_uploaded, 0);
+    let local = receiver.sync_once().await.unwrap();
+    assert_eq!((local.downloaded_files, local.bytes_downloaded), (1, 0));
+    fs::write(target.join("large.bin"), b"different").unwrap();
+    assert_eq!(fs::read(target.join("copy.bin")).unwrap(), content);
+    assert_eq!(sender.store().outbox_count().unwrap(), 0);
+    server.stop().await;
+}
+
 struct SmallCutProxy {
     addr: std::net::SocketAddr,
     cuts_done: Arc<std::sync::atomic::AtomicUsize>,

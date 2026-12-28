@@ -24,6 +24,13 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use walkdir::WalkDir;
 
+mod changes;
+mod pool;
+mod small;
+mod reuse;
+use pool::HelperPool;
+use changes::{Changes, LiveIndex};
+
 type TlsFramed = FramedStream<tokio_rustls::TlsStream<TcpStream>>;
 const LOCAL_STAGE_DIR: &str = ".hoping-sync-stage";
 const LOCAL_TRASH_DIR: &str = ".hoping-sync-trash";
@@ -288,6 +295,8 @@ fn report_stage(cb: &Option<ProgressCallback>, stage: &str, detail: &str) {
 }
 
 struct Session {
+    polled: Option<(i64, ClientBatchResult)>,
+    more: bool,
     framed: TlsFramed,
     space_key: String,
     server_client_id: String,
@@ -295,7 +304,7 @@ struct Session {
     filter_json: String,
     need_snapshot: bool,
     /// Capability bits advertised by the server in `Welcome`.
-    server_caps: u64,
+    pool: HelperPool,
 }
 
 pub struct ClientEngine {
@@ -307,6 +316,8 @@ pub struct ClientEngine {
     failed_cooldown: HashMap<String, (String, Instant)>,
     leaves_cache: HashMap<String, Vec<Digest>>,
     self_writes: Arc<std::sync::Mutex<HashSet<String>>>,
+    changes: Arc<Mutex<Changes>>,
+    index: Option<LiveIndex>,
     local_notify: Option<Arc<tokio::sync::Notify>>,
     local_stop: Option<Arc<AtomicBool>>,
     progress_cb: Option<ProgressCallback>,
@@ -378,21 +389,23 @@ fn idle_long_poll_sync(
     // Keep the TLS session alive whenever the server actually replied (long-poll
     // batch result or timeout reply) — only cancel/drop when local wakeup aborted
     // our read or socket timed out/closed (avoiding half-consumed TLS frames).
-    let keep_session = rt.block_on(async move {
+    let response = rt.block_on(async move {
         tokio::time::timeout(Duration::from_millis(u64::from(wait_ms) + 5_000), async {
             tokio::select! {
-                r = recv_fut => matches!(r, Ok(Some(_))),
+                r = recv_fut => r.ok().flatten().and_then(|envelope| envelope.payload),
                 _ = async {
                     match wakeup {
                         Some(w) => w.notified().await,
                         None => std::future::pending::<()>().await,
                     }
-                } => false,
-                _ = shutdown_rx.changed() => false,
+                } => None,
+                _ = shutdown_rx.changed() => None,
             }
-        }).await.unwrap_or(false)
+        }).await.unwrap_or(None)
     });
-    if !keep_session {
+    if let Some(ServerPayload::ClientBatchResult(result)) = response {
+        session.polled = Some((cursor, result));
+    } else {
         *session_slot = None;
     }
 }
@@ -478,6 +491,7 @@ impl ClientEngine {
         Ok(Self {
             config, store, root, local_identity, session: None, failed_cooldown: HashMap::new(),
             leaves_cache: HashMap::new(), self_writes: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            changes: Arc::default(), index: None,
             local_notify: None, local_stop: None, progress_cb: None,
         })
     }
@@ -495,7 +509,7 @@ impl ClientEngine {
     }
 
     pub fn sync_once_sync(&mut self) -> Result<SyncReport, String> {
-        self.sync_once_inner()
+        self.sync_once_inner(false)
     }
 
     fn ensure_local_watcher(&mut self) {
@@ -507,6 +521,7 @@ impl ClientEngine {
         let (tx, rx) = std::sync::mpsc::sync_channel::<notify::Result<notify::Event>>(4096);
         let root = self.root.clone();
         let self_writes = self.self_writes.clone();
+        let changes = self.changes.clone();
         let signal = notify.clone();
         let stop_thread = stop.clone();
         std::thread::spawn(move || {
@@ -517,10 +532,18 @@ impl ClientEngine {
             if watcher.watch(&root, notify::RecursiveMode::Recursive).is_err() {
                 return;
             }
-            // Returns true when the event carries at least one non-self-write path.
+            {
+                let mut state = changes.lock().unwrap_or_else(|err| err.into_inner());
+                state.ready = true;
+                state.rescan = true;
+            }
             let is_relevant = |ev: &notify::Result<notify::Event>| -> bool {
                 match ev {
                     Ok(e) => {
+                        if e.need_rescan() || e.paths.is_empty() {
+                            changes.lock().unwrap_or_else(|err| err.into_inner()).rescan = true;
+                            return true;
+                        }
                         if !is_content_change_kind(&e.kind) {
                             return false;
                         }
@@ -530,6 +553,7 @@ impl ClientEngine {
                                 continue;
                             }
                             let rel = p.strip_prefix(&root).ok().map(|r| r.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
+                            changes.lock().unwrap_or_else(|err| err.into_inner()).record(rel.as_deref());
                             let mut guard = self_writes.lock().unwrap_or_else(|e2| e2.into_inner());
                             if guard.len() > 8192 {
                                 guard.clear();
@@ -543,7 +567,10 @@ impl ClientEngine {
                         }
                         user_paths
                     }
-                    Err(_) => true,
+                    Err(_) => {
+                        changes.lock().unwrap_or_else(|err| err.into_inner()).rescan = true;
+                        true
+                    }
                 }
             };
             let mut pending = false;
@@ -572,7 +599,10 @@ impl ClientEngine {
                             signal.notify_one();
                         }
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        changes.lock().unwrap_or_else(|err| err.into_inner()).ready = false;
+                        return;
+                    }
                 }
             }
         });
@@ -580,7 +610,7 @@ impl ClientEngine {
         self.local_stop = Some(stop);
     }
 
-    fn sync_once_inner(&mut self) -> Result<SyncReport, String> {
+    fn sync_once_inner(&mut self, continuous: bool) -> Result<SyncReport, String> {
         let rt = Handle::current();
         if self.session.is_none() {
             report_stage(&self.progress_cb, "正在连接服务端", &self.config.server_addr);
@@ -593,8 +623,20 @@ impl ClientEngine {
             }
         }
         let result = {
+            let continuing = self.session.as_ref().is_some_and(|session| session.more);
             let session = self.session.as_mut().unwrap();
             run_round(session, RoundContext {
+                index: &mut self.index,
+                changed: if continuous {
+                    let mut changes = self.changes.lock().unwrap_or_else(|err| err.into_inner());
+                    if continuing && !changes.rescan {
+                        Some(std::mem::take(&mut changes.paths))
+                    } else {
+                        changes.take()
+                    }
+                } else {
+                    None
+                },
                 store: &mut self.store,
                 root: &self.root,
                 cfg: &self.config,
@@ -605,6 +647,9 @@ impl ClientEngine {
                 progress: &self.progress_cb,
             })
         };
+        if result.is_err() || !continuous {
+            self.index = None;
+        }
         if result.is_err() {
             self.session = None;
         }
@@ -625,7 +670,7 @@ impl ClientEngine {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            let result = tokio::task::block_in_place(|| self.sync_once_sync());
+            let result = tokio::task::block_in_place(|| self.sync_once_inner(true));
             on_round(&result);
             match result {
                 Ok(_) => backoff_ms = 500,
@@ -644,6 +689,9 @@ impl ClientEngine {
             }
             if *shutdown.borrow() {
                 return Ok(());
+            }
+            if self.session.as_ref().is_some_and(|session| session.more) {
+                continue;
             }
             let wait_ms = self.config.long_poll_ms.min(25_000) as u32;
             if wait_ms > 0 {
@@ -680,7 +728,7 @@ impl ClientEngine {
             #[cfg(not(unix))]
             { 0 }
         };
-        let (local_map, _, _skipped) = scan_local(&self.root, &rules, &cached, root_dev)?;
+        let (local_map, _, _skipped) = scan_local(&self.root, &rules, &cached, root_dev, std::slice::from_ref(&self.root))?;
         let state = self.store.space_state(&session.space_key)?;
         let known_fv = state.map_or(session.filter_version as i64, |s| s.filter_version) as u32;
         let (_, _, _, entries) = fetch_snapshot(&mut session.framed, known_fv, &rt)?;
@@ -703,7 +751,7 @@ impl ClientEngine {
         };
         let mut all_paths: Vec<String> = local_map.keys().cloned().collect();
         for key in server_map.keys() {
-            if !all_paths.contains(key) {
+            if !local_map.contains_key(key) {
                 all_paths.push(key.clone());
             }
         }
@@ -859,12 +907,13 @@ fn scan_local(
     rules: &CompiledFilters,
     cached: &[LocalEntryRecord],
     root_dev: u64,
+    starts: &[PathBuf],
 ) -> Result<ScanResult, String> {
     let cache_map: HashMap<&str, &LocalEntryRecord> = cached.iter().map(|r| (r.path.as_str(), r)).collect();
     let mut map = HashMap::new();
     let mut records = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
-    for entry in WalkDir::new(root)
+    for entry in starts.iter().flat_map(|start| WalkDir::new(start)
         .follow_root_links(false)
         .into_iter()
         .filter_entry(|e| {
@@ -873,7 +922,7 @@ fn scan_local(
             }
             let name = e.file_name().to_string_lossy();
             !rules.excludes(&name, e.file_type().is_dir())
-        })
+        }))
     {
         let entry = entry.map_err(|err| err.to_string())?;
         if entry.path() == root {
@@ -1098,7 +1147,7 @@ fn open_stream_hello_at(cfg: &ClientEngineConfig, addr: &str, client_id: String,
         space_name: cfg.space_name.clone(),
         last_server_rev: 0,
         filter_version: 0,
-        capabilities: CAP_ZSTD_SMALL | CAP_RANGE_DOWNLOAD,
+        capabilities: SYNC_CAPABILITIES,
         auth_token: cfg.auth_token.clone(),
     };
     rt.block_on(async {
@@ -1172,14 +1221,17 @@ fn connect_session(store: &ClientStore, cfg: &mut ClientEngineConfig, local_iden
             store.update_space_root_identity(&space_key, local_identity)?;
         }
     }
+    let pool = HelperPool::new(&w);
     let server_client_id = if w.client_id.is_empty() { cid } else { w.client_id };
     Ok(Session {
+        polled: None,
+        more: false,
         framed,
         space_key,
         server_client_id,
         filter_version: w.filter_version,
+        pool,
         filter_json: w.filter_json,
-        server_caps: w.capabilities,
         need_snapshot: false,
     })
 }
@@ -1211,40 +1263,12 @@ fn send_req(framed: &mut TlsFramed, payload: ClientPayload, rt: &Handle) -> Resu
         .map_err(|err| err.to_string())
 }
 
-/// Like [`send_req`] but skips the flush. Use for UploadChunk bursts; call
-/// `rt.block_on(framed.flush())` explicitly after the last chunk in a group.
-fn send_chunk_no_flush(framed: &mut TlsFramed, payload: ClientPayload, rt: &Handle) -> Result<(), String> {
-    rt.block_on(with_io_timeout(framed.send_no_flush(&ClientEnvelope { payload: Some(payload) })))?
-        .map_err(|err| err.to_string())
-}
-
-/// Sends `PrepareUploads` in sub-batches bounded below `MAX_STREAM_FRAME` (4 MiB)
-/// so large `block_hashes` manifests on 1 GiB+ files never exceed the frame cap.
-fn send_prepare_batched(framed: &mut TlsFramed, items: &[PrepareItem], rt: &Handle) -> Result<Vec<PreparedItem>, String> {
-    let mut out = Vec::with_capacity(items.len());
-    let mut cur = Vec::new();
-    let mut cur_size = 64usize;
-    for item in items {
-        let sz = item.encoded_len() + 8;
-        if !cur.is_empty() && cur_size + sz > PREP_FRAME_BUDGET {
-            send_req(framed, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: std::mem::take(&mut cur) }), rt)?;
-            match recv_res(framed, rt)? {
-                ServerPayload::PreparedUploads(p) => out.extend(p.items),
-                _ => return Err("服务端准备上传响应类型错误".into()),
-            }
-            cur_size = 64;
-        }
-        cur_size += sz;
-        cur.push(item.clone());
+fn send_prepare(framed: &mut TlsFramed, items: Vec<PrepareItem>, rt: &Handle) -> Result<PreparedUploads, String> {
+    send_req(framed, ClientPayload::PrepareUploads(PrepareUploadsRequest { items }), rt)?;
+    match recv_res(framed, rt)? {
+        ServerPayload::PreparedUploads(prepared) => Ok(prepared),
+        _ => Err("服务端准备上传响应类型错误".into()),
     }
-    if !cur.is_empty() {
-        send_req(framed, ClientPayload::PrepareUploads(PrepareUploadsRequest { items: cur }), rt)?;
-        match recv_res(framed, rt)? {
-            ServerPayload::PreparedUploads(p) => out.extend(p.items),
-            _ => return Err("服务端准备上传响应类型错误".into()),
-        }
-    }
-    Ok(out)
 }
 
 fn recv_res(framed: &mut TlsFramed, rt: &Handle) -> Result<ServerPayload, String> {
@@ -1424,7 +1448,7 @@ struct UploadWork {
     size: u64,
     mtime_ns: i64,
     content_hash: Vec<u8>,
-    block_hashes: Vec<u8>,
+    progress_credit: Option<u64>,
     missing_ranges: Vec<u64>,
 }
 
@@ -1464,30 +1488,20 @@ type UploadSummary = (HashSet<String>, HashMap<String, String>, u64);
 #[derive(Clone)]
 struct UploadContext<'a> {
     rt: &'a Handle,
-    server_caps: u64,
+    pool: &'a HelperPool,
+    upload_id: u64,
     progress: Option<WorkProgress>,
 }
 
-impl<'a> UploadContext<'a> {
-    fn for_work(rt: &'a Handle, server_caps: u64, cb: &Option<ProgressCallback>, work: &[UploadWork]) -> Self {
-        let total_bytes = work.iter().map(|w| w.size).sum();
-        Self {
-            rt,
-            server_caps,
-            progress: WorkProgress::new(cb, work.len() as u64, total_bytes, "正在上传文件"),
-        }
-    }
-}
-
-fn upload_group(
+fn send_upload_data(
     framed: &mut TlsFramed,
     root: &Path,
     items: &[UploadWork],
     ctx: &UploadContext<'_>,
     skipped_paths: &mut Vec<String>,
-) -> Result<GroupUploadResult, String> {
+) -> Result<u64, String> {
     let rt = ctx.rt;
-    let server_caps = ctx.server_caps;
+    let server_caps = ctx.pool.caps;
     let progress = ctx.progress.clone();
     // Small-file packing is negotiated per connection: whole-file transfers up to
     // SMALL_PACK_MAX_FILE are buffered and sent as compressed packs, everything
@@ -1497,10 +1511,6 @@ fn upload_group(
         w.missing_ranges.len() == 2 && w.missing_ranges[0] == 0 && w.missing_ranges[1] == w.size
             && w.size > 0 && w.size <= SMALL_PACK_MAX_FILE
     };
-    // Every item is closed by FinishUploads, including empty files (no ranges
-    // to send) and items the server already filled: the server creates and
-    // commits their staging file from the id alone.
-    let finish_ids: Vec<String> = items.iter().map(|w| w.transfer_id.clone()).collect();
     let mut bytes_uploaded = 0u64;
     let mut pack = SmallPackBuilder::default();
     let mut pack_items = 0u64;
@@ -1544,21 +1554,22 @@ fn upload_group(
             skipped_paths.push(w.path.clone());
             continue;
         }
-        let mut reusable = vec![0u8; WIRE_CHUNK_SIZE as usize];
-        let mut transmitted_this_file = 0u64;
+        let mut reusable = Vec::with_capacity(WIRE_CHUNK_SIZE as usize);
         for pair in w.missing_ranges.as_chunks::<2>().0.iter() {
             let (start, end) = (pair[0], pair[1]);
             let mut offset = start;
+            file.seek(SeekFrom::Start(start)).map_err(|err| err.to_string())?;
             while offset < end {
                 let len = ((end - offset) as usize).min(WIRE_CHUNK_SIZE as usize);
-                let data = &mut reusable[..len];
-                file.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
-                file.read_exact(data).map_err(|err| err.to_string())?;
-                send_chunk_no_flush(framed, ClientPayload::UploadChunk(UploadChunk {
-                    transfer_id: w.transfer_id.clone(), offset, data: data.to_vec(),
-                }), rt)?;
+                reusable.resize(len, 0);
+                file.read_exact(&mut reusable).map_err(|err| err.to_string())?;
+                let frame = ClientEnvelope { payload: Some(ClientPayload::UploadChunk(UploadChunk {
+                    transfer_id: w.transfer_id.clone(), offset, data: reusable,
+                })) };
+                rt.block_on(with_io_timeout(framed.send_no_flush(&frame)))?.map_err(|err| err.to_string())?;
+                let Some(ClientPayload::UploadChunk(chunk)) = frame.payload else { unreachable!() };
+                reusable = chunk.data;
                 bytes_uploaded += len as u64;
-                transmitted_this_file += len as u64;
                 if let Some(p) = &progress {
                     p.bump_bytes("正在上传文件", len as u64);
                 }
@@ -1569,8 +1580,8 @@ fn upload_group(
         if after.len() != w.size || system_time_to_nanos(after.modified().map_err(|err| err.to_string())?) != w.mtime_ns {
             return Err(format!("文件在上传读取期间发生变化：{}", w.path));
         }
-        if let Some(p) = &progress {
-            p.bump("正在上传文件", 1, w.size.saturating_sub(transmitted_this_file));
+        if let (Some(meter), Some(credit)) = (&progress, w.progress_credit) {
+            meter.bump("正在上传文件", 1, credit);
         }
     }
     if !pack.pending.is_empty() {
@@ -1582,12 +1593,19 @@ fn upload_group(
     // Flush all buffered frames before signalling completion. Pack frames are data
     // frames like `UploadChunk`, so their ids join this single `FinishUploads`.
     rt.block_on(with_io_timeout(framed.flush()))?.map_err(|err| err.to_string())?;
+    Ok(bytes_uploaded)
+}
+
+fn finish_uploads(framed: &mut TlsFramed, items: &[UploadWork], ctx: &UploadContext<'_>, bytes_uploaded: u64) -> Result<GroupUploadResult, String> {
+    let finish_ids = items.iter().map(|item| item.transfer_id.clone()).collect();
+    let progress = &ctx.progress;
+    let rt = ctx.rt;
     send_req(framed, ClientPayload::FinishUploads(FinishUploadsRequest { transfer_ids: finish_ids }), rt)?;
-    if let Some(p) = &progress {
+    if let Some(p) = progress {
         p.notify("服务端正在核验上传批次", &format!("本组 {} 个文件", items.len()));
     }
     let fin = recv_uploads_finished(framed, rt)?;
-    if let Some(p) = &progress {
+    if let Some(p) = progress {
         p.notify("上传批次核验完成", "");
     }
     let mut ok = Vec::new();
@@ -1680,101 +1698,116 @@ fn send_small_pack(
     Ok(sent)
 }
 
-/// What a parallel upload helper thread returns: the transfer ids it owns, the
-/// upload outcome, and the paths whose files were skipped as stale.
-type UploadHelperOut = (Vec<String>, (Result<GroupUploadResult, String>, Vec<String>));
+fn upload_parts(work: &[UploadWork]) -> Vec<UploadWork> {
+    let mut parts = Vec::new();
+    for item in work {
+        if item.pending_bytes() <= DL_RANGE_SIZE {
+            parts.push(item.clone());
+            continue;
+        }
+        let mut credit = item.progress_credit;
+        for pair in item.missing_ranges.chunks_exact(2) {
+            let mut start = pair[0];
+            while start < pair[1] {
+                let end = start.saturating_add(DL_RANGE_SIZE).min(pair[1]);
+                let mut part = item.clone();
+                part.progress_credit = credit.take();
+                part.missing_ranges = vec![start, end];
+                parts.push(part);
+                start = end;
+            }
+        }
+    }
+    parts
+}
+
+fn upload_helper(
+    cfg: &ClientEngineConfig, root: &Path, group: &[UploadWork], ctx: &UploadContext<'_>, skipped: &mut Vec<String>,
+) -> Result<GroupUploadResult, String> {
+    let mut stream = ctx.pool.take(cfg, ctx.rt)?;
+    if ctx.upload_id != 0 {
+        send_req(&mut stream, ClientPayload::JoinUpload(JoinUpload { upload_id: ctx.upload_id }), ctx.rt)?;
+        let bytes = send_upload_data(&mut stream, root, group, ctx, skipped)?;
+        send_req(&mut stream, ClientPayload::FinishUploads(FinishUploadsRequest::default()), ctx.rt)?;
+        if !recv_uploads_finished(&mut stream, ctx.rt)?.results.is_empty() {
+            return Err("辅助流返回意外的收尾结果".into());
+        }
+        ctx.pool.put(stream);
+        return Ok((Vec::new(), Vec::new(), bytes));
+    }
+    let request = group.iter().map(|item| PrepareItem {
+        transfer_id: item.transfer_id.clone(), path: item.path.clone(), size: item.size,
+        mtime_ns: item.mtime_ns, content_hash: item.content_hash.clone(), block_hashes: Vec::new(),
+    }).collect();
+    let prepared = send_prepare(&mut stream, request, ctx.rt)?;
+    let mut active = Vec::new();
+    let mut converged = Vec::new();
+    let by_id: HashMap<_, _> = group.iter().map(|item| (item.transfer_id.as_str(), item)).collect();
+    for item in prepared.items {
+        if item.skip_upload {
+            converged.push(item.transfer_id);
+        } else {
+            let mut task = (*by_id.get(item.transfer_id.as_str()).ok_or("未知上传标识")?).clone();
+            task.missing_ranges = item.missing_ranges;
+            active.push(task);
+        }
+    }
+    let bytes = send_upload_data(&mut stream, root, &active, ctx, skipped)?;
+    let (mut done, failed, bytes) = finish_uploads(&mut stream, &active, ctx, bytes)?;
+    done.extend(converged);
+    Ok((done, failed, bytes))
+}
 
 fn upload_multi(
     session_framed: &mut TlsFramed,
     cfg: &ClientEngineConfig,
     root: &Path,
     work: Vec<UploadWork>,
-    uopts: &UploadContext<'_>,
+    ctx: &UploadContext<'_>,
     skipped_paths: &mut Vec<String>,
 ) -> Result<UploadSummary, String> {
-    if work.is_empty() {
-        return Ok((HashSet::new(), HashMap::new(), 0));
-    }
-    let rt = uopts.rt;
-    let group_ctx = uopts.clone();
-    let mut ok_set: HashSet<String> = HashSet::new();
-    let mut fail_map: HashMap<String, String> = HashMap::new();
-    let mut total_bytes = 0u64;
-    let weights: Vec<u64> = work.iter().map(|w| w.pending_bytes().saturating_add(UPLOAD_FIXED_COST_BYTES)).collect();
-    let groups = lpt_partition(&work, &weights, cfg.transfer_streams.clamp(1, 8));
-    if groups.len() <= 1 {
-        let (ok, failed, bytes) = upload_group(session_framed, root, &work, &group_ctx, skipped_paths)?;
-        ok_set.extend(ok);
-        fail_map.extend(failed);
-        return Ok((ok_set, fail_map, bytes));
-    }
-
-    let (first_group, rest_groups) = groups.split_first().unwrap();
-
+    let streams = cfg.transfer_streams.clamp(1, 8);
+    let parts = if ctx.upload_id != 0 && streams > 1 { upload_parts(&work) } else { work.clone() };
+    let weights: Vec<_> = parts.iter().map(|item| item.pending_bytes().saturating_add(UPLOAD_FIXED_COST_BYTES)).collect();
+    let groups = lpt_partition(&parts, &weights, streams);
+    let main = groups.first().map_or(&[][..], Vec::as_slice);
+    let mut done = HashSet::new();
+    let mut failed = HashMap::new();
+    let mut bytes = 0;
     std::thread::scope(|scope| -> Result<(), String> {
-        let mut handles: Vec<std::thread::ScopedJoinHandle<'_, UploadHelperOut>> = Vec::new();
-        for g in rest_groups {
-            let group_ctx = group_ctx.clone();
+        let mut handles = Vec::new();
+        for group in groups.iter().skip(1) {
             handles.push(scope.spawn(move || {
-                let tids: Vec<String> = g.iter().map(|w| w.transfer_id.clone()).collect();
-                let mut helper_skipped: Vec<String> = Vec::new();
-                let outcome: Result<GroupUploadResult, String> = (|| {
-                    let mut helper = open_stream_hello(cfg, format!("multi-{}", std::process::id()), rt)?.0;
-                    let prep_req: Vec<PrepareItem> = g.iter().map(|w| PrepareItem {
-                        transfer_id: w.transfer_id.clone(), path: w.path.clone(), size: w.size,
-                        mtime_ns: w.mtime_ns, content_hash: w.content_hash.clone(), block_hashes: w.block_hashes.clone(),
-                    }).collect();
-                    let prep_items = send_prepare_batched(&mut helper, &prep_req, rt)?;
-                    let mut helper_work = Vec::new();
-                    for item in prep_items {
-                        if item.skip_upload {
-                            continue;
-                        }
-                        if let Some(w) = g.iter().find(|w| w.transfer_id == item.transfer_id) {
-                            let mut w2 = w.clone();
-                            w2.missing_ranges = item.missing_ranges;
-                            helper_work.push(w2);
-                        }
-                    }
-                    upload_group(&mut helper, root, &helper_work, &group_ctx, &mut helper_skipped)
-                })();
-                (tids, (outcome, helper_skipped))
+                let mut skipped = Vec::new();
+                let outcome = upload_helper(cfg, root, group, ctx, &mut skipped);
+                (group, outcome, skipped)
             }));
         }
-        // Main thread uploads group 0 concurrently over the session connection.
-        let main_outcome = upload_group(session_framed, root, first_group, &group_ctx, skipped_paths);
-        match main_outcome {
-            Ok((ok, failed, bytes)) => {
-                ok_set.extend(ok);
-                fail_map.extend(failed);
-                total_bytes += bytes;
-            }
-            Err(err) => {
-                for h in handles {
-                    let _ = h.join();
-                }
-                return Err(err);
-            }
-        }
+        bytes += send_upload_data(session_framed, root, main, ctx, skipped_paths)?;
         for handle in handles {
-            let (tids, (outcome, helper_skipped)) = handle.join().map_err(|_| "并行上传线程异常".to_string())?;
-            skipped_paths.extend(helper_skipped);
+            let (group, outcome, skipped) = handle.join().map_err(|_| "并行上传线程异常")?;
+            skipped_paths.extend(skipped);
             match outcome {
-                Ok((ok, failed, bytes)) => {
-                    ok_set.extend(ok);
-                    fail_map.extend(failed);
-                    total_bytes += bytes;
+                Ok((success, errors, sent)) => {
+                    done.extend(success);
+                    failed.extend(errors);
+                    bytes += sent;
                 }
+                Err(err) if ctx.upload_id != 0 => return Err(err),
                 Err(err) => {
-                    for tid in tids {
-                        fail_map.entry(tid).or_insert_with(|| err.clone());
+                    for item in group {
+                        failed.insert(item.transfer_id.clone(), err.clone());
                     }
                 }
             }
         }
         Ok(())
     })?;
-    Ok((ok_set, fail_map, total_bytes))
+    let finish = if ctx.upload_id != 0 { work.as_slice() } else { main };
+    let (success, errors, sent) = finish_uploads(session_framed, finish, ctx, bytes)?;
+    done.extend(success);
+    failed.extend(errors);
+    Ok((done, failed, sent))
 }
 
 /// GCRA-style slot schedule shared by all download streams. Each upcoming chunk
@@ -1824,12 +1857,12 @@ impl RateLimiter {
 }
 
 fn download_multi(
-    session_framed: &mut TlsFramed,
+    session: &mut Session,
     cfg: &ClientEngineConfig,
     root: &Path,
     tasks: Vec<DownloadTask>,
     rt: &Handle,
-    server_caps: u64,
+    local: &HashMap<String, LocalFile>,
     progress_cb: &Option<ProgressCallback>,
 ) -> Result<(u64, usize), String> {
     if tasks.is_empty() {
@@ -1839,7 +1872,9 @@ fn download_multi(
     let limiter = limiter.as_ref();
     let total_bytes: u64 = tasks.iter().map(|t| t.size).sum();
     let progress = WorkProgress::new(progress_cb, tasks.len() as u64, total_bytes, "正在下载文件");
-    if server_caps & CAP_RANGE_DOWNLOAD == 0 {
+    let pool = &session.pool;
+    let session_framed = &mut session.framed;
+    if pool.caps & CAP_RANGE_DOWNLOAD == 0 {
         // Legacy server: whole-file download, one file per stream, no resume.
         if tasks.len() < 2 || cfg.transfer_streams <= 1 {
             let n = tasks.len();
@@ -1859,9 +1894,10 @@ fn download_multi(
             for g in rest_groups {
                 let progress = progress.clone();
                 handles.push(scope.spawn(move || -> Result<(u64, usize), String> {
-                    let mut helper = open_stream_hello(cfg, next_helper_client_id(), rt)?.0;
+                    let mut helper = pool.take(cfg, rt)?;
                     let n = g.len();
                     let bytes = download_files(&mut helper, root, g, rt, progress.clone(), limiter)?;
+                    pool.put(helper);
                     Ok((bytes, n))
                 }));
             }
@@ -1877,7 +1913,8 @@ fn download_multi(
             Ok((total_bytes, total_n))
         });
     }
-    download_ranges_multi(session_framed, cfg, root, &tasks, rt, progress, limiter)
+    let context = DownloadContext { cfg, root, tasks: &tasks, rt, progress, limiter, pool, local };
+    download_ranges_multi(session_framed, context)
 }
 
 /// Range size for downloads (multiple of LEAF_SIZE, so range leaf hashes compose).
@@ -1918,6 +1955,13 @@ impl RangeManifest {
                 }
             }
         }
+        if let Ok(log) = fs::read_to_string(path.with_extension("log")) {
+            for line in log.lines() {
+                if let Ok((start, end, leaves)) = serde_json::from_str::<(u64, u64, Vec<Digest>)>(line) {
+                    entries.insert((start, end), leaves);
+                }
+            }
+        }
         Ok(Self { path, entries: std::sync::Mutex::new(entries), io_lock: std::sync::Mutex::new(()) })
     }
 
@@ -1926,15 +1970,21 @@ impl RangeManifest {
     }
 
     fn insert(&self, start: u64, end: u64, leaves: Vec<Digest>) -> Result<(), String> {
-        // Hold io_lock across snapshot + write so a slower writer cannot rename
-        // an older snapshot over a newer one from another connection.
-        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let json = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.insert((start, end), leaves);
-            self.snapshot_json(&guard)?
-        };
-        self.write_atomic_inner(&json)
+        let _io = self.io_lock.lock().unwrap_or_else(|err| err.into_inner());
+        let mut entries = self.entries.lock().unwrap_or_else(|err| err.into_inner());
+        let count = entries.len() + 1;
+        if count <= 4 || count.is_power_of_two() {
+            entries.insert((start, end), leaves);
+            let snapshot = self.snapshot_json(&entries)?;
+            drop(entries);
+            return self.write_atomic_inner(&snapshot);
+        }
+        let mut log = OpenOptions::new().create(true).append(true).open(self.path.with_extension("log"))
+            .map_err(|err| err.to_string())?;
+        let record = serde_json::to_string(&(start, end, &leaves)).map_err(|err| err.to_string())?;
+        writeln!(log, "\n{record}").and_then(|_| log.sync_data()).map_err(|err| err.to_string())?;
+        entries.insert((start, end), leaves);
+        Ok(())
     }
 
     fn snapshot_json(&self, entries: &BTreeMap<(u64, u64), Vec<Digest>>) -> Result<String, String> {
@@ -1957,12 +2007,15 @@ impl RangeManifest {
             f.write_all(json.as_bytes()).map_err(|err| err.to_string())?;
             f.sync_all().map_err(|err| err.to_string())?;
         }
-        fs::rename(&tmp, &self.path).map_err(|err| err.to_string())
+        fs::rename(&tmp, &self.path).map_err(|err| err.to_string())?;
+        let _ = fs::remove_file(self.path.with_extension("log"));
+        Ok(())
     }
 
     fn remove_file(&self) {
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_file(self.path.with_extension("tmp"));
+        let _ = fs::remove_file(self.path.with_extension("log"));
     }
 }
 
@@ -2051,20 +2104,12 @@ fn ranged_stage_file(stage_dir: &Path, path: &str, hash: &Digest) -> PathBuf {
     stage_dir.join(format!("dl-ranged-{}-{}.part", &path_tag[..12], hex_digest(&hash[..16])))
 }
 
-/// Portable positional write: the file cursor is shared across connections, so
-/// seek+write pairs must not interleave.
-fn write_range_at(file: &File, seek_lock: &Mutex<()>, offset: u64, mut data: &[u8]) -> Result<(), String> {
-    let _guard = seek_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut f = file;
-    f.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
-    while !data.is_empty() {
-        let n = f.write(data).map_err(|err| err.to_string())?;
-        if n == 0 {
-            return Err("写入下载暂存返回 0 字节".into());
-        }
-        data = &data[n..];
-    }
-    Ok(())
+fn write_range_at(file: &File, seek_lock: &Mutex<()>, offset: u64, data: &[u8]) -> Result<(), String> {
+    #[cfg(not(unix))]
+    let _guard = seek_lock.lock().unwrap_or_else(|err| err.into_inner());
+    #[cfg(unix)]
+    let _ = seek_lock;
+    hoping_sync_core::file_io::write_at_pos(file, offset, data)
 }
 
 /// Reads `[start, end)` from `path` and computes its leaf hashes. Used when
@@ -2182,11 +2227,14 @@ fn download_ranges_on_conn(
         let mut leaves: Vec<Digest> = Vec::new();
         let got = recv_range_from_server(framed, task, w.start, w.end, rt, limiter, |off, data| {
             write_range_at(file, seek_lock, off, data)?;
-            leaf_buf.extend_from_slice(data);
-            while leaf_buf.len() >= LEAF_SIZE as usize {
-                let rest = leaf_buf.split_off(LEAF_SIZE as usize);
-                leaves.push(leaf_hash(&leaf_buf));
-                leaf_buf = rest;
+            if leaf_buf.is_empty() && data.len() == LEAF_SIZE as usize {
+                leaves.push(leaf_hash(data));
+            } else {
+                leaf_buf.extend_from_slice(data);
+                while leaf_buf.len() >= LEAF_SIZE as usize {
+                    leaves.push(leaf_hash(&leaf_buf[..LEAF_SIZE as usize]));
+                    leaf_buf.drain(..LEAF_SIZE as usize);
+                }
             }
             Ok(())
         })?;
@@ -2202,13 +2250,7 @@ fn download_ranges_on_conn(
     Ok(net_bytes)
 }
 
-/// Places a completed (fully verified) staged file into `target`.
-fn place_staged_file(full_path: &Path, target: &Path, mtime_ns: i64, already_synced: bool) -> Result<(), String> {
-    if !already_synced {
-        let f = OpenOptions::new().write(true).open(full_path).map_err(|err| err.to_string())?;
-        f.sync_all().map_err(|err| err.to_string())?;
-    }
-    set_mtime(full_path, mtime_ns)?;
+fn place_staged_file(full_path: &Path, target: &Path) -> Result<(), String> {
     #[cfg(not(unix))]
     if target.exists() {
         fs::remove_file(target).map_err(|err| err.to_string())?;
@@ -2226,6 +2268,17 @@ fn verify_target_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+struct DownloadContext<'a> {
+    cfg: &'a ClientEngineConfig,
+    root: &'a Path,
+    tasks: &'a [DownloadTask],
+    rt: &'a Handle,
+    progress: Option<WorkProgress>,
+    limiter: Option<&'a RateLimiter>,
+    pool: &'a HelperPool,
+    local: &'a HashMap<String, LocalFile>,
+}
+
 /// Multi-range download with resume. Small files (<= DL_RANGE_SIZE, one range)
 /// stream into private temp files and are verified by their full content hash.
 /// Larger files are preallocated once per (path, version), filled by parallel
@@ -2235,15 +2288,8 @@ fn verify_target_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
 /// Nothing is moved into the sync root unless EVERY task in this call succeeded;
 /// partial progress stays in the stage directory for the next attempt, keeping
 /// base/local bookkeeping in step with what was placed.
-fn download_ranges_multi(
-    session_framed: &mut TlsFramed,
-    cfg: &ClientEngineConfig,
-    root: &Path,
-    tasks: &[DownloadTask],
-    rt: &Handle,
-    progress: Option<WorkProgress>,
-    limiter: Option<&RateLimiter>,
-) -> Result<(u64, usize), String> {
+fn download_ranges_multi(session_framed: &mut TlsFramed, context: DownloadContext<'_>) -> Result<(u64, usize), String> {
+    let DownloadContext { cfg, root, tasks, rt, progress, limiter, pool, local } = context;
     let stage_dir = ensure_stage_dir(root)?;
     let mut net_bytes = 0u64;
     let mut failures: Vec<String> = Vec::new();
@@ -2262,16 +2308,21 @@ fn download_ranges_multi(
     }
     let mut cached_items = 0u64;
     let mut cached_bytes = 0u64;
+    let mut ranged = Vec::new();
+    let wanted: HashSet<_> = tasks.iter().map(|task| task.hash).collect();
+    let candidates: HashMap<_, _> = local.values().filter(|file| wanted.contains(&file.hash)).map(|file| (file.hash, file)).collect();
     for (task_index, task) in tasks.iter().enumerate() {
-        if task.size > DL_RANGE_SIZE {
-            continue;
-        }
         let tmp = small_stage_file(&stage_dir, &task.path, &task.hash);
         keep_stage.insert(tmp.clone());
-        if small_file_matches_hash(&tmp, task.size, &task.hash) {
+        if small_file_matches_hash(&tmp, task.size, &task.hash)
+            || candidates.get(&task.hash).is_some_and(|source| reuse::local_copy(root, source, task, &tmp)) {
+            let file = OpenOptions::new().write(true).open(&tmp).map_err(|err| err.to_string())?;
+            small::sync_file(file, task.mtime_ns)?;
             ready_small.push((task_index, tmp));
             cached_items += 1;
             cached_bytes += task.size;
+        } else if task.size > DL_RANGE_SIZE || reuse::eligible(task, local, pool.caps) {
+            ranged.push(task_index);
         } else {
             small_todo.push(task_index);
         }
@@ -2284,7 +2335,8 @@ fn download_ranges_multi(
         let batches = small_download_batches(&small_todo, tasks);
         let worker_count = cfg.transfer_streams.clamp(1, 8).min(batches.len());
         let queue = SmallWorkQueue::new(batches, tasks.len());
-        let small_ctx = SmallDlShared { cfg, stage_dir: &stage_dir, tasks, queue: &queue, rt, progress: &progress, limiter };
+        let flush = small::FlushQueue::new(cfg.transfer_streams.clamp(1, 8).min(small_todo.len()));
+        let small_ctx = SmallDlShared { cfg, pool, flush: &flush, stage_dir: &stage_dir, tasks, queue: &queue, rt, progress: &progress, limiter };
         let (sb, sr, main_dirty, main_replacement) = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 1..worker_count {
@@ -2316,6 +2368,7 @@ fn download_ranges_multi(
             }
             (net, done, main_run.main_dirty, main_run.main_replacement)
         });
+        flush.finish()?;
         net_bytes += sb;
         ready_small.extend(sr);
         if main_dirty {
@@ -2343,15 +2396,14 @@ fn download_ranges_multi(
     }
 
     let mut big_stages: Vec<BigStage> = Vec::new();
-    for (task_index, task) in tasks.iter().enumerate() {
-        if task.size <= DL_RANGE_SIZE {
-            continue;
-        }
+    for task_index in ranged {
+        let task = &tasks[task_index];
         let stage_path = ranged_stage_file(&stage_dir, &task.path, &task.hash);
         keep_stage.insert(stage_path.clone());
         let manifest = Arc::new(RangeManifest::load(&stage_path)?);
         keep_stage.insert(manifest.path.clone());
         keep_stage.insert(manifest.path.with_extension("tmp"));
+        keep_stage.insert(manifest.path.with_extension("log"));
         let file = Arc::new(
             OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&stage_path).map_err(|err| err.to_string())?,
         );
@@ -2364,10 +2416,16 @@ fn download_ranges_multi(
             ranges.push((start, end));
             start = end;
         }
+        let mut manifest_dirty = false;
+        if main_ok && reuse::eligible(task, local, pool.caps) {
+            if let Some(grid) = reuse::prefill(session_framed, rt, root, task, &file, &manifest)? {
+                ranges = grid;
+                manifest_dirty = true;
+            }
+        }
         // Only trust manifest entries on this file's exact range grid with the
         // expected leaf count (a corrupt JSON could otherwise have end < start).
         let grid: std::collections::HashSet<(u64, u64)> = ranges.iter().copied().collect();
-        let mut manifest_dirty = false;
         {
             let mut entries = manifest.entries.lock().unwrap_or_else(|e| e.into_inner());
             let before = entries.len();
@@ -2407,6 +2465,10 @@ fn download_ranges_multi(
             .filter(|(s, e)| manifest.get(*s, *e).is_none())
             .map(|(s, e)| RangeWork { task_index, start: *s, end: *e })
             .collect();
+        let remaining: u64 = missing.iter().map(|range| range.end - range.start).sum();
+        if let Some(meter) = &progress {
+            meter.bump_cached(0, task.size - remaining);
+        }
         big_stages.push(BigStage {
             task_index,
             ranges,
@@ -2438,8 +2500,8 @@ fn download_ranges_multi(
                     Err(e) => failures.push(e),
                 }
             } else {
-                match open_stream_hello(cfg, next_helper_client_id(), rt) {
-                    Ok((mut helper, _)) => match download_ranges_on_conn(&mut helper, tasks, &all_missing, &lookup, rt, progress.clone(), limiter) {
+                match pool.take(cfg, rt) {
+                    Ok(mut helper) => match download_ranges_on_conn(&mut helper, tasks, &all_missing, &lookup, rt, progress.clone(), limiter) {
                         Ok(b) => net_bytes += b,
                         Err(e) => failures.push(e),
                     },
@@ -2454,10 +2516,10 @@ fn download_ranges_multi(
                     let lookup = Arc::clone(&lookup);
                     let progress = progress.clone();
                     handles.push(scope.spawn(move || {
-                        match open_stream_hello(cfg, next_helper_client_id(), rt) {
-                            Ok((mut helper, _)) => download_ranges_on_conn(&mut helper, tasks, g, &lookup, rt, progress.clone(), limiter),
-                            Err(e) => Err(e),
-                        }
+                        let mut helper = pool.take(cfg, rt)?;
+                        let bytes = download_ranges_on_conn(&mut helper, tasks, g, &lookup, rt, progress, limiter)?;
+                        pool.put(helper);
+                        Ok::<_, String>(bytes)
                     }));
                 }
                 let mut errs = Vec::new();
@@ -2512,7 +2574,8 @@ fn download_ranges_multi(
         }
         match content_hash_from_leaves(task.size, &all_leaves) {
             Ok(h) if h == task.hash => {
-                if let Err(err) = b.file.sync_all() {
+                let times = FileTimes::new().set_modified(system_time_from_nanos(task.mtime_ns));
+                if let Err(err) = b.file.set_times(times).and_then(|_| b.file.sync_all()) {
                     failures.push(format!("暂存文件刷盘失败 {}：{err}", task.path));
                 } else {
                     ready_big.push((b.task_index, ranged_stage_file(&stage_dir, &task.path, &task.hash), Arc::clone(&b.manifest)));
@@ -2545,14 +2608,14 @@ fn download_ranges_multi(
     let mut place_errs: Vec<String> = Vec::new();
     for (task_index, tmp) in &ready_small {
         let task = &tasks[*task_index];
-        let placed = verify_target_path(root, &task.path).and_then(|target| place_staged_file(tmp, &target, task.mtime_ns, true));
+        let placed = verify_target_path(root, &task.path).and_then(|target| place_staged_file(tmp, &target));
         if let Err(e) = placed {
             place_errs.push(e);
         }
     }
     for (task_index, staged_path, manifest) in &ready_big {
         let task = &tasks[*task_index];
-        let placed = verify_target_path(root, &task.path).and_then(|target| place_staged_file(staged_path, &target, task.mtime_ns, true));
+        let placed = verify_target_path(root, &task.path).and_then(|target| place_staged_file(staged_path, &target));
         if let Err(e) = placed {
             place_errs.push(e);
         } else {
@@ -2578,7 +2641,8 @@ fn small_download_batches(indices: &[usize], tasks: &[DownloadTask]) -> Vec<Vec<
     let mut bytes = 0u64;
     for &i in indices {
         let sz = tasks[i].size;
-        if !cur.is_empty() && (cur.len() >= SMALL_DL_BATCH_FILES || bytes.saturating_add(sz) > SMALL_DL_BATCH_BYTES) {
+        let budget = if sz <= SMALL_PACK_MAX_FILE { SMALL_PACK_TARGET_BYTES } else { SMALL_DL_BATCH_BYTES };
+        if !cur.is_empty() && (cur.len() >= SMALL_DL_BATCH_FILES || bytes.saturating_add(sz) > budget) {
             out.push(std::mem::take(&mut cur));
             bytes = 0;
         }
@@ -2708,6 +2772,8 @@ struct SmallWorkerResult {
 
 #[derive(Clone, Copy)]
 struct SmallDlShared<'a> {
+    pool: &'a HelperPool,
+    flush: &'a small::FlushQueue,
     cfg: &'a ClientEngineConfig,
     stage_dir: &'a Path,
     tasks: &'a [DownloadTask],
@@ -2730,6 +2796,7 @@ fn run_small_pipeline_on_conn(
 ) -> Result<usize, String> {
     let SmallDlShared { stage_dir, tasks, queue, rt, progress, limiter, .. } = *ctx;
     let mut in_flight: VecDeque<Vec<usize>> = VecDeque::new();
+    let mut pack = small::PackReader::default();
     let mut done_front = 0usize;
     let mut in_flight_bytes = 0u64;
     let mut done_this_conn = 0usize;
@@ -2752,7 +2819,7 @@ fn run_small_pipeline_on_conn(
             let budget_left = SMALL_DL_PIPELINE_BYTES.saturating_sub(in_flight_bytes);
             let force = in_flight.len() < 2;
             let Some(next_batch) = queue.claim(budget_left, force, tasks) else { break };
-            match send_small_batch_request(framed, &next_batch, tasks, rt) {
+            match send_small_batch_request(framed, &next_batch, tasks, rt, ctx.pool.caps) {
                 Ok(()) => {
                     in_flight_bytes = in_flight_bytes.saturating_add(batch_bytes(&next_batch, tasks));
                     in_flight.push_back(next_batch);
@@ -2774,13 +2841,23 @@ fn run_small_pipeline_on_conn(
         let Some(&task_idx) = in_flight.front().and_then(|front| front.get(done_front)) else {
             return Ok(done_this_conn);
         };
-        match read_one_small_item(framed, stage_dir, &tasks[task_idx], done_front as u32, rt, limiter) {
-            Ok((b, tmp)) => {
+        let batch = &in_flight[0];
+        let result = if small::can_pack(ctx.pool.caps, batch, tasks) {
+            pack.read(framed, ctx, batch, done_front)
+        } else {
+            read_one_small_item(framed, stage_dir, &tasks[task_idx], done_front as u32, rt, limiter)
+        };
+        match result {
+            Ok((b, tmp, file)) => {
+                if let Err(err) = ctx.flush.submit(file, tasks[task_idx].mtime_ns) {
+                    queue.abort(&err);
+                    return Err(err);
+                }
                 *net_bytes += b;
                 done_out.push((task_idx, tmp));
                 done_this_conn += 1;
                 if let Some(p) = progress {
-                    p.bump("正在下载文件", 1, b);
+                    p.bump("正在下载文件", 1, tasks[task_idx].size);
                 }
                 in_flight_bytes = in_flight_bytes.saturating_sub(tasks[task_idx].size);
                 done_front += 1;
@@ -2812,8 +2889,8 @@ fn run_small_worker(ctx: &SmallDlShared<'_>, mut main_framed: Option<&mut TlsFra
 
     while !queue.should_stop() {
         if main_framed.is_none() && owned_conn.is_none() {
-            match open_stream_hello(cfg, next_helper_client_id(), rt) {
-                Ok((conn, _)) => {
+            match ctx.pool.take(cfg, rt) {
+                Ok(conn) => {
                     owned_conn = Some(conn);
                     conn_open_failures = 0;
                 }
@@ -2853,6 +2930,8 @@ fn run_small_worker(ctx: &SmallDlShared<'_>, mut main_framed: Option<&mut TlsFra
     }
     if out.main_dirty {
         out.main_replacement = owned_conn;
+    } else if let Some(stream) = owned_conn {
+        ctx.pool.put(stream);
     }
     out
 }
@@ -2862,6 +2941,7 @@ fn send_small_batch_request(
     batch: &[usize],
     tasks: &[DownloadTask],
     rt: &Handle,
+    caps: u64,
 ) -> Result<(), String> {
     if batch.is_empty() {
         return Ok(());
@@ -2873,7 +2953,13 @@ fn send_small_batch_request(
         offset: 0,
         length: tasks[i].size,
     }).collect();
-    send_req(framed, ClientPayload::DownloadFiles(DownloadFilesRequest { items: req_items }), rt)
+    let request = DownloadFilesRequest { items: req_items };
+    let payload = if small::can_pack(caps, batch, tasks) {
+        ClientPayload::DownloadPack(request)
+    } else {
+        ClientPayload::DownloadFiles(request)
+    };
+    send_req(framed, payload, rt)
 }
 
 /// Reads one file from an already-issued multi-item `DownloadFiles` response into
@@ -2885,7 +2971,7 @@ fn read_one_small_item(
     expected_index: u32,
     rt: &Handle,
     limiter: Option<&RateLimiter>,
-) -> Result<(u64, PathBuf), String> {
+) -> Result<(u64, PathBuf, File), String> {
     let tmp = small_stage_file(stage_dir, &task.path, &task.hash);
     let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(|err| err.to_string())?;
     let result: Result<u64, String> = (|| {
@@ -2938,14 +3024,16 @@ fn read_one_small_item(
         } else if content_hasher.finalize()? != task.hash {
             return Err(format!("下载文件哈希与声明不符：{}", task.path));
         }
-        file.sync_all().map_err(|err| err.to_string())?;
         Ok(received)
     })();
-    drop(file);
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    match result {
+        Ok(bytes) => Ok((bytes, tmp, file)),
+        Err(err) => {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
     }
-    result.map(|b| (b, tmp))
 }
 
 fn download_files(framed: &mut TlsFramed, root: &Path, tasks: &[DownloadTask], rt: &Handle, progress: Option<WorkProgress>, limiter: Option<&RateLimiter>) -> Result<u64, String> {
@@ -3038,6 +3126,8 @@ fn set_mtime(path: &Path, mtime_ns: i64) -> Result<(), String> {
 }
 
 struct RoundContext<'a> {
+    index: &'a mut Option<LiveIndex>,
+    changed: Option<HashSet<String>>,
     store: &'a mut ClientStore,
     root: &'a Path,
     cfg: &'a ClientEngineConfig,
@@ -3049,7 +3139,9 @@ struct RoundContext<'a> {
 }
 
 fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport, String> {
-    let RoundContext { store, root, cfg, failed_cooldown, leaves_cache, self_writes, rt, progress } = ctx;
+    let RoundContext { store, root, cfg, failed_cooldown, leaves_cache, self_writes, rt, progress, index, mut changed } = ctx;
+    let polled = session.polled.take();
+    session.more = false;
     let mut report = SyncReport::default();
     let client_salt = store.client_id()?;
     let space_key = session.space_key.clone();
@@ -3057,7 +3149,33 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
 
     let filter_rules: FilterRules = serde_json::from_str(&session.filter_json).unwrap_or_default();
     let rules = filter_rules.compile()?;
-    let cached_local = store.all_local_entries(&space_key)?;
+    let need_snapshot = !state.base_initialized || session.need_snapshot || state.filter_version != session.filter_version as i64;
+    let polled = polled.filter(|(cursor, _)| !need_snapshot && *cursor == state.last_server_rev).map(|(_, result)| result);
+    let mut previous = index.take().filter(|prior| !need_snapshot && prior.valid(session, state.last_server_rev));
+    if let Some(paths) = &mut changed {
+        paths.extend(failed_cooldown.keys().cloned());
+        if let Some(response) = &polled {
+            paths.extend(response.events.iter().map(|event| event.path.clone()));
+        }
+    }
+    let roots = previous.as_ref().and(changed.as_ref()).and_then(|paths| changes::scan_roots(root, paths, &rules));
+    if roots.is_none() {
+        previous = None;
+        changed = None;
+    }
+    let checked = previous.as_ref().map_or_else(Instant::now, |prior| prior.checked);
+    let mut affected = HashSet::new();
+    let cached_local = if let (Some(prior), Some(paths)) = (&mut previous, &changed) {
+        if paths.is_empty() {
+            Vec::new()
+        } else {
+            affected.extend(paths.iter().cloned());
+            affected.extend(prior.local.keys().chain(prior.base.keys()).filter(|path| changes::affected(path, paths)).cloned());
+            affected.iter().filter_map(|path| prior.local.remove(path).map(|file| file.record)).collect()
+        }
+    } else {
+        store.all_local_entries(&space_key)?
+    };
     let root_dev = {
         #[cfg(unix)]
         {
@@ -3068,7 +3186,16 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         { 0 }
     };
     report_stage(progress, "正在扫描本机目录并比对差异", "");
-    let (mut local_map, local_records, skipped) = scan_local(root, &rules, &cached_local, root_dev)?;
+    let starts = roots.unwrap_or_else(|| vec![root.to_path_buf()]);
+    let (scanned, local_records, skipped) = scan_local(root, &rules, &cached_local, root_dev, &starts)?;
+    let (mut local_map, old_base) = if let Some(prior) = previous {
+        affected.extend(scanned.keys().cloned());
+        let mut combined = prior.local;
+        combined.extend(scanned);
+        (combined, Some(prior.base))
+    } else {
+        (scanned, None)
+    };
     // Report the files that could not be synced so the user learns about them
     // instead of silently wondering why a file never appears on the server.
     for note in skipped {
@@ -3076,9 +3203,9 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             report.messages.push(note);
         }
     }
-    store.replace_local_cache(&space_key, &local_records)?;
-
-    let need_snapshot = !state.base_initialized || session.need_snapshot;
+    if !cached_local.is_empty() || !local_records.is_empty() {
+        store.update_local_cache(&space_key, &cached_local, &local_records)?;
+    }
     if need_snapshot {
         report_stage(progress, "正在拉取服务端快照", "");
         let (snapshot_rev, fv, fj, entries) = fetch_snapshot(&mut session.framed, state.filter_version as u32, rt)?;
@@ -3120,7 +3247,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 stamp: String::new(), content_hash: Some(dl.hash), dirty: false,
             }));
         }
-        let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.clone(), rt, session.server_caps, progress)?;
+        let (dl_bytes, dl_count) = download_multi(session, cfg, root, downloads.clone(), rt, &local_map, progress)?;
         if !downloads.is_empty() {
         report_stage(progress, "下载传输完成，正在落盘更新索引", "");
     }
@@ -3166,11 +3293,31 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     }
 
     // Build local diff -> persistent per-path outbox (enqueued in one transaction).
-    let base_map: HashMap<String, EntryRecord> = store.all_base_entries(&space_key)?.into_iter().map(|e| (e.path.clone(), e)).collect();
+    let mut base_map = match old_base {
+        Some(base) => base,
+        None => store.all_base_entries(&space_key)?.into_iter().map(|entry| (entry.path.clone(), entry)).collect(),
+    };
     let mut dirty_paths = HashSet::new();
     let mut to_enqueue: Vec<LocalOutboxOp> = Vec::new();
-    for (path, local) in &local_map {
+    let mut candidates = Vec::new();
+    if changed.is_some() {
+        candidates.extend(affected.iter());
+    } else {
+        candidates.extend(local_map.keys());
+        candidates.extend(base_map.keys().filter(|path| !local_map.contains_key(*path)));
+    }
+    for path in candidates {
         let base = base_map.get(path);
+        let Some(local) = local_map.get(path) else {
+            if let Some(base) = base.filter(|entry| entry.kind == KIND_FILE) {
+                let cooldown_key = format!("rm:{path}");
+                dirty_paths.insert(path.clone());
+                if !failed_cooldown.get(path).is_some_and(|(key, when)| key == &cooldown_key && when.elapsed() < Duration::from_secs(30)) {
+                    to_enqueue.push(make_outbox_remove(&space_key, path, base));
+                }
+            }
+            continue;
+        };
         let same = base.is_some_and(|b| b.kind == KIND_FILE && b.content_hash == Some(local.hash) && b.size == local.record.size);
         if same {
             continue;
@@ -3185,30 +3332,20 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         dirty_paths.insert(path.clone());
         to_enqueue.push(op);
     }
-    for (path, base) in &base_map {
-        if base.kind == KIND_FILE && !local_map.contains_key(path) {
-            let op = make_outbox_remove(&space_key, path, base);
-            let cooldown_key = format!("rm:{path}");
-            if let Some((last_key, when)) = failed_cooldown.get(path) {
-                if last_key == &cooldown_key && when.elapsed() < Duration::from_secs(30) {
-                    dirty_paths.insert(path.clone());
-                    continue;
-                }
-            }
-            dirty_paths.insert(path.clone());
-            to_enqueue.push(op);
+    store.enqueue_outbox_batch(&to_enqueue)?;
+    if changed.is_none() || !affected.is_empty() {
+        let stale: Vec<String> = store.outbox_path_pairs(&space_key)?.into_iter()
+            .filter(|(_, path)| (changed.is_none() || affected.contains(path)) && !dirty_paths.contains(path))
+            .map(|(op_id, _)| op_id)
+            .collect();
+        if !stale.is_empty() {
+            store.ack_outbox(&stale)?;
         }
     }
-    store.enqueue_outbox_batch(&to_enqueue)?;
-    let stale_outbox: Vec<String> = store.outbox_path_pairs(&space_key)?.into_iter()
-        .filter(|(_, path)| !dirty_paths.contains(path))
-        .map(|(op_id, _)| op_id)
-        .collect();
-    if !stale_outbox.is_empty() {
-        store.ack_outbox(&stale_outbox)?;
-    }
-
-    let outbox = store.outbox_batch_for_space(&space_key, MAX_BATCH_OPS)?;
+    let mut outbox = store.outbox_batch_for_space(&space_key, MAX_BATCH_OPS + 1)?;
+    let mut backlog = outbox.len() > MAX_BATCH_OPS;
+    outbox.truncate(MAX_BATCH_OPS);
+    let mut rescan = false;
     let mut skip_upload_ids = HashSet::new();
     let mut ok_transfers = HashSet::new();
     let mut failed_transfers: HashMap<String, String> = HashMap::new();
@@ -3216,6 +3353,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     let puts: Vec<&LocalOutboxOp> = outbox.iter().filter(|op| op.kind == "put").collect();
     if !puts.is_empty() {
         let mut prep_items = Vec::with_capacity(puts.len());
+        let mut budget = PREP_FRAME_BUDGET;
         for op in &puts {
             let content_bytes = op_digest_from_hex(&op.hash_hex).unwrap_or_default();
             let expected_hash = digest_from_slice(&content_bytes).unwrap_or_default();
@@ -3239,50 +3377,69 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                     }
                 }
             }
-            prep_items.push(PrepareItem {
+            if block_hashes.len() > PREP_FRAME_BUDGET / 2 {
+                block_hashes.clear();
+            }
+            let request = PrepareItem {
                 transfer_id: op.transfer_id.clone(),
                 path: op.path.clone(),
                 size: op.size,
                 mtime_ns: op.mtime_ns,
                 content_hash: content_bytes,
                 block_hashes,
-            });
+            };
+            let cost = request.encoded_len() + 8;
+            if cost > budget {
+                backlog = true;
+                break;
+            }
+            budget -= cost;
+            prep_items.push(request);
         }
-        let prepared = PreparedUploads { items: send_prepare_batched(&mut session.framed, &prep_items, rt)? };
+        let mut prepared = send_prepare(&mut session.framed, prep_items, rt)?;
+        if session.pool.caps & CAP_PARALLEL_UPLOAD == 0 {
+            prepared.upload_id = 0;
+        }
+        let by_id: HashMap<_, _> = puts.iter().map(|op| (op.transfer_id.as_str(), op)).collect();
         let mut work = Vec::new();
         for item in prepared.items {
+            let op = by_id.get(item.transfer_id.as_str()).ok_or("服务端返回了未知上传标识")?;
             if item.skip_upload {
-                if let Some(op) = puts.iter().find(|op| op.transfer_id == item.transfer_id) {
-                    report.reused_bytes += op.size;
-                }
-                skip_upload_ids.insert(item.transfer_id.clone());
+                report.reused_bytes += op.size;
+                skip_upload_ids.insert(item.transfer_id);
                 continue;
             }
-            let needed: u64 = item.missing_ranges.as_chunks::<2>().0.iter().map(|p| p[1].saturating_sub(p[0])).sum();
-            if let Some(op) = puts.iter().find(|op| op.transfer_id == item.transfer_id) {
-                report.reused_bytes += op.size.saturating_sub(needed.min(op.size));
+            let mut last = 0;
+            let mut needed = 0;
+            for range in item.missing_ranges.chunks_exact(2) {
+                if range[0] < last || range[0] >= range[1] || range[1] > op.size {
+                    return Err("服务端返回了无效上传范围".into());
+                }
+                needed += range[1] - range[0];
+                last = range[1];
             }
-            if let Some(prep) = prep_items.iter().find(|p| p.transfer_id == item.transfer_id) {
-                work.push(UploadWork {
-                    transfer_id: item.transfer_id.clone(),
-                    path: prep.path.clone(),
-                    size: prep.size,
-                    mtime_ns: prep.mtime_ns,
-                    content_hash: prep.content_hash.clone(),
-                    block_hashes: prep.block_hashes.clone(),
-                    missing_ranges: item.missing_ranges,
-                });
+            if !item.missing_ranges.len().is_multiple_of(2) {
+                return Err("服务端上传范围缺少终点".into());
             }
+            report.reused_bytes += op.size - needed;
+            work.push(UploadWork {
+                transfer_id: item.transfer_id, path: op.path.clone(), size: op.size, mtime_ns: op.mtime_ns,
+                content_hash: op_digest_from_hex(&op.hash_hex)?, progress_credit: Some(op.size - needed), missing_ranges: item.missing_ranges,
+            });
         }
         let mut upload_skipped: Vec<String> = Vec::new();
         report_stage(progress, "正在准备并上传变更文件", &format!("{} 个待上传文件", work.len()));
-        let upload_ctx = UploadContext::for_work(rt, session.server_caps, progress, &work);
+        let upload_ctx = UploadContext {
+            rt, pool: &session.pool, upload_id: prepared.upload_id,
+            progress: WorkProgress::new(progress, work.len() as u64, work.iter().map(|item| item.size).sum(), "正在上传文件"),
+        };
         let (ok_set, fail_map, sent_bytes) =
             upload_multi(&mut session.framed, cfg, root, work, &upload_ctx, &mut upload_skipped)?;
         // A file that vanished or changed while it was queued must not stay in
         // the outbox forever: its upload can never succeed. Drop those entries so
         // the next round recomputes the diff from the files that really exist.
         if !upload_skipped.is_empty() {
+            rescan = true;
             let skipped: HashSet<&str> = upload_skipped.iter().map(|p| p.as_str()).collect();
             let stale: Vec<String> = store
                 .outbox_path_pairs(&space_key)?
@@ -3344,23 +3501,29 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         report.messages.push(format!("上传失败（transfer {tid}）：{err}"));
     }
 
-    report_stage(progress, "正在提交变更批次到服务端", &format!("{} 项操作", client_ops.len()));
-    send_req(&mut session.framed, ClientPayload::ClientBatch(ClientBatch {
-        client_cursor: state.last_server_rev,
-        filter_version: session.filter_version,
-        ops: client_ops,
-        wait_ms: 0,
-    }), rt)?;
-    let recv_out = recv_res(&mut session.framed, rt);
-    let result = match recv_out? {
-        ServerPayload::ClientBatchResult(r) => r,
-        _ => return Err("同步提交响应类型错误".into()),
+    let mut polled_consumed = false;
+    let result = if let Some(result) = polled.filter(|_| client_ops.is_empty()) {
+        polled_consumed = true;
+        result
+    } else {
+        report_stage(progress, "正在提交变更批次到服务端", &format!("{} 项操作", client_ops.len()));
+        send_req(&mut session.framed, ClientPayload::ClientBatch(ClientBatch {
+            client_cursor: state.last_server_rev,
+            filter_version: session.filter_version,
+            ops: client_ops,
+            wait_ms: 0,
+        }), rt)?;
+        match recv_res(&mut session.framed, rt)? {
+            ServerPayload::ClientBatchResult(result) => result,
+            _ => return Err("同步提交响应类型错误".into()),
+        }
     };
 
     if result.need_snapshot || result.filter_version != session.filter_version {
         session.filter_version = result.filter_version;
         session.filter_json = result.filter_json;
         session.need_snapshot = true;
+        session.more = !need_snapshot;
         report.last_server_rev = state.last_server_rev;
         return Ok(report);
     }
@@ -3528,7 +3691,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     }
 
     // Snapshot and base updates for downloads happen only after every byte is verified.
-    let (dl_bytes, dl_count) = download_multi(&mut session.framed, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt, session.server_caps, progress)?;
+    let (dl_bytes, dl_count) = download_multi(session, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt, &local_map, progress)?;
     if !downloads.is_empty() {
         report_stage(progress, "下载传输完成，正在落盘更新索引", "");
     }
@@ -3555,9 +3718,34 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
 
     let base_vec: Vec<BaseEntryUpdate> = base_updates.into_values().collect();
     let local_vec: Vec<(String, Option<LocalEntryRecord>)> = local_updates.into_iter().collect();
-    store.commit_applied_events(&space_key, state.last_server_rev, cursor, None, &base_vec, &local_vec)?;
+    if cursor != state.last_server_rev || !base_vec.is_empty() || !local_vec.is_empty() {
+        store.commit_applied_events(&space_key, state.last_server_rev, cursor, None, &base_vec, &local_vec)?;
+    }
     if !to_ack_outbox.is_empty() {
         store.ack_outbox(&to_ack_outbox)?;
+    }
+    session.more = (backlog && !to_ack_outbox.is_empty() && failed_transfers.is_empty())
+        || (session.need_snapshot && !need_snapshot)
+        || (!need_snapshot && !polled_consumed && result.head_rev > state.last_server_rev);
+    if !rescan && !session.need_snapshot && failed_transfers.is_empty() {
+        for update in base_vec {
+            if let Some(value) = update.value {
+                base_map.insert(update.path.clone(), EntryRecord {
+                    path: update.path, kind: value.kind, size: value.size as i64, mtime_ns: value.mtime_ns,
+                    content_hash: value.hash, entry_rev: cursor,
+                });
+            } else {
+                base_map.remove(&update.path);
+            }
+        }
+        for (path, record) in local_vec {
+            if let Some((record, hash)) = record.and_then(|rec| rec.content_hash.map(|hash| (rec, hash))) {
+                local_map.insert(path, LocalFile { record, hash, leaves: None });
+            } else {
+                local_map.remove(&path);
+            }
+        }
+        *index = Some(LiveIndex { space: space_key, filter: session.filter_version, cursor, checked, local: local_map, base: base_map });
     }
     report.last_server_rev = cursor;
     Ok(report)
@@ -3839,6 +4027,17 @@ mod download_stage_tests {
         let m2 = RangeManifest::load(&stage).unwrap();
         assert_eq!(m2.get(0, 32 * 1024 * 1024), Some(vec![l0]));
         assert!(m2.get(32 * 1024 * 1024, 64 * 1024 * 1024).is_none());
+        for range in 1..7 {
+            m2.insert(range * 32 * 1024 * 1024, (range + 1) * 32 * 1024 * 1024, vec![l0]).unwrap();
+        }
+        let log = m2.path.with_extension("log");
+        assert!(log.exists());
+        fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"[123,").unwrap();
+        let recovered = RangeManifest::load(&stage).unwrap();
+        assert_eq!(recovered.entries.lock().unwrap().len(), 7);
+        recovered.insert(7 * 32 * 1024 * 1024, 8 * 32 * 1024 * 1024, vec![l0]).unwrap();
+        assert!(!log.exists());
+        assert_eq!(RangeManifest::load(&stage).unwrap().entries.lock().unwrap().len(), 8);
         m2.remove_file();
         assert!(!PathBuf::from(format!("{}.ranges.json", stage.display())).exists());
     }
@@ -3873,7 +4072,7 @@ mod root_identity_tests {
         let id_sub = local_root_identity(&sub).unwrap();
         let vol = volume_uuid(temp.path()).expect("temp dir volume uuid");
         assert_eq!(volume_uuid(&sub), Some(vol));
-        assert_eq!(volume_uuid(Path::new("/")).is_some(), true);
+        assert!(volume_uuid(Path::new("/")).is_some());
         assert!(id_root.starts_with("macvol:") && id_sub.starts_with("macvol:"));
         assert_ne!(id_root, id_sub);
     }

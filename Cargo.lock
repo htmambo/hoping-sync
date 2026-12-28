@@ -1576,6 +1576,7 @@ version = "0.7.0"
 dependencies = [
  "blake3",
  "glob",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1619,7 +1620,6 @@ dependencies = [
  "hoping-sync-core",
  "hoping-sync-net",
  "hoping-sync-proto",
- "libc",
  "notify",
  "serde",
  "serde_json",

@@ -1,4 +1,5 @@
 pub mod client_store;
+pub mod file_io;
 pub mod hash;
 pub mod merge;
 pub mod range;

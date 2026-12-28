@@ -1,5 +1,6 @@
 use crate::{open_store, verify_root_identity};
 use crate::watcher::{self, SelfExpectMap};
+use hoping_sync_core::file_io::{clone_or_copy_file, write_at_pos};
 use hoping_sync_core::hash::{content_hash_from_leaves, digest_from_slice, expected_leaves, hex_digest, leaf_hash, Digest, LEAF_SIZE};
 use hoping_sync_core::merge::{ClientIntent, FileMeta};
 use hoping_sync_core::rules::{
@@ -26,6 +27,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+
+mod download;
+mod ingest;
+use ingest::{IngestWriter, SharedUpload};
 
 pub const STAGE_DIR_NAME: &str = ".hoping-sync-stage-srv";
 const TRASH_DIR_NAME: &str = ".hoping-sync-trash";
@@ -59,6 +64,8 @@ pub struct ServerRuntime {
     /// `None` for in-memory stores (tests).
     reader: Option<Arc<ServerStoreReader>>,
     next_conn_id: AtomicU64,
+    uploads: Mutex<HashMap<u64, Arc<SharedUpload>>>,
+    disk_slots: Arc<tokio::sync::Semaphore>,
     ingest_owners: Mutex<HashMap<String, HashSet<u64>>>,
     /// Capability bits announced in `Welcome`; tests lower it to emulate older servers.
     advertised_caps: AtomicU64,
@@ -82,8 +89,10 @@ impl ServerRuntime {
             watcher_stops: std::sync::Mutex::new(HashMap::new()),
             reader,
             next_conn_id: AtomicU64::new(1),
+            uploads: Mutex::default(),
+            disk_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             ingest_owners: Mutex::new(HashMap::new()),
-            advertised_caps: AtomicU64::new(CAP_ZSTD_SMALL | CAP_RANGE_DOWNLOAD),
+            advertised_caps: AtomicU64::new(SYNC_CAPABILITIES),
         });
         runtime.recover_pending_batches(None)?;
         runtime.store().prune_file_blocks()?;
@@ -139,6 +148,14 @@ impl ServerRuntime {
     fn space_lock(&self, space_id: i64) -> Arc<Mutex<()>> {
         let mut map = self.space_locks.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(space_id).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    async fn disk<T: Send + 'static>(&self, job: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+        let permit = self.disk_slots.clone().acquire_owned().await.map_err(|err| err.to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            job()
+        }).await.map_err(|err| format!("磁盘任务异常：{err}"))?
     }
 
     fn alloc_conn_id(&self) -> u64 {
@@ -528,113 +545,6 @@ fn is_expected_stage_part(path: &Path, tid: &str) -> bool {
         && fs::symlink_metadata(path).map(|m| m.is_file() && !m.file_type().is_symlink()).unwrap_or(false)
 }
 
-fn write_at_pos(file: &File, mut offset: u64, mut data: &[u8]) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        while !data.is_empty() {
-            match file.write_at(data, offset) {
-                Ok(0) => return Err("暂存文件位置写入返回 0 字节".into()),
-                Ok(n) => {
-                    offset += n as u64;
-                    data = &data[n..];
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(format!("写入暂存文件失败：{err}")),
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let mut f = file;
-        f.seek(SeekFrom::Start(offset)).map_err(|err| format!("定位暂存文件失败：{err}"))?;
-        f.write_all(data).map_err(|err| format!("写入暂存文件失败：{err}"))
-    }
-}
-
-fn buffered_copy(src: &File, dst: &File, len: u64) -> Result<(), String> {
-    let mut reader = src;
-    let mut writer = dst;
-    let mut remaining = len;
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-    while remaining > 0 {
-        let want = remaining.min(buf.len() as u64) as usize;
-        let n = reader.read(&mut buf[..want]).map_err(|err| format!("读取源文件失败：{err}"))?;
-        if n == 0 {
-            return Err("复制过程中源文件提前结束".into());
-        }
-        writer.write_all(&buf[..n]).map_err(|err| format!("写入克隆文件失败：{err}"))?;
-        remaining -= n as u64;
-    }
-    Ok(())
-}
-
-/// Creates an independent-inode copy of `src` at `dst` using copy-on-write clone
-/// (macOS `clonefile` / Linux `FICLONE`) when supported, falling back to a large
-/// buffered copy via a temporary file + atomic rename. Never uses hard links so
-/// setting mtime or replacing the destination never mutates the basis file.
-#[cfg(target_os = "macos")]
-fn try_cow_clone(src: &Path, tmp: &Path) -> bool {
-    let tmp_file = match OpenOptions::new().read(true).write(true).create_new(true).open(tmp) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    drop(tmp_file);
-    let mut c_src = src.as_os_str().as_encoded_bytes().to_vec();
-    c_src.push(0);
-    let mut c_dst = tmp.as_os_str().as_encoded_bytes().to_vec();
-    c_dst.push(0);
-    let rc = unsafe { libc::clonefile(c_src.as_ptr() as *const libc::c_char, c_dst.as_ptr() as *const libc::c_char, 0) };
-    if rc != 0 {
-        let _ = fs::remove_file(tmp);
-        return false;
-    }
-    true
-}
-
-#[cfg(target_os = "linux")]
-fn try_cow_clone(src: &Path, tmp: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let dst_file = match OpenOptions::new().read(true).write(true).create(true).truncate(true).open(tmp) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let Ok(src_file) = File::open(src) else { return false };
-    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
-    drop(dst_file);
-    if rc != 0 {
-        let _ = fs::remove_file(tmp);
-        return false;
-    }
-    true
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn try_cow_clone(_src: &Path, _tmp: &Path) -> bool {
-    false
-}
-
-fn clone_or_copy_file(src: &Path, dst: &Path) -> Result<(), String> {
-    static CLONE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = CLONE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("stage.part");
-    let tmp = dst.with_file_name(format!(".{file_name}.clone-{}-{seq}", std::process::id()));
-    let result = (|| -> Result<(), String> {
-        let src_file = File::open(src).map_err(|err| format!("打开秒传基础文件失败：{err}"))?;
-        let size = src_file.metadata().map_err(|err| err.to_string())?.len();
-        if !try_cow_clone(src, &tmp) {
-            let dst_file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp)
-                .map_err(|err| format!("创建复制目标失败：{err}"))?;
-            buffered_copy(&src_file, &dst_file, size)?;
-        }
-        fs::rename(&tmp, dst).map_err(|err| format!("原子替换暂存副本失败：{err}"))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
-}
 fn apply_batch_fs(root: &Path, batch: &RecoveryBatch, space_id: i64, self_map: &Arc<Mutex<SelfExpectMap>>) -> Result<(), String> {
     for p in &batch.planned {
         if let PlannedKind::PutEntry { value, .. } = &p.kind {
@@ -876,6 +786,7 @@ struct ConnectionOwnerGuard {
 impl Drop for ConnectionOwnerGuard {
     fn drop(&mut self) {
         let tids: Vec<String> = self.owned_tids.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        self.runtime.uploads.lock().unwrap_or_else(|err| err.into_inner()).retain(|_, batch| batch.owner != self.conn_id);
         self.runtime.remove_connection_owners(self.conn_id, &tids);
     }
 }
@@ -913,6 +824,7 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
     };
     let canonical_root = runtime.space_root_checked(space.id)?;
     runtime.ensure_space_watcher(space.id);
+    let caps = hello.capabilities & runtime.advertised_caps.load(Ordering::Relaxed);
     let welcome = Welcome {
         major,
         minor,
@@ -920,7 +832,7 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
         head_rev: space.head_rev,
         filter_version: space.filter_version,
         max_frame: MAX_STREAM_FRAME as u32,
-        capabilities: runtime.advertised_caps.load(Ordering::Relaxed),
+        capabilities: caps,
         root_identity: format!("{}:{}", space.root_dev, space.root_ino),
         filter_json: space.filter_json.clone(),
         client_id: identity.client_id.clone(),
@@ -940,20 +852,32 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
                 .await
                 .map_err(|err| format!("准备上传任务异常：{err}"))?;
                 match prep_result {
-                    Ok(msg) => {
-                        send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::PreparedUploads(msg)) }).await?;
-                        match recv_upload_stream(&mut framed, &runtime, space.id, conn_id).await {
-                            Ok(finished) => {
-                                send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::UploadsFinished(finished)) }).await?;
-                            }
-                            Err(err) => return Err(err),
+                    Ok((mut msg, specs)) => {
+                        let batch = Arc::new(SharedUpload {
+                            owner: conn_id, client: identity.client_id.clone(), space: space.id,
+                            specs: specs.into_iter().map(|spec| (spec.transfer_id.clone(), spec)).collect(),
+                        });
+                        if caps & CAP_PARALLEL_UPLOAD != 0 {
+                            msg.upload_id = runtime.alloc_conn_id();
+                            runtime.uploads.lock().unwrap_or_else(|err| err.into_inner()).insert(msg.upload_id, batch.clone());
                         }
+                        let upload_id = msg.upload_id;
+                        send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::PreparedUploads(msg)) }).await?;
+                        let finished = recv_upload_stream(&mut framed, &runtime, batch, conn_id, upload_id).await?;
+                        send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::UploadsFinished(finished)) }).await?;
                     }
                     Err(err) => {
                         let _ = send_msg(&mut framed, &err_envelope(ErrorCode::SourceChanged, err)).await;
                         break;
                     }
                 }
+            }
+            ClientPayload::JoinUpload(join) if caps & CAP_PARALLEL_UPLOAD != 0 => {
+                let batch = runtime.uploads.lock().unwrap_or_else(|err| err.into_inner())
+                    .get(&join.upload_id).filter(|batch| batch.client == identity.client_id && batch.space == space.id)
+                    .cloned().ok_or("并行上传批次无效")?;
+                let finished = recv_upload_stream(&mut framed, &runtime, batch, conn_id, join.upload_id).await?;
+                send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::UploadsFinished(finished)) }).await?;
             }
             ClientPayload::ClientBatch(mut batch) => {
                 // Long-poll wait stays on the async task so it never occupies a worker or blocking thread.
@@ -992,7 +916,13 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
                 .await
                 .map_err(|err| format!("批次提交任务异常：{err}"))?;
                 match result {
-                    Ok(msg) => send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::ClientBatchResult(msg)) }).await?,
+                    Ok(msg) => {
+                        if msg.ack.is_some() {
+                            let tids: Vec<_> = owned_tids.lock().unwrap_or_else(|err| err.into_inner()).drain().collect();
+                            runtime.remove_connection_owners(conn_id, &tids);
+                        }
+                        send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::ClientBatchResult(msg)) }).await?;
+                    }
                     Err(err) => send_msg(&mut framed, &err_envelope(ErrorCode::BatchStale, err)).await?,
                 }
             }
@@ -1020,8 +950,19 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
                     }
                 }
             }
+            ClientPayload::DownloadPack(request) if caps & CAP_ZSTD_SMALL_DOWNLOAD != 0 => {
+                let root = canonical_root.clone();
+                let pack = runtime.disk(move || download::pack(&root, request)).await?;
+                send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadPack(pack)) }).await?;
+            }
+            ClientPayload::GetBlocks(item) if caps & CAP_DOWNLOAD_BLOCKS != 0 => {
+                let root = canonical_root.clone();
+                let worker = runtime.clone();
+                let blocks = runtime.disk(move || download::blocks(&worker, &root, space.id, item)).await?;
+                send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::Blocks(blocks)) }).await?;
+            }
             ClientPayload::DownloadFiles(req) => {
-                if let Err(err) = handle_download_files(&mut framed, &canonical_root, req).await {
+                if let Err(err) = handle_download_files(&mut framed, &runtime, &canonical_root, req).await {
                     let _ = send_msg(&mut framed, &err_envelope(ErrorCode::SourceChanged, err)).await;
                     break;
                 }
@@ -1135,29 +1076,31 @@ fn handle_prepare_uploads(
     conn_id: u64,
     conn_owned_tids: &Arc<Mutex<HashSet<String>>>,
     req: PrepareUploadsRequest,
-) -> Result<PreparedUploads, String> {
+) -> Result<(PreparedUploads, Vec<IngestSpec>), String> {
     if req.items.len() > MAX_BATCH_OPS {
         return Err("单批准备上传文件数超过上限".into());
     }
-    // Serialize prepare/prefill against concurrent ClientBatch commits on this
-    // Space so basis files cannot be replaced mid-clone. Held inside spawn_blocking.
-    let space_lock = runtime.space_lock(space_id);
-    let _space_guard = space_lock.lock().unwrap_or_else(|e| e.into_inner());
     let staging = stage_dir(root)?;
+    let space_lock = runtime.space_lock(space_id);
+    let space_guard = space_lock.lock().unwrap_or_else(|err| err.into_inner());
     let mut out: Vec<Option<PreparedItem>> = vec![None; req.items.len()];
     let mut specs = Vec::new();
     let mut spec_slots = Vec::new();
 
     {
-        let store = runtime.store();
+        let paths: Vec<_> = req.items.iter().map(|item| item.path.clone()).collect();
+        let entries = runtime.store().entries_at_many(space_id, &paths)?;
+        let mut seen = HashSet::new();
         for (slot, item) in req.items.iter().enumerate() {
             validate_relative_path(&item.path)?;
             let hash = digest_from_slice(&item.content_hash)?;
             if !valid_transfer_id(&item.transfer_id) {
                 return Err("transfer_id 格式非法".into());
             }
-            let live_entry = store.entry_at(space_id, &item.path)?;
-            if let Some(live) = live_entry {
+            if !seen.insert(&item.transfer_id) {
+                return Err("批次中存在重复上传标识".into());
+            }
+            if let Some(live) = entries.get(&item.path) {
                 if live.kind == KIND_FILE && live.size >= 0 && live.size as u64 == item.size && live.content_hash == Some(hash) {
                     out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: true });
                     continue;
@@ -1175,31 +1118,23 @@ fn handle_prepare_uploads(
             });
             spec_slots.push(slot);
         }
-        drop(store);
     }
+    let fresh_sessions = runtime.store().prepare_ingest_batch(&specs)?;
 
-    // Single transaction creates all ingest sessions instead of one per file.
-    runtime.store().open_ingest_batch(&specs)?;
-
-    // Ensure sparse staging files exist with correct length and register connection owners.
     for spec in &specs {
-        {
-            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&spec.temp_path).map_err(|err| err.to_string())?;
-            if file.metadata().map_err(|err| err.to_string())?.len() != spec.expected_size {
-                file.set_len(spec.expected_size).map_err(|err| err.to_string())?;
-            }
-        }
         runtime.register_ingest_owner(&spec.transfer_id, conn_id);
-        conn_owned_tids.lock().unwrap_or_else(|e| e.into_inner()).insert(spec.transfer_id.clone());
+        conn_owned_tids.lock().unwrap_or_else(|err| err.into_inner()).insert(spec.transfer_id.clone());
     }
-
-    for (&slot, spec) in spec_slots.iter().zip(&specs) {
+    drop(space_guard);
+    for ((&slot, spec), fresh) in spec_slots.iter().zip(&specs).zip(fresh_sessions) {
+        let file = OpenOptions::new().write(true).create(true).truncate(false).open(&spec.temp_path).map_err(|err| err.to_string())?;
+        if file.metadata().map_err(|err| err.to_string())?.len() != spec.expected_size {
+            file.set_len(spec.expected_size).map_err(|err| err.to_string())?;
+        }
+        drop(file);
         let item = &req.items[slot];
         let hash = spec.expected_hash;
-        let fresh = match runtime.reader() {
-            Some(r) => r.ingest_info(&item.transfer_id)?,
-            None => runtime.store().ingest_info(&item.transfer_id)?,
-        }.is_some_and(|info| info.received_bytes == 0);
+
 
         // 1) Whole-file cross-path dedup ("instant upload"): server already stores identical content elsewhere.
         //    Materialize via CoW clone / buffered copy (no per-leaf DB rows!) and record one full range.
@@ -1257,14 +1192,16 @@ fn handle_prepare_uploads(
             }
         }
 
-        let missing = match runtime.reader() {
-            Some(r) => r.missing_ingest_ranges(&item.transfer_id)?,
-            None => runtime.store().missing_ingest_ranges(&item.transfer_id)?,
+        let missing = if fresh && item.size > 0 {
+            vec![(0, item.size)]
+        } else if let Some(reader) = runtime.reader() {
+            reader.missing_ingest_ranges(&item.transfer_id)?
+        } else {
+            runtime.store().missing_ingest_ranges(&item.transfer_id)?
         };
         out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: flatten_ranges(missing), skip_upload: false });
     }
-
-    Ok(PreparedUploads { items: out.into_iter().flatten().collect() })
+    Ok((PreparedUploads { items: out.into_iter().flatten().collect(), upload_id: 0 }, specs))
 }
 
 /// Validates a small-file pack header and inflates its payload. Every bound is
@@ -1302,120 +1239,31 @@ fn inflate_small_pack(pack: &SmallPackUpload) -> Result<Vec<u8>, String> {
         .map_err(|err| format!("打包数据解压失败：{err}"))
 }
 
-async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, space_id: i64, conn_id: u64) -> Result<UploadsFinished, String> {
-    const FLUSH_BYTES: u64 = 32 * 1024 * 1024;
-    const GLOBAL_FLUSH_BYTES: u64 = 128 * 1024 * 1024;
-    // Cache opened file handles and expected sizes for this connection's session
-    // so each 1 MiB chunk does not reopen SQLite + `.part` from scratch.
-    let mut open_files: HashMap<String, (File, u64)> = HashMap::new();
-    let mut pending: HashMap<String, Vec<hoping_sync_core::store::IngestLeafItem>> = HashMap::new();
-    let mut pending_bytes: HashMap<String, u64> = HashMap::new();
-    let mut global_pending_bytes: u64 = 0;
-
+async fn recv_upload_stream(
+    framed: &mut SyncFramed, runtime: &Arc<ServerRuntime>, batch: Arc<SharedUpload>, conn_id: u64, upload_id: u64,
+) -> Result<UploadsFinished, String> {
+    let space_id = batch.space;
+    let mut writer = IngestWriter::default();
+    let disk_slots = runtime.disk_slots.clone();
     loop {
-        let env = recv_msg(framed).await?.ok_or("上传流中途断开")?;
-        match env.payload {
-            Some(ClientPayload::UploadChunk(chunk)) => {
-                if chunk.data.is_empty() {
-                    continue;
-                }
-                if !open_files.contains_key(&chunk.transfer_id) {
-                    let info = match runtime.reader() {
-                        Some(r) => r.ingest_info(&chunk.transfer_id)?,
-                        None => runtime.store().ingest_info(&chunk.transfer_id)?,
-                    }.ok_or("上传会话不存在")?;
-                    if info.space_id != space_id {
-                        return Err("上传会话不属于当前 Space".into());
+        let frame = recv_msg(framed).await?.and_then(|env| env.payload).ok_or("上传流中途断开")?;
+        match frame {
+            ClientPayload::FinishUploads(req) => {
+                let worker = runtime.clone();
+                runtime.disk(move || writer.finish(&worker)).await?;
+                if batch.owner != conn_id {
+                    if !req.transfer_ids.is_empty() {
+                        return Err("辅助流只能确认区间写入".into());
                     }
-                    {
-                        let owners = runtime.ingest_owners.lock().unwrap_or_else(|e| e.into_inner());
-                        let allowed = owners.get(&chunk.transfer_id).is_some_and(|set| set.contains(&conn_id));
-                        if !allowed {
-                            return Err("上传会话未在当前连接注册 PrepareUploads".into());
-                        }
-                    }
-                    let file = OpenOptions::new().read(true).write(true).open(&info.temp_path).map_err(|err| err.to_string())?;
-                    open_files.insert(chunk.transfer_id.clone(), (file, info.expected_size));
+                    return Ok(UploadsFinished::default());
                 }
-                let chunk_len = chunk.data.len() as u64;
-                let end = chunk.offset.checked_add(chunk_len).ok_or("块偏移溢出")?;
-                {
-                    let (file, expected_size) = open_files.get(&chunk.transfer_id).unwrap();
-                    if end > *expected_size {
-                        return Err("上传块超出文件声明大小".into());
-                    }
-                    // File write strictly precedes SQLite batch commit.
-                    write_at_pos(file, chunk.offset, &chunk.data)?;
+                if upload_id != 0 {
+                    runtime.uploads.lock().unwrap_or_else(|err| err.into_inner()).remove(&upload_id);
                 }
-                let lhash = leaf_hash(&chunk.data);
-                let tid = chunk.transfer_id.clone();
-                pending.entry(tid.clone()).or_default().push((chunk.offset, chunk_len, lhash));
-                *pending_bytes.entry(tid.clone()).or_insert(0) += chunk_len;
-                global_pending_bytes += chunk_len;
-                if pending_bytes.get(&tid).copied().unwrap_or(0) >= FLUSH_BYTES || global_pending_bytes >= GLOBAL_FLUSH_BYTES {
-                    let drained: Vec<hoping_sync_core::store::IngestLeafBatch> = pending.drain().collect();
-                    pending_bytes.clear();
-                    global_pending_bytes = 0;
-                    runtime.store().record_ingest_leaf_batches_multi(&drained)?;
+                if Arc::strong_count(&batch) != 1 || req.transfer_ids.len() > batch.specs.len()
+                    || req.transfer_ids.iter().any(|tid| !batch.specs.contains_key(tid)) {
+                    return Err("上传批次仍在写入或包含未注册文件".into());
                 }
-            }
-            Some(ClientPayload::SmallPackUpload(pack)) => {
-                // Validate the whole pack before writing a single byte: a bad entry
-                // rejects the pack without leaving partially written staging files.
-                let inflated = inflate_small_pack(&pack)?;
-                let mut writes: Vec<(String, u64, &[u8])> = Vec::with_capacity(pack.entries.len());
-                {
-                    let owners = runtime.ingest_owners.lock().unwrap_or_else(|e| e.into_inner());
-                    for entry in &pack.entries {
-                        if !owners.get(&entry.transfer_id).is_some_and(|set| set.contains(&conn_id)) {
-                            return Err(format!("打包项 {} 未在当前连接注册 PrepareUploads", entry.path));
-                        }
-                        let info = match runtime.reader() {
-                            Some(r) => r.ingest_info(&entry.transfer_id)?,
-                            None => runtime.store().ingest_info(&entry.transfer_id)?,
-                        }.ok_or_else(|| format!("打包项 {} 的上传会话不存在", entry.path))?;
-                        if info.space_id != space_id || info.target_path != entry.path {
-                            return Err(format!("打包项 {} 与上传会话不一致", entry.path));
-                        }
-                        if info.expected_size != entry.size || info.expected_hash.as_slice() != entry.content_hash.as_slice() {
-                            return Err(format!("打包项 {} 的大小或摘要与会话不符", entry.path));
-                        }
-                        let end = entry.offset.checked_add(entry.size).ok_or("打包项偏移溢出")?;
-                        if end > inflated.len() as u64 {
-                            return Err(format!("打包项 {} 超出解压数据范围", entry.path));
-                        }
-                        writes.push((entry.transfer_id.clone(), 0, &inflated[entry.offset as usize..end as usize]));
-                    }
-                }
-                for (tid, offset, data) in writes {
-                    if !open_files.contains_key(&tid) {
-                        let info = match runtime.reader() {
-                            Some(r) => r.ingest_info(&tid)?,
-                            None => runtime.store().ingest_info(&tid)?,
-                        }.ok_or("上传会话不存在")?;
-                        let file = OpenOptions::new().read(true).write(true).open(&info.temp_path).map_err(|err| err.to_string())?;
-                        open_files.insert(tid.clone(), (file, info.expected_size));
-                    }
-                    let file = &open_files.get(&tid).unwrap().0;
-                    write_at_pos(file, offset, data)?;
-                    let lhash = leaf_hash(data);
-                    let len = data.len() as u64;
-                    pending.entry(tid.clone()).or_default().push((offset, len, lhash));
-                    *pending_bytes.entry(tid.clone()).or_insert(0) += len;
-                    global_pending_bytes += len;
-                }
-            }
-            Some(ClientPayload::FinishUploads(req)) => {
-                // Close cached handles before the verifiers fsync the staged files.
-                for tid in &req.transfer_ids {
-                    open_files.remove(tid);
-                }
-                drop(open_files);
-                if !pending.is_empty() {
-                    let drained: Vec<hoping_sync_core::store::IngestLeafBatch> = pending.drain().collect();
-                    runtime.store().record_ingest_leaf_batches_multi(&drained)?;
-                }
-                pending_bytes.clear();
                 // Verify + fsync the files of the batch concurrently, at most
                 // FINISH_CONCURRENCY at a time. Each file keeps its own `sync_all`, so
                 // per-file durability is unchanged. Unlike the previous fixed waves of
@@ -1492,7 +1340,22 @@ async fn recv_upload_stream(framed: &mut SyncFramed, runtime: &ServerRuntime, sp
                 }
                 return Ok(UploadsFinished { results });
             }
-            _ => return Err("上传阶段收到非上传数据帧".into()),
+            data => {
+                let worker = runtime.clone();
+                let shared = batch.clone();
+                // Each chunk used to pay a spawn_blocking round-trip, which dominated
+                // the receive loop for large transfers (128 MiB = 128 hops). Receive
+                // and write a whole frame in one blocking task instead; the semaphore
+                // still caps concurrent disk work at 16 across all connections.
+                let permit = disk_slots.clone().acquire_owned().await.map_err(|err| err.to_string())?;
+                writer = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    writer.receive(&worker, &shared, data)?;
+                    Ok::<_, String>(writer)
+                })
+                .await
+                .map_err(|err| format!("磁盘任务异常：{err}"))??;
+            }
         }
     }
 }
@@ -1819,64 +1682,57 @@ fn handle_client_batch_sync(
     })
 }
 
-async fn handle_download_files(framed: &mut SyncFramed, root: &Path, req: DownloadFilesRequest) -> Result<(), String> {
-    let mut sources = Vec::with_capacity(req.items.len());
-    for item in &req.items {
-        let path = checked_join(root, &item.path)?;
-        // Validate with metadata only and open the handle inside the send loop:
-        // opening every file up front holds one FD per item for the whole batch.
-        let meta = fs::metadata(&path).map_err(|err| format!("打开下载文件失败 {}：{err}", item.path))?;
-        if !meta.is_file() {
-            return Err(format!("下载目标不是普通文件：{}", item.path));
-        }
-        let size = meta.len();
-        // offset = 0, length = 0 is the whole file (what pre-1.1 clients send).
-        let end = if item.length == 0 {
+async fn handle_download_files(
+    framed: &mut SyncFramed, runtime: &ServerRuntime, root: &Path, req: DownloadFilesRequest,
+) -> Result<(), String> {
+    let mut buffer = Vec::new();
+    for (index, item) in req.items.into_iter().enumerate() {
+        let index = index as u32;
+        let source = root.to_path_buf();
+        let path = item.path.clone();
+        let (mut file, size, mtime_ns) = runtime.disk(move || {
+            let mut file = File::open(checked_join(&source, &path)?).map_err(|err| format!("打开下载文件失败 {path}：{err}"))?;
+            let meta = file.metadata().map_err(|err| err.to_string())?;
+            if !meta.is_file() {
+                return Err(format!("下载目标不是普通文件：{path}"));
+            }
+            if item.offset > 0 {
+                file.seek(SeekFrom::Start(item.offset)).map_err(|err| err.to_string())?;
+            }
+            Ok((file, meta.len(), system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?)))
+        }).await?;
+        let end = if item.length == 0 && item.offset == 0 {
             size
         } else {
             item.offset.checked_add(item.length).ok_or("下载范围偏移溢出")?
         };
-        if item.offset != 0 && item.length == 0 {
-            return Err(format!("非整文件范围请求必须指定非零长度：{}", item.path));
-        }
-        if item.offset > size || end > size || end < item.offset {
+        if end > size || (item.offset > 0 && item.length == 0) {
             return Err(format!("下载范围超出文件大小：{}", item.path));
         }
-        sources.push((item, size, system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?), end));
-    }
-    for (index, (item, size, mtime_ns, end)) in sources.into_iter().enumerate() {
-        let index = index as u32;
-        let whole_file = item.offset == 0 && item.length == 0;
-        let mut file = File::open(checked_join(root, &item.path)?).map_err(|err| format!("打开下载文件失败 {}：{err}", item.path))?;
         send_msg_no_flush(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileStart(DownloadFileStart {
-            index, path: item.path.clone(), size, mtime_ns, content_hash: item.expected_hash.clone(), offset: item.offset,
+            index, path: item.path, size, mtime_ns, content_hash: item.expected_hash.clone(), offset: item.offset,
         })) }).await?;
-        if item.offset > 0 {
-            file.seek(SeekFrom::Start(item.offset)).map_err(|err| err.to_string())?;
-        }
         let mut offset = item.offset;
-        let mut buf = vec![0u8; LEAF_SIZE as usize];
-        let mut range_hasher = (!whole_file).then(blake3::Hasher::new);
+        let mut hasher = (item.length != 0).then(blake3::Hasher::new);
         while offset < end {
-            let want = (end - offset).min(buf.len() as u64) as usize;
-            let count = file.read(&mut buf[..want]).map_err(|err| err.to_string())?;
-            if count == 0 {
-                return Err(format!("读取文件提前结束：{}", item.path));
-            }
-            if let Some(h) = &mut range_hasher {
-                h.update(&buf[..count]);
-            }
-            send_msg_no_flush(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk {
-                index, offset, data: buf[..count].to_vec(),
-            })) }).await?;
+            let count = (end - offset).min(LEAF_SIZE) as usize;
+            (file, buffer, hasher) = runtime.disk(move || {
+                buffer.resize(count, 0);
+                file.read_exact(&mut buffer).map_err(|err| err.to_string())?;
+                if let Some(hash) = &mut hasher {
+                    hash.update(&buffer);
+                }
+                Ok((file, buffer, hasher))
+            }).await?;
+            let frame = ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk { index, offset, data: buffer })) };
+            send_msg_no_flush(framed, &frame).await?;
+            let Some(ServerPayload::DownloadChunk(chunk)) = frame.payload else { unreachable!() };
+            buffer = chunk.data;
             offset += count as u64;
         }
-        // Whole-file downloads keep the established content_hash so old clients are
-        // unaffected; a range download returns BLAKE3 of the range bytes it sent.
-        let done_hash = range_hasher.map_or_else(|| item.expected_hash.clone(), |h| h.finalize().as_bytes().to_vec());
-        // DownloadFileEnd flushes the whole file's buffered frames to the wire.
+        let content_hash = hasher.map_or(item.expected_hash, |hash| hash.finalize().as_bytes().to_vec());
         send_msg(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd {
-            index, content_hash: done_hash,
+            index, content_hash,
         })) }).await?;
     }
     Ok(())
@@ -2193,6 +2049,8 @@ mod batch_recovery_tests {
             watcher_stops: Mutex::new(HashMap::new()),
             reader: None,
             next_conn_id: AtomicU64::new(1),
+            uploads: Mutex::default(),
+            disk_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             ingest_owners: Mutex::new(HashMap::new()),
             advertised_caps: AtomicU64::new(0),
         });

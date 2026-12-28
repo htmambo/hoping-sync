@@ -12,6 +12,7 @@ pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
 pub const MAX_DATA_HEADER: usize = 64 * 1024;
 pub const WIRE_CHUNK_SIZE: u64 = 1024 * 1024;
 pub const MAX_STREAM_FRAME: usize = 4 * 1024 * 1024;
+pub const MAX_BLOCK_LIST_LEAVES: u64 = (MAX_STREAM_FRAME as u64 - 1024) / 32;
 
 pub const CAP_QUIC: u64 = 1 << 0;
 pub const CAP_ZSTD_SMALL: u64 = 1 << 1;
@@ -20,6 +21,11 @@ pub const CAP_CAS: u64 = 1 << 3;
 /// Range downloads (`DownloadItem.offset`/`length`), which allow one large file
 /// to be pulled over several streams and partially downloaded ranges to be resumed.
 pub const CAP_RANGE_DOWNLOAD: u64 = 1 << 4;
+pub const CAP_ZSTD_SMALL_DOWNLOAD: u64 = 1 << 5;
+pub const CAP_DOWNLOAD_BLOCKS: u64 = 1 << 6;
+pub const CAP_PARALLEL_UPLOAD: u64 = 1 << 7;
+pub const SYNC_CAPABILITIES: u64 = CAP_ZSTD_SMALL | CAP_RANGE_DOWNLOAD | CAP_ZSTD_SMALL_DOWNLOAD
+    | CAP_DOWNLOAD_BLOCKS | CAP_PARALLEL_UPLOAD;
 
 /// Largest single file eligible for small-file packing.
 pub const SMALL_PACK_MAX_FILE: u64 = 256 * 1024;

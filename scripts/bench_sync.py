@@ -84,11 +84,15 @@ def sync_until_idle(client_bin, bundle, local_root, data_dir, max_rounds=30):
 
 def write_small_tree(root: Path, count: int, size: int, compressible: bool = False):
     """`compressible` mimics text/source/config trees; default is incompressible random data."""
-    payload = (b"small file payload for compression benchmark\n" * (size // 8 + 1))[:size] if compressible else os.urandom(size)
     for i in range(count):
         sub = root / f"dir-{i % 64:03d}"
         sub.mkdir(parents=True, exist_ok=True)
-        (sub / f"f-{i:06d}.bin").write_bytes(payload[:size])
+        if compressible:
+            line = f"file {i}: small file payload for compression benchmark\n".encode()
+            payload = (line * (size // len(line) + 1))[:size]
+        else:
+            payload = os.urandom(size)
+        (sub / f"f-{i:06d}.bin").write_bytes(payload)
 
 
 def main():
@@ -103,6 +107,8 @@ def main():
     parser.add_argument("--work-dir")
     args = parser.parse_args()
 
+    if not 0 <= args.delta_files <= args.small_files or args.small_size < 1 or args.large_mib < 1:
+        parser.error("需要 0 <= delta-files <= small-files，文件大小必须为正")
     server_bin = str(Path(args.server_bin).resolve())
     client_bin = str(Path(args.client_bin).resolve())
     tmp_cm = tempfile.TemporaryDirectory(prefix="hs-bench-", dir="/tmp") if not args.work_dir else None
@@ -150,6 +156,7 @@ def main():
             "seconds": r_dl["seconds"],
             "rounds": r_dl["rounds"],
             "files_per_sec": round(args.small_files / r_dl["seconds"], 1),
+            "wire_bytes": r_dl["bytes_downloaded"],
         }
 
         # 2. Small files delta upload (modify subset + add subset)
@@ -157,8 +164,11 @@ def main():
             sub = aroot / f"dir-{i % 64:03d}"
             (sub / f"f-{i:06d}.bin").write_bytes(os.urandom(args.small_size))
         t0 = time.perf_counter()
-        r_delta = sync_once(client_bin, ba, aroot, base / "a-data")
+        r_delta = sync_until_idle(client_bin, ba, aroot, base / "a-data")
         t_delta = time.perf_counter() - t0
+        assert r_delta["uploaded_files"] == args.delta_files
+        caught_up = sync_until_idle(client_bin, bb, broot, base / "b-data")
+        assert caught_up["downloaded_files"] == args.delta_files
         metrics["small_delta_upload"] = {
             "files": args.delta_files,
             "seconds": round(t_delta, 4),
@@ -193,6 +203,7 @@ def main():
         t0 = time.perf_counter()
         r_ldl = sync_once(client_bin, bb, broot, base / "b-data")
         t_ldl = time.perf_counter() - t0
+        assert r_ldl["downloaded_files"] == 1 and r_ldl["bytes_downloaded"] == large_bytes
         assert (broot / "large.bin").stat().st_size == large_bytes
         metrics["large_download"] = {
             "mib": args.large_mib,
@@ -234,6 +245,7 @@ def main():
         run([client_bin, "sync-once", "--bundle", str(ba), "--local-root", str(aroot), "--data-dir", str(base / "a-data")])
         run([client_bin, "sync-once", "--bundle", str(bc), "--local-root", str(aroot_c), "--data-dir", str(base / "c-data")])
         collision_ok = (sroot / name).exists() and (aroot / name).read_bytes() == same_payload and (aroot_c / name).read_bytes() == same_payload
+        assert p1.returncode == p2.returncode == 0 and collision_ok, "并发上传未收敛"
         metrics["concurrent_identical_upload_converged"] = collision_ok
 
         srv_proc.terminate()
