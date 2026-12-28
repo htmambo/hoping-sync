@@ -2,15 +2,16 @@
 
 ## 后续方案
 
-- 方案已就绪（待实施）[同步性能与速度第三轮优化实施方案](SYNC_PERF_V3_PLAN.md)
 - 未实施 [hoping-sync 下一阶段演进方案（历史版本/GC、安全加固、传输进阶、故障矩阵与多平台验收、桌面策略与过滤配置）](SYNC_NEXT_PHASE_PLAN.md)
 
 ## 活跃任务
 
-- 实施中 [服务端同步审查问题落地方案](Active/SERVER_REVIEW_FIXES_PLAN.md)
+- 修订后待实施 [同步性能与速度第三轮优化实施方案（剩余项）](Active/SYNC_PERF_V3_PLAN.md)
 
 ## 已完成（历史归档，保留当时记录）
 
+- 2026-12-28 [同步吞吐与增量调度实施计划](Archive/2026-12/SYNC_THROUGHPUT_PLAN.md)
+- 2026-12-28 [服务端同步审查问题落地方案](Archive/2026-12/SERVER_REVIEW_FIXES_PLAN.md)
 - 2026-12-26 [同服务器多 IP 切换与跨 Space 队列串用修复](Archive/2026-12/IP_CHANGE_RESILIENCE_PLAN.md)
 - 2026-12-25 [切换服务器后的队列隔离与弱网上传进度修复](Archive/2026-12/SERVER_SWITCH_PROGRESS_PLAN.md)
 - 2026-12-25 [移除 NAS Agent，仅保留 sync-server](Archive/2026-12/REMOVE_NAS_AGENT_PLAN.md)
