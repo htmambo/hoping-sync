@@ -751,11 +751,17 @@ fn err_envelope(code: ErrorCode, message: impl Into<String>) -> ServerEnvelope {
     }
 }
 
-async fn send_msg(framed: &mut SyncFramed, env: &ServerEnvelope) -> Result<(), String> {
+async fn send_msg<S>(framed: &mut FramedStream<S>, env: &ServerEnvelope) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     framed.send(env).await.map_err(|err| err.to_string())
 }
 
-async fn send_msg_no_flush(framed: &mut SyncFramed, env: &ServerEnvelope) -> Result<(), String> {
+async fn send_msg_no_flush<S>(framed: &mut FramedStream<S>, env: &ServerEnvelope) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     framed.send_no_flush(env).await.map_err(|err| err.to_string())
 }
 
@@ -1683,59 +1689,212 @@ fn handle_client_batch_sync(
     })
 }
 
-async fn handle_download_files(
-    framed: &mut SyncFramed, runtime: &ServerRuntime, root: &Path, req: DownloadFilesRequest,
-) -> Result<(), String> {
-    for (index, item) in req.items.into_iter().enumerate() {
-        let index = index as u32;
-        let source = root.to_path_buf();
-        let path = item.path.clone();
-        let (mut file, size, mtime_ns) = runtime.disk(move || {
-            let mut file = File::open(checked_join(&source, &path)?).map_err(|err| format!("打开下载文件失败 {path}：{err}"))?;
-            let meta = file.metadata().map_err(|err| err.to_string())?;
-            if !meta.is_file() {
-                return Err(format!("下载目标不是普通文件：{path}"));
-            }
-            if item.offset > 0 {
-                file.seek(SeekFrom::Start(item.offset)).map_err(|err| err.to_string())?;
-            }
-            Ok((file, meta.len(), system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?)))
-        }).await?;
-        let end = if item.length == 0 && item.offset == 0 {
-            size
-        } else {
-            item.offset.checked_add(item.length).ok_or("下载范围偏移溢出")?
-        };
-        if end > size || (item.offset > 0 && item.length == 0) {
-            return Err(format!("下载范围超出文件大小：{}", item.path));
-        }
-        send_msg_no_flush(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileStart(DownloadFileStart {
-            index, path: item.path, size, mtime_ns, content_hash: item.expected_hash.clone(), offset: item.offset,
-        })) }).await?;
-        let mut offset = item.offset;
-        let mut hasher = (item.length != 0).then(blake3::Hasher::new);
-        while offset < end {
-            let count = (end - offset).min(LEAF_SIZE) as usize;
-            let (file_next, data, hasher_next) = runtime.disk(move || {
-                let mut buf = vec![0u8; count];
-                file.read_exact(&mut buf).map_err(|err| err.to_string())?;
-                if let Some(hash) = &mut hasher {
-                    hash.update(&buf);
+/// 单个文件在读盘任务里产出的分片：数据块或收尾摘要。
+enum DownloadPiece {
+    Block(u64, Bytes),
+    End(Vec<u8>),
+}
+
+/// 流式下发请求的文件。整批先在一个阻塞任务里完成路径、类型与范围预检，
+/// 任一项非法则整批拒绝且未发出任何字节；随后每个文件在单个阻塞任务内
+/// 顺序读完并通过有界通道交给 async 侧编码发送，128 MiB 下载的
+/// spawn_blocking 往返由约 128 次降为 2 次，1 MiB 读缓冲跨文件复用。
+async fn handle_download_files<S>(
+    framed: &mut FramedStream<S>, runtime: &ServerRuntime, root: &Path, req: DownloadFilesRequest,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    struct DownloadSource {
+        path: String,
+        expected_hash: Vec<u8>,
+        offset: u64,
+        end: u64,
+        size: u64,
+        mtime_ns: i64,
+        range_hash: bool,
+        full_path: PathBuf,
+    }
+    let sources: Vec<DownloadSource> = runtime.disk({
+        let root = root.to_path_buf();
+        move || {
+            let mut out = Vec::with_capacity(req.items.len());
+            for item in req.items {
+                let full_path = checked_join(&root, &item.path)?;
+                let meta = fs::metadata(&full_path)
+                    .map_err(|err| format!("打开下载文件失败 {}：{err}", item.path))?;
+                if !meta.is_file() {
+                    return Err(format!("下载目标不是普通文件：{}", item.path));
                 }
-                Ok((file, Bytes::from(buf), hasher))
-            }).await?;
-            file = file_next;
-            hasher = hasher_next;
-            let frame = ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk { index, offset, data })) };
-            send_msg_no_flush(framed, &frame).await?;
-            offset += count as u64;
+                let size = meta.len();
+                let end = if item.length == 0 && item.offset == 0 {
+                    size
+                } else {
+                    item.offset.checked_add(item.length).ok_or("下载范围偏移溢出")?
+                };
+                if end > size || (item.offset > 0 && item.length == 0) {
+                    return Err(format!("下载范围超出文件大小：{}", item.path));
+                }
+                let mtime_ns = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);
+                out.push(DownloadSource {
+                    path: item.path,
+                    expected_hash: item.expected_hash,
+                    offset: item.offset,
+                    end,
+                    size,
+                    mtime_ns,
+                    range_hash: item.length != 0,
+                    full_path,
+                });
+            }
+            Ok(out)
         }
-        let content_hash = hasher.map_or(item.expected_hash, |hash| hash.finalize().as_bytes().to_vec());
-        send_msg(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd {
-            index, content_hash,
+    }).await?;
+
+    let mut buffer = Vec::new();
+    for (index, source) in sources.into_iter().enumerate() {
+        let index = index as u32;
+        send_msg_no_flush(framed, &ServerEnvelope { payload: Some(ServerPayload::DownloadFileStart(DownloadFileStart {
+            index, path: source.path.clone(), size: source.size, mtime_ns: source.mtime_ns,
+            content_hash: source.expected_hash.clone(), offset: source.offset,
         })) }).await?;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        // async fn `disk` 的 spawn 只有在 poll 时才发生；这里必须立即启动
+        // 读盘任务，否则 `rx.recv()` 等一个永远不会产生的消息而互等死锁。
+        let permit = runtime.disk_slots.clone().acquire_owned().await.map_err(|err| err.to_string())?;
+        let reader = {
+            let mut buffer = std::mem::take(&mut buffer);
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let mut file = File::open(&source.full_path)
+                    .map_err(|err| format!("打开下载文件失败 {}：{err}", source.path))?;
+                if source.offset > 0 {
+                    file.seek(SeekFrom::Start(source.offset)).map_err(|err| err.to_string())?;
+                }
+                let mut hasher = source.range_hash.then(blake3::Hasher::new);
+                buffer.resize(LEAF_SIZE as usize, 0);
+                let mut offset = source.offset;
+                while offset < source.end {
+                    let count = (source.end - offset).min(LEAF_SIZE) as usize;
+                    file.read_exact(&mut buffer[..count]).map_err(|err| err.to_string())?;
+                    if let Some(hash) = &mut hasher {
+                        hash.update(&buffer[..count]);
+                    }
+                    let block = Bytes::copy_from_slice(&buffer[..count]);
+                    if tx.blocking_send(DownloadPiece::Block(offset, block)).is_err() {
+                        return Err("下载发送端已断开，读盘任务终止".into());
+                    }
+                    offset += count as u64;
+                }
+                let content_hash = hasher.map_or(source.expected_hash, |hash| hash.finalize().as_bytes().to_vec());
+                let _ = tx.blocking_send(DownloadPiece::End(content_hash));
+                Ok(buffer)
+            })
+        };
+        let mut send_err: Option<String> = None;
+        while let Some(piece) = rx.recv().await {
+            // 发送失败后必须继续排空通道：读盘任务可能仍阻塞在
+            // `blocking_send` 上，提前停止接收会让两侧互等造成死锁。
+            if send_err.is_some() {
+                continue;
+            }
+            match piece {
+                DownloadPiece::Block(offset, data) => {
+                    if let Err(err) = send_msg_no_flush(framed, &ServerEnvelope {
+                        payload: Some(ServerPayload::DownloadChunk(DownloadChunk { index, offset, data })),
+                    }).await {
+                        send_err = Some(err);
+                    }
+                }
+                DownloadPiece::End(content_hash) => {
+                    if let Err(err) = send_msg(framed, &ServerEnvelope {
+                        payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd { index, content_hash })),
+                    }).await {
+                        send_err = Some(err);
+                    }
+                }
+            }
+        }
+        buffer = match reader.await {
+            Ok(Ok(buffer)) => buffer,
+            Ok(Err(err)) => return Err(send_err.unwrap_or(err)),
+            Err(err) => return Err(format!("磁盘任务异常：{err}")),
+        };
+        if let Some(err) = send_err {
+            return Err(err);
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod download_stream_tests {
+    use super::*;
+
+    fn make_runtime(data_dir: &Path) -> Arc<ServerRuntime> {
+        crate::init_data_dir(data_dir, Some("127.0.0.1:0")).unwrap();
+        ServerRuntime::open(data_dir).unwrap()
+    }
+
+    fn item(path: &str) -> DownloadItem {
+        DownloadItem {
+            path: path.into(),
+            expected_hash: vec![0; 32],
+            mtime_ns: 0,
+            offset: 0,
+            length: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_with_missing_file_is_rejected_without_streaming_any_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), b"visible content").unwrap();
+        let runtime = make_runtime(&temp.path().join("data"));
+
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let mut framed = FramedStream::with_max_frame(server_side, MAX_STREAM_FRAME);
+        let req = DownloadFilesRequest { items: vec![item("a.txt"), item("missing.bin")] };
+        let err = handle_download_files(&mut framed, &runtime, &root, req).await.unwrap_err();
+        assert!(err.contains("missing.bin"), "{err}");
+
+        drop(framed);
+        let peer = FramedStream::with_max_frame(client_side, MAX_STREAM_FRAME);
+        let mut inner = peer.into_inner();
+        let mut received = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut inner, &mut received).await.unwrap();
+        assert!(received.is_empty(), "预检失败不得发出任何字节：{received:?}");
+    }
+
+    #[tokio::test]
+    async fn streams_start_chunks_and_hash_end_for_valid_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let body: Vec<u8> = (0..=64u8).collect();
+        fs::write(root.join("a.txt"), &body).unwrap();
+        let runtime = make_runtime(&temp.path().join("data"));
+
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let mut framed = FramedStream::with_max_frame(server_side, MAX_STREAM_FRAME);
+        let mut peer = FramedStream::with_max_frame(client_side, MAX_STREAM_FRAME);
+
+        let req = DownloadFilesRequest { items: vec![item("a.txt")] };
+        handle_download_files(&mut framed, &runtime, &root, req).await.unwrap();
+
+        let start: ServerEnvelope = peer.recv().await.unwrap().unwrap();
+        assert!(matches!(start.payload, Some(ServerPayload::DownloadFileStart(_))));
+        let chunk: ServerEnvelope = peer.recv().await.unwrap().unwrap();
+        match chunk.payload {
+            Some(ServerPayload::DownloadChunk(c)) => assert_eq!(c.data.as_ref(), &body[..]),
+            other => panic!("期望 DownloadChunk，实际 {other:?}"),
+        }
+        let end: ServerEnvelope = peer.recv().await.unwrap().unwrap();
+        assert!(matches!(end.payload, Some(ServerPayload::DownloadFileEnd(_))));
+    }
 }
 
 #[cfg(test)]

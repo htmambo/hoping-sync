@@ -1,6 +1,6 @@
 # 同步性能与速度第三轮优化实施方案（剩余项）
 
-状态：**实施中**（T0、T1 已完成，T3 起按序推进）
+状态：**实施中**（T0、T1、T3 已完成，T2 起按序推进）
 
 修订日期：2026-12-28。创建日期：2026-12-28。
 
@@ -889,6 +889,7 @@ T0 完成前，默认套件沿用现有参数。T9 增加 `socket2` 直接依赖
 - 基线 JSON 已保存：`/private/tmp/bench-baseline-default.json`、`/private/tmp/bench-baseline-extra.json`、`/private/tmp/bench-baseline-ranged.json`，关键中位数回填 9.2。
 - Release 二进制：`cargo build --release --locked --offline --no-default-features -p hoping-sync-client -p hoping-sync-server --bins` 通过。
 - T1 门禁（2026-12-29）：`TMPDIR=/private/tmp cargo test --workspace --offline --locked --all-targets --no-default-features --no-fail-fast` 通过（客户端 bin 1 + 引擎 13 + network_sync 33 + core 39 + server 26 + server cli_flow 3 + net 6 + proto 6 = 124 项全绿）；`cargo clippy --workspace --all-targets --all-features` 与 `-p hoping-sync-client --no-default-features --all-targets` 均零告警；`Cargo.lock` 仅新增 `bytes` 直连边（server / client-engine 两行）。
+- T3 门禁（2026-12-29）：全工作区测试 126 项全绿（server 新增 `download_stream_tests` 2 项：整批预检拒绝零字节流出、正常流式 Start/Chunk/End 顺序）；两套 Clippy 零告警；Release 基准大文件下载 0.276 s（464 MiB/s），不低于 T1 基线。
 
 ### 9.2 性能 A/B 中位数对比表
 
@@ -896,8 +897,8 @@ T0 完成前，默认套件沿用现有参数。T9 增加 `socket2` 直接依赖
 | --- | --- | --- | --- | --- | --- |
 | 1500×16KiB 小文件首次上传 | loopback | 1.76–1.82 s（本轮复测 1.738 s） | T1：1.834 s | −1.7%（噪声内） | wire ≈ 24.58 MB |
 | 1500×16KiB 小文件首次下载 | loopback | 3.54–3.87 s（本轮复测 4.085 s） | T1：3.631 s | 提升 ~5% | |
-| 128 MiB 大文件上传 | loopback | 0.30–0.32 s（本轮降频前 0.61 s） | T1：0.306 s | 持平 | 见 9.3 环境说明 |
-| 128 MiB 大文件下载 | loopback | 0.26–0.29 s（本轮降频前 0.30 s） | T1：0.287 s | 持平偏好 | |
+| 128 MiB 大文件上传 | loopback | 0.30–0.32 s（本轮降频前 0.61 s） | T1：0.306 s → T3：0.314 s | 持平 | 见 9.3 环境说明 |
+| 128 MiB 大文件下载 | loopback | 0.26–0.29 s（本轮降频前 0.30 s） | T1：0.287 s → T3：0.276 s（464 MiB/s） | 提升 ~4% | spawn_blocking 往返 128→2 次 |
 | `tiny_dl_4k` 5000×2–8KiB | loopback | 上传 5.69 s / 下载 16.81 s，下行 wire 25.7 MB | 待填 | 待填 | 新场景 |
 | `ranged_dl_rtt` 256 MiB | 中继 RTT 80ms / 限速 100 Mbps | 下载 41.5–48.3 s，有效 44–52 Mbps，单次尝试，wire 256 MiB 完整 | 待填 | 待填 | 新场景 |
 | `smallpack_mass_upload` 2 万×1KiB | loopback | 27.49 s（727 files/s），FD 峰值 62，残留 `.part` 0 | 待填 | 待填 | 新场景 |
@@ -910,3 +911,4 @@ T0 完成前，默认套件沿用现有参数。T9 增加 `socket2` 直接依赖
 - **会话后段机器明显降频**：128 MiB 直连上传从 0.61 s 退化到 2.25 s，256 MiB 直连 44 s；已排除残留进程（`pgrep` 为 0）与磁盘因素（余 196 GiB），疑似热限频。基线取自降频前窗口；后续 A/B 必须同窗口交替进行，禁止跨窗口比较。
 - `ranged_dl_rtt` 场景对断流具备容忍重试（进度保留在暂存区，续传只补缺失区间），`download_attempts` 计入指标。
 - **T1 实施中发现并修复一个拼接事故**：脚本化补丁曾把服务端下载循环的 `offset += count as u64;` 重复成两行，导致服务端每发两个 1 MiB 块就跳过一个偏移，客户端报「下载块偏移或长度超出请求范围」、9 个大文件下载集成测试失败；通过在校验点临时注入 offset/data_len 诊断字段定位后修复，并已还原诊断代码。教训：脚本拼接代码块后必须立刻 `sed -n` 复核边界行。
+- **T3 实施中发现并修复一个真实死锁**：初版把读盘任务写成 `runtime.disk(...)` 的 future 却先 `rx.recv().await`——async fn 的 `spawn_blocking` 只在被 poll 时才启动，读盘任务从未运行、`tx` 被 future 持有导致通道永不关闭，双方互等（`sample` 栈采样定位到 `blocking_send`/`recv` 互等）。修复：直接 `tokio::task::spawn_blocking` 并先取信号量许可，保证读盘任务立即启动；同时发送失败后继续排空通道，避免读盘任务阻塞在 `blocking_send` 上。教训：**async fn 包裹 spawn_blocking 的返回值必须被 await 才会执行**，测试需设超时防挂死。
