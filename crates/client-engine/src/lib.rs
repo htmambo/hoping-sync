@@ -1,3 +1,4 @@
+use bytes::{Bytes, BytesMut};
 use hoping_sync_core::client_store::{
     BaseEntryUpdate, ClientStore, LocalEntryRecord, LocalOutboxOp,
 };
@@ -1554,21 +1555,19 @@ fn send_upload_data(
             skipped_paths.push(w.path.clone());
             continue;
         }
-        let mut reusable = Vec::with_capacity(WIRE_CHUNK_SIZE as usize);
+        let mut chunk = BytesMut::with_capacity(WIRE_CHUNK_SIZE as usize);
         for pair in w.missing_ranges.as_chunks::<2>().0.iter() {
             let (start, end) = (pair[0], pair[1]);
             let mut offset = start;
             file.seek(SeekFrom::Start(start)).map_err(|err| err.to_string())?;
             while offset < end {
                 let len = ((end - offset) as usize).min(WIRE_CHUNK_SIZE as usize);
-                reusable.resize(len, 0);
-                file.read_exact(&mut reusable).map_err(|err| err.to_string())?;
+                chunk.resize(len, 0);
+                file.read_exact(&mut chunk[..]).map_err(|err| err.to_string())?;
                 let frame = ClientEnvelope { payload: Some(ClientPayload::UploadChunk(UploadChunk {
-                    transfer_id: w.transfer_id.clone(), offset, data: reusable,
+                    transfer_id: w.transfer_id.clone(), offset, data: chunk.split().freeze(),
                 })) };
                 rt.block_on(with_io_timeout(framed.send_no_flush(&frame)))?.map_err(|err| err.to_string())?;
-                let Some(ClientPayload::UploadChunk(chunk)) = frame.payload else { unreachable!() };
-                reusable = chunk.data;
                 bytes_uploaded += len as u64;
                 if let Some(p) = &progress {
                     p.bump_bytes("正在上传文件", len as u64);
@@ -1690,7 +1689,7 @@ fn send_small_pack(
     send_req(framed, ClientPayload::SmallPackUpload(SmallPackUpload {
         codec: "zstd".into(),
         uncompressed_size: payload.len() as u64,
-        payload: compressed,
+        payload: Bytes::from(compressed),
         entries,
     }), rt)?;
     pack.pending.clear();

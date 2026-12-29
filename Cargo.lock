@@ -1553,6 +1553,7 @@ name = "hoping-sync-client-engine"
 version = "0.7.0"
 dependencies = [
  "blake3",
+ "bytes",
  "hoping-sync-core",
  "hoping-sync-net",
  "hoping-sync-proto",
@@ -1616,6 +1617,7 @@ name = "hoping-sync-server"
 version = "0.7.0"
 dependencies = [
  "blake3",
+ "bytes",
  "clap",
  "hoping-sync-core",
  "hoping-sync-net",

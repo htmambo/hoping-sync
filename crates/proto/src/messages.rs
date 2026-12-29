@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use prost::Message;
 
 pub mod entry_kind {
@@ -304,7 +305,7 @@ pub struct DownloadBlocks {
 #[derive(Clone, PartialEq, Message)]
 pub struct SmallPackDownload {
     #[prost(bytes = "vec", tag = "1")]
-    pub payload: Vec<u8>,
+    pub payload: Bytes,
     #[prost(bool, tag = "2")]
     pub compressed: bool,
 }
@@ -315,8 +316,8 @@ pub struct UploadChunk {
     pub transfer_id: String,
     #[prost(uint64, tag = "2")]
     pub offset: u64,
-    #[prost(bytes = "vec", tag = "3")]
-    pub data: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "3")]
+    pub data: Bytes,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -387,8 +388,8 @@ pub struct DownloadChunk {
     pub index: u32,
     #[prost(uint64, tag = "2")]
     pub offset: u64,
-    #[prost(bytes = "vec", tag = "3")]
-    pub data: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "3")]
+    pub data: Bytes,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -427,8 +428,8 @@ pub struct SmallPackUpload {
     /// Upper bound advertised for decompression; the receiver refuses to expand beyond it.
     #[prost(uint64, tag = "2")]
     pub uncompressed_size: u64,
-    #[prost(bytes = "vec", tag = "3")]
-    pub payload: Vec<u8>,
+    #[prost(bytes = "bytes", tag = "3")]
+    pub payload: Bytes,
     #[prost(message, repeated, tag = "4")]
     pub entries: Vec<SmallPackEntry>,
 }
@@ -560,7 +561,7 @@ mod tests {
             payload: Some(ClientPayload::SmallPackUpload(SmallPackUpload {
                 codec: "zstd".into(),
                 uncompressed_size: 3,
-                payload: vec![1, 2, 3],
+                payload: Bytes::from_static(b"\x01\x02\x03"),
                 entries: vec![SmallPackEntry {
                     transfer_id: "tr-1".into(),
                     path: "a.txt".into(),
@@ -577,5 +578,39 @@ mod tests {
         let snapshot = ClientEnvelope { payload: Some(ClientPayload::GetSnapshot(GetSnapshotRequest { known_filter_version: 1 })) };
         let decoded = ClientEnvelope::decode(&snapshot.encode_to_vec()[..]).unwrap();
         assert!(matches!(decoded.payload, Some(ClientPayload::GetSnapshot(_))));
+    }
+
+    #[test]
+    fn bytes_payload_fields_keep_legacy_vec_wire_format() {
+        let chunk = UploadChunk {
+            transfer_id: "tr".into(),
+            offset: 7,
+            data: Bytes::from_static(b"abc"),
+        };
+        let encoded = chunk.encode_to_vec();
+        assert_eq!(
+            encoded,
+            [0x0a, 0x02, b't', b'r', 0x10, 0x07, 0x1a, 0x03, 0x61, 0x62, 0x63]
+        );
+        let decoded = UploadChunk::decode(Bytes::from(encoded)).unwrap();
+        assert_eq!(decoded.data, Bytes::from_static(b"abc"));
+
+        let download = DownloadChunk { index: 1, offset: 0, data: Bytes::from_static(b"xy") };
+        let round = DownloadChunk::decode(Bytes::from(download.encode_to_vec())).unwrap();
+        assert_eq!(round.data, Bytes::from_static(b"xy"));
+
+        let pack = SmallPackUpload {
+            codec: "zstd".into(),
+            uncompressed_size: 2,
+            payload: Bytes::from_static(b"ok"),
+            entries: Vec::new(),
+        };
+        let round = SmallPackUpload::decode(Bytes::from(pack.encode_to_vec())).unwrap();
+        assert_eq!(round.payload, Bytes::from_static(b"ok"));
+
+        let pack_dl = SmallPackDownload { payload: Bytes::from_static(b"raw"), compressed: false };
+        let round = SmallPackDownload::decode(Bytes::from(pack_dl.encode_to_vec())).unwrap();
+        assert_eq!(round.payload, Bytes::from_static(b"raw"));
+        assert!(!round.compressed);
     }
 }

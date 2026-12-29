@@ -9,6 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 blake3 = { workspace = true }
+bytes = { workspace = true }
 hoping-sync-core = { path = "../core" }
 hoping-sync-net = { path = "../net" }
 hoping-sync-proto = { path = "../proto" }

@@ -51,7 +51,7 @@ pub(super) fn can_pack(caps: u64, batch: &[usize], tasks: &[DownloadTask]) -> bo
 
 #[derive(Default)]
 pub(super) struct PackReader {
-    data: Vec<u8>,
+    data: Bytes,
     offset: usize,
 }
 
@@ -71,7 +71,7 @@ impl PackReader {
                 limiter.throttle(wire);
             }
             self.data = if pack.compressed {
-                zstd::bulk::decompress(&pack.payload, size).map_err(|err| err.to_string())?
+                Bytes::from(zstd::bulk::decompress(&pack.payload, size).map_err(|err| err.to_string())?)
             } else {
                 pack.payload
             };

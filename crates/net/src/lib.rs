@@ -16,10 +16,10 @@ pub async fn shutdown_signal() {
 }
 
 use bytes::Bytes;
-use hoping_sync_proto::{read_frame, write_frame, write_frame_no_flush, MAX_CONTROL_FRAME};
+use hoping_sync_proto::{read_frame, MAX_CONTROL_FRAME};
 use prost::Message;
 use std::io;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 /// Framed message transport over any full-duplex byte stream (TCP, TLS, yamux or
 /// an in-memory duplex pipe). Callers serialize concurrent writes with a Mutex
@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub struct FramedStream<S> {
     io: S,
     max_frame: usize,
-    encoded: Vec<u8>,
+    write_buf: Vec<u8>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> FramedStream<S> {
@@ -36,36 +36,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FramedStream<S> {
     }
 
     pub fn with_max_frame(io: S, max_frame: usize) -> Self {
-        Self { io, max_frame, encoded: Vec::new() }
+        Self { io, max_frame, write_buf: Vec::with_capacity(64 * 1024) }
     }
 
     pub fn into_inner(self) -> S {
         self.io
     }
 
-    fn encode<M: Message>(&mut self, message: &M) -> io::Result<()> {
-        self.encoded.clear();
-        if message.encoded_len() > self.max_frame {
+    /// 将消息编码进复用写缓冲并就地写入 4 字节大端长度头，
+    /// 随后一次 `write_all` 发出完整帧，避免 TLS 下 4 字节头成为独立 record。
+    fn frame<M: Message>(&mut self, message: &M) -> io::Result<()> {
+        let body_len = message.encoded_len();
+        if body_len > self.max_frame || body_len > u32::MAX as usize {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "协议帧超过上限"));
         }
-        message.encode(&mut self.encoded).map_err(io::Error::other)
+        self.write_buf.clear();
+        self.write_buf.extend_from_slice(&[0u8; 4]);
+        message.encode(&mut self.write_buf).map_err(io::Error::other)?;
+        self.write_buf[..4].copy_from_slice(&(body_len as u32).to_be_bytes());
+        Ok(())
     }
 
     pub async fn send<M: Message>(&mut self, message: &M) -> io::Result<()> {
-        self.encode(message)?;
-        write_frame(&mut self.io, &self.encoded, self.max_frame).await
+        self.frame(message)?;
+        self.io.write_all(&self.write_buf).await?;
+        self.io.flush().await
     }
 
     /// Like [`send`] but skips the flush. Call [`flush`] once after the last
     /// frame in a burst for efficiency (e.g. UploadChunk streams).
     pub async fn send_no_flush<M: Message>(&mut self, message: &M) -> io::Result<()> {
-        self.encode(message)?;
-        write_frame_no_flush(&mut self.io, &self.encoded, self.max_frame).await
+        self.frame(message)?;
+        self.io.write_all(&self.write_buf).await
     }
 
     /// Flush the underlying write buffer.
     pub async fn flush(&mut self) -> io::Result<()> {
-        use tokio::io::AsyncWriteExt;
         self.io.flush().await
     }
 
@@ -79,7 +85,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FramedStream<S> {
     }
 
     pub async fn send_raw(&mut self, payload: &[u8]) -> io::Result<()> {
-        write_frame(&mut self.io, payload, self.max_frame).await
+        if payload.len() > self.max_frame || payload.len() > u32::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "协议帧超过上限"));
+        }
+        self.write_buf.clear();
+        self.write_buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        self.write_buf.extend_from_slice(payload);
+        self.io.write_all(&self.write_buf).await?;
+        self.io.flush().await
     }
 
     pub async fn recv_raw(&mut self) -> io::Result<Option<Vec<u8>>> {
@@ -127,5 +140,27 @@ mod tests {
         assert_eq!(reply.space_id, 7);
         drop(framed);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn burst_no_flush_frames_arrive_in_order() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut writer = FramedStream::new(client);
+        let mut reader = FramedStream::new(server);
+        let heartbeat = |rev: i64| Heartbeat {
+            client_ack_rev: rev,
+            queued_outbox: 0,
+            active_uploads: 0,
+            active_downloads: 0,
+        };
+        for rev in 1..=3i64 {
+            writer.send_no_flush(&heartbeat(rev)).await.unwrap();
+        }
+        writer.flush().await.unwrap();
+        writer.send(&heartbeat(4)).await.unwrap();
+        for rev in 1..=4i64 {
+            let received: Heartbeat = reader.recv().await.unwrap().unwrap();
+            assert_eq!(received.client_ack_rev, rev);
+        }
     }
 }

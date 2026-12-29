@@ -20,9 +20,9 @@ pub(super) fn pack(root: &Path, request: DownloadFilesRequest) -> Result<SmallPa
     }
     let compressed = zstd::bulk::compress(&bytes, 1).map_err(|err| err.to_string())?;
     if compressed.len() < bytes.len() {
-        Ok(SmallPackDownload { payload: compressed, compressed: true })
+        Ok(SmallPackDownload { payload: Bytes::from(compressed), compressed: true })
     } else {
-        Ok(SmallPackDownload { payload: bytes, compressed: false })
+        Ok(SmallPackDownload { payload: Bytes::from(bytes), compressed: false })
     }
 }
 

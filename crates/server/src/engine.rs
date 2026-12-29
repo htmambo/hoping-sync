@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use crate::{open_store, verify_root_identity};
 use crate::watcher::{self, SelfExpectMap};
 use hoping_sync_core::file_io::{clone_or_copy_file, write_at_pos};
@@ -1685,7 +1686,6 @@ fn handle_client_batch_sync(
 async fn handle_download_files(
     framed: &mut SyncFramed, runtime: &ServerRuntime, root: &Path, req: DownloadFilesRequest,
 ) -> Result<(), String> {
-    let mut buffer = Vec::new();
     for (index, item) in req.items.into_iter().enumerate() {
         let index = index as u32;
         let source = root.to_path_buf();
@@ -1716,18 +1716,18 @@ async fn handle_download_files(
         let mut hasher = (item.length != 0).then(blake3::Hasher::new);
         while offset < end {
             let count = (end - offset).min(LEAF_SIZE) as usize;
-            (file, buffer, hasher) = runtime.disk(move || {
-                buffer.resize(count, 0);
-                file.read_exact(&mut buffer).map_err(|err| err.to_string())?;
+            let (file_next, data, hasher_next) = runtime.disk(move || {
+                let mut buf = vec![0u8; count];
+                file.read_exact(&mut buf).map_err(|err| err.to_string())?;
                 if let Some(hash) = &mut hasher {
-                    hash.update(&buffer);
+                    hash.update(&buf);
                 }
-                Ok((file, buffer, hasher))
+                Ok((file, Bytes::from(buf), hasher))
             }).await?;
-            let frame = ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk { index, offset, data: buffer })) };
+            file = file_next;
+            hasher = hasher_next;
+            let frame = ServerEnvelope { payload: Some(ServerPayload::DownloadChunk(DownloadChunk { index, offset, data })) };
             send_msg_no_flush(framed, &frame).await?;
-            let Some(ServerPayload::DownloadChunk(chunk)) = frame.payload else { unreachable!() };
-            buffer = chunk.data;
             offset += count as u64;
         }
         let content_hash = hasher.map_or(item.expected_hash, |hash| hash.finalize().as_bytes().to_vec());
@@ -1954,7 +1954,7 @@ mod small_pack_tests {
         SmallPackUpload {
             codec: "zstd".into(),
             uncompressed_size: declared,
-            payload: zstd::bulk::compress(data, 3).unwrap(),
+            payload: Bytes::from(zstd::bulk::compress(data, 3).unwrap()),
             entries,
         }
     }
@@ -1976,7 +1976,7 @@ mod small_pack_tests {
         let p = SmallPackUpload {
             codec: "zstd".into(),
             uncompressed_size: 1024,
-            payload: compressed,
+            payload: Bytes::from(compressed),
             entries: vec![entry("tr-a", 1024, 0)],
         };
         assert!(inflate_small_pack(&p).is_err());
@@ -1990,7 +1990,7 @@ mod small_pack_tests {
         let p = SmallPackUpload {
             codec: "zstd".into(),
             uncompressed_size: SMALL_PACK_MAX_UNCOMPRESSED + 1,
-            payload: zstd::bulk::compress(data, 3).unwrap(),
+            payload: Bytes::from(zstd::bulk::compress(data, 3).unwrap()),
             entries: vec![entry("tr-a", full, 0)],
         };
         assert!(inflate_small_pack(&p).is_err());
@@ -2004,7 +2004,7 @@ mod small_pack_tests {
         let p = SmallPackUpload {
             codec: "zstd".into(),
             uncompressed_size: SMALL_PACK_MAX_FILE + 1,
-            payload: vec![0],
+            payload: Bytes::from(vec![0]),
             entries: vec![entry("tr-a", SMALL_PACK_MAX_FILE + 1, 0)],
         };
         assert!(inflate_small_pack(&p).is_err());
