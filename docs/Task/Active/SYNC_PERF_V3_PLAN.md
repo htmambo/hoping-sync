@@ -885,27 +885,26 @@ T0 完成前，默认套件沿用现有参数。T9 增加 `socket2` 直接依赖
 
 ### 9.1 门禁结果
 
-- 全量 `cargo test`：
-- 双模式严格 clippy：
-- `smoke_server_e2e.py` 与 `bench_sync.py --suite all`：
-- `Cargo.lock` 变化说明：
+- T0 基准脚本（2026-12-29）：`--suite default` 冒烟通过且输出键与历史一致；`--suite extra` 四场景全部通过；`--suite extra --repetitions 2` 汇总路径通过（8 runs / 4 scenarios）；`--only` 单场景通过；`python3 -m py_compile` 与 `git diff --check` 通过。
+- 基线 JSON 已保存：`/private/tmp/bench-baseline-default.json`、`/private/tmp/bench-baseline-extra.json`、`/private/tmp/bench-baseline-ranged.json`，关键中位数回填 9.2。
+- Release 二进制：`cargo build --release --locked --offline --no-default-features -p hoping-sync-client -p hoping-sync-server --bins` 通过。
 
 ### 9.2 性能 A/B 中位数对比表
 
 | 场景 | 关键参数 | 基线（当前工作树） | 本方案 | 变化 | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| 1500×16KiB 小文件首次上传 | loopback | 1.76–1.82 s | 待填 | 待填 | |
-| 1500×16KiB 小文件首次下载 | loopback | 3.54–3.87 s | 待填 | 待填 | |
-| 128 MiB 大文件上传 | loopback | 0.30–0.32 s | 待填 | 待填 | |
-| 128 MiB 大文件下载 | loopback | 0.26–0.29 s | 待填 | 待填 | |
-| `tiny_dl_4k` 5000×4KiB 下载 | loopback | 待填 | 待填 | 待填 | |
-| `tiny_dl_4k` 5000×4KiB 下载 | 中继 RTT 80ms | 待填 | 待填 | 待填 | |
-| `ranged_dl_rtt` 256 MiB | 中继 RTT 80ms / 限速 100 Mbps | 待填 | 待填 | 待填 | |
-| `smallpack_mass_upload` 2 万×1KiB | loopback / FD 峰值 | 待填 | 待填 | 待填 | |
-| `longpoll_fanout` 8 客户端 | p50 / p95 可见延迟 ms | 待填 | 待填 | 待填 | |
-| 50 万行 GC 清理微基准 | `changes` / `processed_ops` | 待填 | 待填 | 待填 | |
+| 1500×16KiB 小文件首次上传 | loopback | 1.76–1.82 s（本轮复测 1.738 s） | 待填 | 待填 | wire ≈ 24.58 MB |
+| 1500×16KiB 小文件首次下载 | loopback | 3.54–3.87 s（本轮复测 4.085 s） | 待填 | 待填 | |
+| 128 MiB 大文件上传 | loopback | 0.30–0.32 s（本轮降频前 0.61 s） | 待填 | 待填 | 见 9.3 环境说明 |
+| 128 MiB 大文件下载 | loopback | 0.26–0.29 s（本轮降频前 0.30 s） | 待填 | 待填 | |
+| `tiny_dl_4k` 5000×2–8KiB | loopback | 上传 5.69 s / 下载 16.81 s，下行 wire 25.7 MB | 待填 | 待填 | 新场景 |
+| `ranged_dl_rtt` 256 MiB | 中继 RTT 80ms / 限速 100 Mbps | 下载 41.5–48.3 s，有效 44–52 Mbps，单次尝试，wire 256 MiB 完整 | 待填 | 待填 | 新场景 |
+| `smallpack_mass_upload` 2 万×1KiB | loopback | 27.49 s（727 files/s），FD 峰值 62，残留 `.part` 0 | 待填 | 待填 | 新场景 |
+| `longpoll_fanout` 7 接收端×200 文件 | loopback，poll 200ms | p50 265 ms / p95 341 ms / max 342 ms | 待填 | 待填 | 新场景 |
+| 50 万行 GC 清理微基准 | `changes` / `processed_ops` | 未建（按需补充） | 待填 | 待填 | |
 
 ### 9.3 实测中未达预期或回退的项
 
-（如实记录未体现收益或出现退化的任务、数据与处理决定。）
-
+- **中继实现经历三次修正**：按连接独立令牌桶会线性放大多流总带宽（实测 333 Mbps > 100 上限）→ 全局令牌桶在持续满载下饿死新 TLS 握手（15s 超时、6 次重试）→ 最终采用全局 pacing 时钟 + BDP 积压准入 + 轮转调度：单次尝试完成、wire 字节精确、总带宽被限制在限速值内。
+- **会话后段机器明显降频**：128 MiB 直连上传从 0.61 s 退化到 2.25 s，256 MiB 直连 44 s；已排除残留进程（`pgrep` 为 0）与磁盘因素（余 196 GiB），疑似热限频。基线取自降频前窗口；后续 A/B 必须同窗口交替进行，禁止跨窗口比较。
+- `ranged_dl_rtt` 场景对断流具备容忍重试（进度保留在暂存区，续传只补缺失区间），`download_attempts` 计入指标。
