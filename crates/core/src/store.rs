@@ -4,7 +4,7 @@ use crate::range::RangeSet;
 use crate::rules::{path_norm, validate_relative_path};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -146,6 +146,8 @@ CREATE INDEX IF NOT EXISTS entries_live_hash_size
     ON entries(space_id, size, content_hash, entry_rev DESC) WHERE kind = 1;
 CREATE INDEX IF NOT EXISTS pending_ops_kind_created
     ON pending_ops(kind, created_at);
+CREATE INDEX IF NOT EXISTS pending_ops_kind_space_created
+    ON pending_ops(kind, space_id, created_at);
 CREATE INDEX IF NOT EXISTS processed_ops_created
     ON processed_ops(created_at);
 "#;
@@ -476,31 +478,8 @@ impl ServerStore {
         .transpose()
     }
 
-    fn entry_rev_at(db: &Connection, space_id: i64, path: &str) -> Result<Option<i64>, String> {
-        db.query_row(
-            "SELECT entry_rev FROM entries WHERE space_id=?1 AND path=?2",
-            params![space_id, path],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|err| err.to_string())
-    }
-
     pub fn entry_at(&self, space_id: i64, path: &str) -> Result<Option<EntryRecord>, String> {
         Self::current_entry(&self.conn, space_id, path)
-    }
-
-    fn live_path_taken(&self, space_id: i64, path: &str) -> Result<bool, String> {
-        let kind: Option<i32> = self
-            .conn
-            .query_row(
-                "SELECT kind FROM entries WHERE space_id=?1 AND path=?2",
-                params![space_id, path],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|err| err.to_string())?;
-        Ok(kind.is_some_and(|k| k != KIND_DELETED))
     }
 
     pub fn entries_for_space(&self, space_id: i64, include_deleted: bool) -> Result<Vec<EntryRecord>, String> {
@@ -557,8 +536,8 @@ impl ServerStore {
         // Pre-reserve every request path so conflict copies can never collide
         // with another operation's target path in the same batch.
         let mut reserved: BTreeSet<String> = ops.iter().map(|input| input.path.clone()).collect();
-        let mut seen_op_ids: BTreeSet<&str> = BTreeSet::new();
-        let mut seen_input_paths: BTreeSet<&str> = BTreeSet::new();
+        let mut seen_op_ids = HashSet::with_capacity(ops.len());
+        let mut seen_input_paths = HashSet::with_capacity(ops.len());
 
         let paths: Vec<_> = reserved.iter().cloned().collect();
         let entries = self.entries_at_many(space_id, &paths)?;
@@ -587,9 +566,6 @@ impl ServerStore {
                 space.delete_propagation,
                 &mut reserved,
             )?;
-            if matches!(input.intent, ClientIntent::Put(_) | ClientIntent::Mkdir) {
-                reserved.insert(input.path.clone());
-            }
             let kind = match (decision, &input.intent) {
                 (ServerDecision::Apply, ClientIntent::Put(meta)) => PlannedKind::PutEntry {
                     value: EntryValue { kind: KIND_FILE, size: meta.size, mtime_ns: meta.mtime_ns, hash: Some(meta.hash) },
@@ -613,20 +589,28 @@ impl ServerStore {
                 }
                 (ServerDecision::SaveAsConflict { conflict_path }, ClientIntent::Put(meta)) => {
                     let mut candidate = conflict_path;
-                    while self.live_path_taken(space_id, &candidate)? {
+                    let mut lookup = self.conn.prepare_cached("SELECT kind,entry_rev FROM entries WHERE space_id=?1 AND path=?2")
+                        .map_err(|err| err.to_string())?;
+                    let conflict_rev = loop {
+                        let entry = lookup.query_row(params![space_id, candidate], |row| {
+                            Ok((row.get::<_, i32>(0)?, row.get::<_, i64>(1)?))
+                        }).optional().map_err(|err| err.to_string())?;
+                        match entry {
+                            None => break None,
+                            Some((KIND_DELETED, rev)) => break Some(rev),
+                            Some(_) => {}
+                        }
                         candidate = crate::rules::conflict_name(
                             &input.path,
                             device,
                             &crate::hash::hex_digest(&meta.hash),
                             &mut reserved,
                         )?;
-                    }
-                    reserved.insert(candidate.clone());
-                    let conflict_rev = Self::entry_rev_at(&self.conn, space_id, &candidate)?;
+                    };
                     planned.push(PlannedOp {
                         op_id: input.op_id.clone(),
                         request_path: input.path.clone(),
-                        path: candidate.clone(),
+                        path: candidate,
                         expected_entry_rev: conflict_rev,
                         kind: PlannedKind::PutEntry {
                             value: EntryValue { kind: KIND_FILE, size: meta.size, mtime_ns: meta.mtime_ns, hash: Some(meta.hash) },
@@ -705,6 +689,25 @@ impl ServerStore {
         let mut results = Vec::with_capacity(planned.len());
         let mut mutated = false;
         let batch_now = now_secs();
+        let mut cached_result = tx.prepare_cached("SELECT result_json FROM processed_ops WHERE client_id=?1 AND op_id=?2")
+            .map_err(|err| err.to_string())?;
+        let mut entry_rev = tx.prepare_cached("SELECT entry_rev FROM entries WHERE space_id=?1 AND path=?2")
+            .map_err(|err| err.to_string())?;
+        let mut upsert_entry = tx.prepare_cached(
+            "INSERT INTO entries(space_id,path,path_norm,kind,size,mtime_ns,content_hash,entry_rev,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(space_id,path) DO UPDATE SET
+               path_norm=excluded.path_norm, kind=excluded.kind, size=excluded.size,
+               mtime_ns=excluded.mtime_ns, content_hash=excluded.content_hash,
+               entry_rev=excluded.entry_rev, updated_at=excluded.updated_at",
+        ).map_err(|err| err.to_string())?;
+        let mut insert_change = tx.prepare_cached(
+            "INSERT INTO changes(space_id,rev,path,kind,size,mtime_ns,content_hash,origin_client,filter_version,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        ).map_err(|err| err.to_string())?;
+        let mut insert_result = tx.prepare_cached(
+            "INSERT INTO processed_ops(client_id,op_id,result_json,created_at) VALUES(?1,?2,?3,?4)",
+        ).map_err(|err| err.to_string())?;
         for item in planned {
             if let Some(map) = prefetched_cache {
                 if let Some(result) = map.get(&item.op_id) {
@@ -712,9 +715,8 @@ impl ServerStore {
                     continue;
                 }
             } else {
-                let cached: Option<String> = tx
+                let cached: Option<String> = cached_result
                     .query_row(
-                        "SELECT result_json FROM processed_ops WHERE client_id=?1 AND op_id=?2",
                         params![client_id, item.op_id],
                         |row| row.get(0),
                     )
@@ -733,7 +735,8 @@ impl ServerStore {
                     None,
                 ),
                 PlannedKind::PutEntry { value, event_kind } => {
-                    let current_rev = Self::entry_rev_at(tx, space_id, &item.path)?;
+                    let current_rev = entry_rev.query_row(params![space_id, item.path], |row| row.get::<_, i64>(0))
+                        .optional().map_err(|err| err.to_string())?;
                     if current_rev != item.expected_entry_rev {
                         return Err(format!("路径在规划后已变化，批次回滚重试：{}", item.path));
                     }
@@ -744,13 +747,7 @@ impl ServerStore {
 
             if let Some((value, event_kind)) = insert_entry {
                 let size_i64 = to_i64(value.size)?;
-                tx.execute(
-                    "INSERT INTO entries(space_id,path,path_norm,kind,size,mtime_ns,content_hash,entry_rev,updated_at)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
-                     ON CONFLICT(space_id,path) DO UPDATE SET
-                       path_norm=excluded.path_norm, kind=excluded.kind, size=excluded.size,
-                       mtime_ns=excluded.mtime_ns, content_hash=excluded.content_hash,
-                       entry_rev=excluded.entry_rev, updated_at=excluded.updated_at",
+                upsert_entry.execute(
                     params![
                         space_id,
                         item.path,
@@ -764,9 +761,7 @@ impl ServerStore {
                     ],
                 )
                 .map_err(|err| format!("写入 entries 失败：{err}"))?;
-                tx.execute(
-                    "INSERT INTO changes(space_id,rev,path,kind,size,mtime_ns,content_hash,origin_client,filter_version,created_at)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                insert_change.execute(
                     params![
                         space_id,
                         result.entry_rev,
@@ -784,8 +779,7 @@ impl ServerStore {
                 mutated = true;
             }
 
-            tx.execute(
-                "INSERT INTO processed_ops(client_id,op_id,result_json,created_at) VALUES(?1,?2,?3,?4)",
+            insert_result.execute(
                 params![client_id, item.op_id, serde_json::to_string(&result).map_err(|err| err.to_string())?, batch_now],
             )
             .map_err(|err| err.to_string())?;
@@ -798,47 +792,12 @@ impl ServerStore {
     }
 
     pub fn changes_since(&self, space_id: i64, after_rev: i64, limit: usize) -> Result<Vec<ChangeRecord>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT ch.rev,ch.path,ch.kind,ch.size,ch.mtime_ns,ch.content_hash,ch.origin_client,ch.filter_version,COALESCE(c.device_name,'') \
-                 FROM changes ch LEFT JOIN clients c ON c.id=ch.origin_client \
-                 WHERE ch.space_id=?1 AND ch.rev>?2 ORDER BY ch.rev LIMIT ?3",
-            )
-            .map_err(|err| err.to_string())?;
-        let rows = stmt
-            .query_map(params![space_id, after_rev, limit as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u32>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, Option<Vec<u8>>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, String>(8)?,
-                ))
-            })
-            .map_err(|err| err.to_string())?;
-        rows.map(|row| {
-            let (rev, path, event_kind, size, mtime_ns, hash, origin_client, filter_version, origin_device) = row.map_err(|err| err.to_string())?;
-            let kind = match event_kind {
-                EVENT_DELETE => KIND_DELETED,
-                EVENT_UPSERT_DIR => KIND_DIR,
-                _ => KIND_FILE,
-            };
-            Ok(ChangeRecord {
-                rev,
-                path: path.clone(),
-                event_kind,
-                entry: EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev: rev },
-                origin_client,
-                origin_device,
-                filter_version: filter_version as u32,
-            })
-        })
-        .collect()
+        let mut changes = Vec::new();
+        visit_changes(&self.conn, space_id, after_rev, i64::MAX, limit, |change| {
+            changes.push(change);
+            true
+        })?;
+        Ok(changes)
     }
 
     pub fn open_ingest(&mut self, spec: &IngestSpec) -> Result<(), String> {
@@ -850,33 +809,33 @@ impl ServerStore {
     }
 
     pub fn prepare_ingest_batch(&mut self, specs: &[IngestSpec]) -> Result<Vec<bool>, String> {
-        let mut fresh = Vec::with_capacity(specs.len());
         if specs.is_empty() {
-            return Ok(fresh);
+            return Ok(Vec::new());
         }
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
-        let mut insert = tx.prepare(
+        let mut insert = tx.prepare_cached(
             "INSERT INTO ingest_sessions(transfer_id,space_id,target_path,expected_size,expected_hash,mtime_ns,temp_path,updated_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(transfer_id) DO NOTHING"
         ).map_err(|err| err.to_string())?;
         let now = now_secs();
-        for spec in specs {
+        let mut fresh = vec![true; specs.len()];
+        let mut existing = Vec::new();
+        for (index, spec) in specs.iter().enumerate() {
             let inserted = insert.execute(params![
                 spec.transfer_id, spec.space_id, spec.target_path, to_i64(spec.expected_size)?,
                 spec.expected_hash.as_slice(), spec.mtime_ns, spec.temp_path, now,
             ]).map_err(|err| err.to_string())?;
-            if inserted == 1 {
-                fresh.push(true);
-                continue;
+            if inserted == 0 {
+                existing.push(index);
             }
-            let info = query_ingest_info(&tx, &spec.transfer_id)?.ok_or("上传会话不存在")?;
-            if info.space_id != spec.space_id || info.target_path != spec.target_path || info.temp_path != spec.temp_path
-                || info.expected_size != spec.expected_size || info.expected_hash != spec.expected_hash {
-                return Err("同一 transfer_id 对应了不同的上传目标或内容".into());
-            }
-            fresh.push(info.received_bytes == 0 && info.state == 0);
         }
         drop(insert);
+        if !existing.is_empty() {
+            let resumed: Vec<_> = existing.iter().map(|&index| &specs[index]).collect();
+            for (index, empty) in existing.into_iter().zip(check_ingest_sessions(&tx, &resumed)?) {
+                fresh[index] = empty;
+            }
+        }
         tx.commit().map_err(|err| err.to_string())?;
         Ok(fresh)
     }
@@ -1083,6 +1042,14 @@ impl ServerStore {
 
     pub fn batch_journals(&self) -> Result<Vec<(String, String)>, String> {
         query_batch_journals(&self.conn)
+    }
+
+    pub fn batch_journals_for_space(&self, space_id: i64) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT op_id,payload_json FROM pending_ops WHERE kind='client_batch' AND space_id=?1 ORDER BY created_at,op_id",
+        ).map_err(|err| err.to_string())?;
+        let rows = stmt.query_map([space_id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
     }
 
     pub fn ingest_info(&self, transfer_id: &str) -> Result<Option<IngestInfo>, String> {
@@ -1375,27 +1342,7 @@ impl ServerStore {
     }
 
     pub fn live_entries_page(&self, space_id: i64, after_path: &str, limit: usize) -> Result<Vec<EntryRecord>, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 AND path>?2 ORDER BY path LIMIT ?3")
-            .map_err(|err| err.to_string())?;
-        let rows = stmt
-            .query_map(params![space_id, after_path, limit as i64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i32>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<Vec<u8>>>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })
-            .map_err(|err| err.to_string())?;
-        rows.map(|row| {
-            let (path, kind, size, mtime_ns, hash, entry_rev) = row.map_err(|err| err.to_string())?;
-            Ok(EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev })
-        })
-        .collect()
+        query_live_page(&self.conn, space_id, after_path, limit)
     }
 }
 
@@ -1548,7 +1495,78 @@ pub struct PrefillLeaf {
     pub hash: Digest,
 }
 
+pub struct IngestPrefill {
+    pub basis_path: String,
+    pub basis_rev: i64,
+    pub leaves: Option<Vec<PrefillLeaf>>,
+}
+
 impl ServerStore {
+    pub fn apply_ingest_prefills(
+        &mut self, space_id: i64, specs: &[IngestSpec], copies: &[Option<IngestPrefill>],
+    ) -> Result<Vec<Vec<(u64, u64)>>, String> {
+        use crate::hash::LEAF_SIZE;
+        if specs.len() != copies.len() || specs.iter().any(|spec| spec.space_id != space_id) {
+            return Err("预填批次与上传会话不匹配".into());
+        }
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let fresh = check_ingest_sessions(&tx, &specs.iter().collect::<Vec<_>>())?;
+        let paths: Vec<_> = copies.iter().flatten().map(|copy| copy.basis_path.clone()).collect();
+        let entries = query_entries_at_many(&tx, space_id, &paths)?;
+        let ids: Vec<_> = specs.iter().map(|spec| &spec.transfer_id).collect();
+        let mut ranges = vec![Vec::new(); specs.len()];
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT ids.key, ranges.start, ranges.end FROM json_each(?1) AS ids
+                 CROSS JOIN ingest_ranges AS ranges ON ranges.transfer_id=ids.value"
+            ).map_err(|err| err.to_string())?;
+            let rows = stmt.query_map([serde_json::to_string(&ids).map_err(|err| err.to_string())?], |row| {
+                Ok((row.get::<_, u32>(0)? as usize, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+            }).map_err(|err| err.to_string())?;
+            for row in rows {
+                let (index, start, end) = row.map_err(|err| err.to_string())?;
+                ranges[index].push((from_i64(start)?, from_i64(end)?));
+            }
+        }
+        let mut missing = Vec::with_capacity(specs.len());
+        {
+            let mut insert_range = tx.prepare_cached("INSERT INTO ingest_ranges(transfer_id,start,end) VALUES(?1,?2,?3)").map_err(|err| err.to_string())?;
+            let mut insert_chunk = tx.prepare_cached("INSERT INTO ingest_chunks(transfer_id,idx,offset,size,leaf_hash) VALUES(?1,?2,?3,?4,?5)").map_err(|err| err.to_string())?;
+            let mut update = tx.prepare_cached("UPDATE ingest_sessions SET received_bytes=?2, updated_at=?3 WHERE transfer_id=?1").map_err(|err| err.to_string())?;
+            let now = now_secs();
+            for (index, existing) in ranges.into_iter().enumerate() {
+                let spec = &specs[index];
+                let tid = &spec.transfer_id;
+                let mut covered = RangeSet::new();
+                covered.insert_sorted_batch(existing);
+                if let Some(copy) = copies[index].as_ref().filter(|copy| {
+                    fresh[index] && covered.ranges().is_empty() && entries.get(&copy.basis_path)
+                        .is_some_and(|entry| entry.kind == KIND_FILE && entry.entry_rev == copy.basis_rev)
+                }) {
+                    if let Some(leaves) = &copy.leaves {
+                        for leaf in leaves {
+                            if !leaf.offset.is_multiple_of(LEAF_SIZE) || leaf.len == 0
+                                || leaf.len != LEAF_SIZE.min(spec.expected_size.saturating_sub(leaf.offset)) {
+                                return Err("预填叶块偏移或长度非法".into());
+                            }
+                            insert_chunk.execute(params![tid, to_i64(leaf.offset / LEAF_SIZE)?, to_i64(leaf.offset)?, to_i64(leaf.len)?, leaf.hash.as_slice()]).map_err(|err| err.to_string())?;
+                        }
+                        covered.insert_sorted_batch(leaves.iter().map(|leaf| (leaf.offset, leaf.offset + leaf.len)));
+                    } else {
+                        covered.insert(0, spec.expected_size);
+                    }
+                    for &(start, end) in covered.ranges() {
+                        insert_range.execute(params![tid, to_i64(start)?, to_i64(end)?]).map_err(|err| err.to_string())?;
+                    }
+                    update.execute(params![tid, to_i64(covered.covered_bytes())?, now]).map_err(|err| err.to_string())?;
+                }
+                missing.push(covered.missing_ranges(spec.expected_size));
+            }
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(missing)
+    }
+
     /// Prefills server-materialized unchanged leaves into a fresh ingest session.
     /// Fails if the session already has recorded byte ranges, so partial network
     /// progress can never be clobbered by basis copying.
@@ -1586,26 +1604,7 @@ impl ServerStore {
     }
 
     pub fn cached_block_hashes(&self, content_hash: Digest, expected_size: u64) -> Result<Option<Vec<Digest>>, String> {
-        use crate::hash::expected_leaves;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT block_index, size, leaf_hash FROM file_blocks WHERE content_hash=?1 ORDER BY block_index")
-            .map_err(|err| err.to_string())?;
-        let rows = stmt.query_map(params![content_hash.as_slice()], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?))
-        }).map_err(|err| err.to_string())?;
-        let mut out = Vec::new();
-        for (pos, row) in rows.enumerate() {
-            let (idx, size, blob) = row.map_err(|err| err.to_string())?;
-            if idx as u64 != pos as u64 || from_i64(size)? != expected_size {
-                return Ok(None);
-            }
-            out.push(digest_from_slice(&blob)?);
-        }
-        if out.len() as u64 != expected_leaves(expected_size) {
-            return Ok(None);
-        }
-        Ok(Some(out))
+        query_cached_block_hashes(&self.conn, content_hash, expected_size)
     }
 
     pub fn save_block_hashes(&mut self, content_hash: Digest, size: u64, hashes: &[Digest]) -> Result<(), String> {
@@ -1624,10 +1623,40 @@ impl ServerStore {
         tx.commit().map_err(|err| err.to_string())
     }
 
-    pub fn prune_file_blocks(&self) -> Result<usize, String> {
-        self.conn
-            .execute("DELETE FROM file_blocks WHERE content_hash NOT IN (SELECT content_hash FROM entries WHERE kind=1 AND content_hash IS NOT NULL)", [])
-            .map_err(|err| err.to_string())
+    pub fn live_file_hashes(&self) -> Result<HashSet<Digest>, String> {
+        query_live_file_hashes(&self.conn)
+    }
+
+    pub fn prune_file_blocks_batch(
+        &mut self, after: Option<(Digest, i64)>, live: &HashSet<Digest>, limit: usize,
+    ) -> Result<Option<(Digest, i64)>, String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let (hash, index) = after.unwrap_or(([0; 32], -1));
+        let mut last = None;
+        let mut stale = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT content_hash,block_index FROM file_blocks WHERE (content_hash,block_index)>(?1,?2)
+                 ORDER BY content_hash,block_index LIMIT ?3"
+            ).map_err(|err| err.to_string())?;
+            let mut rows = stmt.query(params![hash.as_slice(), index, limit as i64]).map_err(|err| err.to_string())?;
+            while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+                let key = digest_from_slice(row.get_ref(0).map_err(|err| err.to_string())?.as_blob().map_err(|err| err.to_string())?)?;
+                let block: i64 = row.get(1).map_err(|err| err.to_string())?;
+                if !live.contains(&key) {
+                    stale.push((key, block));
+                }
+                last = Some((key, block));
+            }
+        }
+        {
+            let mut delete = tx.prepare_cached("DELETE FROM file_blocks WHERE content_hash=?1 AND block_index=?2").map_err(|err| err.to_string())?;
+            for (key, block) in stale {
+                delete.execute(params![key.as_slice(), block]).map_err(|err| err.to_string())?;
+            }
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(last)
     }
 
     pub fn find_live_file_by_hash(&self, space_id: i64, size: u64, hash: Digest) -> Result<Option<EntryRecord>, String> {
@@ -1709,32 +1738,28 @@ impl ServerStore {
             .optional()
             .map_err(|err| err.to_string())?
             .ok_or("Space 不存在")?;
-        // Lowest revision that must survive. With nothing inside the window every
-        // event may go; `head_rev + 1` is then the (exclusive) end of the prefix.
-        let keep_rev: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MIN(rev), ?2) FROM changes WHERE space_id=?1 AND created_at>=?3",
-                params![space_id, head_rev.saturating_add(1), keep_from],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|err| err.to_string())?;
-        let deleted = if keep_rev <= current_min {
-            0
-        } else {
-            tx.execute(
-                "DELETE FROM changes WHERE (space_id, rev) IN ( \
-                     SELECT space_id, rev FROM changes \
-                     WHERE space_id=?1 AND rev>=?2 AND rev<?3 \
-                     ORDER BY rev ASC LIMIT ?4)",
-                params![space_id, current_min, keep_rev, batch as i64],
-            )
-            .map_err(|err| err.to_string())?
-        };
+        let mut last_expired = None;
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT rev,created_at FROM changes WHERE space_id=?1 AND rev>=?2 ORDER BY rev LIMIT ?3"
+            ).map_err(|err| err.to_string())?;
+            let mut rows = stmt.query(params![space_id, current_min, batch as i64]).map_err(|err| err.to_string())?;
+            while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+                if row.get::<_, i64>(1).map_err(|err| err.to_string())? >= keep_from {
+                    break;
+                }
+                last_expired = Some(row.get::<_, i64>(0).map_err(|err| err.to_string())?);
+            }
+        }
+        let Some(last_expired) = last_expired else { return Ok(0) };
+        let deleted = tx.execute(
+            "DELETE FROM changes WHERE space_id=?1 AND rev BETWEEN ?2 AND ?3",
+            params![space_id, current_min, last_expired],
+        ).map_err(|err| err.to_string())?;
         if deleted > 0 {
-            // Oldest event still stored; the log is empty once everything is gone.
-            let new_min: i64 = tx
-                .query_row("SELECT COALESCE(MIN(rev), ?2) FROM changes WHERE space_id=?1", params![space_id, head_rev], |row| row.get::<_, i64>(0))
-                .map_err(|err| err.to_string())?
+            let new_min = tx.query_row(
+                "SELECT rev FROM changes WHERE space_id=?1 ORDER BY rev LIMIT 1", [space_id], |row| row.get::<_, i64>(0),
+            ).optional().map_err(|err| err.to_string())?.unwrap_or(head_rev)
                 .max(current_min)
                 .min(head_rev);
             tx.execute("UPDATE spaces SET min_change_rev=?2 WHERE id=?1", params![space_id, new_min])
@@ -1750,31 +1775,192 @@ impl ServerStore {
     /// comfortably longer than any realistic offline replay.
     pub fn prune_processed_ops(&mut self, before_ts: i64, batch: usize) -> Result<usize, String> {
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
-        let deleted = tx
-            .execute(
-                // The table is WITHOUT ROWID (key: client_id, op_id), so the batch
-                // is selected by its primary key rather than by rowid.
-                "DELETE FROM processed_ops WHERE (client_id, op_id) IN ( \
-                     SELECT client_id, op_id FROM processed_ops WHERE created_at<?1 LIMIT ?2)",
-                params![before_ts, batch as i64],
-            )
-            .map_err(|err| err.to_string())?;
+        let expired = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT client_id,op_id FROM processed_ops WHERE created_at<?1 ORDER BY created_at LIMIT ?2"
+            ).map_err(|err| err.to_string())?;
+            let rows = stmt.query_map(params![before_ts, batch as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }).map_err(|err| err.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?
+        };
+        {
+            let mut delete = tx.prepare_cached("DELETE FROM processed_ops WHERE client_id=?1 AND op_id=?2").map_err(|err| err.to_string())?;
+            for (client, op) in &expired {
+                delete.execute(params![client, op]).map_err(|err| err.to_string())?;
+            }
+        }
         tx.commit().map_err(|err| err.to_string())?;
-        Ok(deleted)
+        Ok(expired.len())
+    }
+
+    pub fn prune_tombstones_batch(&mut self, space_id: i64, after: &str, batch: usize) -> Result<Option<String>, String> {
+        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
+        let boundary = query_min_change_rev(&tx, space_id)?;
+        if boundary == 0 || query_has_journals(&tx, space_id)? {
+            return Ok(None);
+        }
+        let mut last = None;
+        let mut stale = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT path,kind,entry_rev FROM entries WHERE space_id=?1 AND path>?2 ORDER BY path LIMIT ?3"
+            ).map_err(|err| err.to_string())?;
+            let mut rows = stmt.query(params![space_id, after, batch as i64]).map_err(|err| err.to_string())?;
+            while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+                let path: String = row.get(0).map_err(|err| err.to_string())?;
+                if row.get::<_, i32>(1).map_err(|err| err.to_string())? == KIND_DELETED
+                    && row.get::<_, i64>(2).map_err(|err| err.to_string())? < boundary {
+                    stale.push(path.clone());
+                }
+                last = Some(path);
+            }
+        }
+        {
+            let mut delete = tx.prepare_cached("DELETE FROM entries WHERE space_id=?1 AND path=?2 AND kind=3 AND entry_rev<?3").map_err(|err| err.to_string())?;
+            for path in stale {
+                delete.execute(params![space_id, path, boundary]).map_err(|err| err.to_string())?;
+            }
+        }
+        tx.commit().map_err(|err| err.to_string())?;
+        Ok(last)
     }
 
     pub fn has_space_journals(&self, space_id: i64) -> Result<bool, String> {
-        self.conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pending_ops WHERE kind='client_batch' AND space_id=?1)",
-                params![space_id],
-                |row| row.get(0),
-            )
-            .map_err(|err| err.to_string())
+        query_has_journals(&self.conn, space_id)
+    }
+
+    pub fn pull_changes(&self, space_id: i64, cursor: i64, filter: u32, apply_per_page: bool, visit: impl FnMut(ChangeRecord) -> bool) -> Result<Option<PullState>, String> {
+        pull_changes_tx(&self.conn, space_id, cursor, filter, apply_per_page, visit)
+    }
+
+    pub fn stream_snapshot(&self, space_id: i64, limit: usize, emit: impl FnMut(&SpaceRecord, Vec<EntryRecord>, bool) -> Result<(), String>) -> Result<(), String> {
+        stream_snapshot_tx(&self.conn, space_id, limit, emit)
     }
 }
 
 // ─── Module-level read helpers (shared by ServerStore and ServerStoreReader) ───
+
+pub struct PullState {
+    pub space: SpaceRecord,
+    pub need_snapshot: bool,
+}
+
+fn query_has_journals(conn: &Connection, space_id: i64) -> Result<bool, String> {
+    conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM pending_ops WHERE kind='client_batch' AND space_id=?1)")
+        .and_then(|mut stmt| stmt.query_row([space_id], |row| row.get(0)))
+        .map_err(|err| err.to_string())
+}
+
+fn visit_changes(
+    conn: &Connection, space_id: i64, after: i64, head: i64, limit: usize, mut visit: impl FnMut(ChangeRecord) -> bool,
+) -> Result<(), String> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT ch.rev,ch.path,ch.kind,ch.size,ch.mtime_ns,ch.content_hash,ch.origin_client,ch.filter_version,COALESCE(c.device_name,'')
+         FROM changes ch LEFT JOIN clients c ON c.id=ch.origin_client
+         WHERE ch.space_id=?1 AND ch.rev>?2 AND ch.rev<=?3 ORDER BY ch.rev LIMIT ?4",
+    ).map_err(|err| err.to_string())?;
+    let mut rows = stmt.query(params![space_id, after, head, i64::try_from(limit).unwrap_or(i64::MAX)]).map_err(|err| err.to_string())?;
+    while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+        let rev = row.get(0).map_err(|err| err.to_string())?;
+        let path: String = row.get(1).map_err(|err| err.to_string())?;
+        let event_kind = row.get(2).map_err(|err| err.to_string())?;
+        let kind = match event_kind {
+            EVENT_DELETE => KIND_DELETED,
+            EVENT_UPSERT_DIR => KIND_DIR,
+            _ => KIND_FILE,
+        };
+        let entry = EntryRecord {
+            path: path.clone(), kind, entry_rev: rev,
+            size: row.get(3).map_err(|err| err.to_string())?,
+            mtime_ns: row.get(4).map_err(|err| err.to_string())?,
+            content_hash: digest_opt(row.get(5).map_err(|err| err.to_string())?)?,
+        };
+        if !visit(ChangeRecord {
+            rev, path, event_kind, entry,
+            origin_client: row.get(6).map_err(|err| err.to_string())?,
+            filter_version: row.get(7).map_err(|err| err.to_string())?,
+            origin_device: row.get(8).map_err(|err| err.to_string())?,
+        }) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn pull_changes_tx(
+    conn: &Connection, space_id: i64, mut cursor: i64, filter: u32, apply_per_page: bool, mut visit: impl FnMut(ChangeRecord) -> bool,
+) -> Result<Option<PullState>, String> {
+    let tx = conn.unchecked_transaction().map_err(|err| err.to_string())?;
+    if query_has_journals(&tx, space_id)? {
+        return Ok(None);
+    }
+    let space = query_space_by_id(&tx, space_id)?.ok_or("Space 不存在")?;
+    let mut need_snapshot = filter != space.filter_version || cursor < 0 || cursor > space.head_rev || cursor < query_min_change_rev(&tx, space_id)?;
+    if !need_snapshot && cursor < space.head_rev {
+        let page_start = cursor;
+        let mut page_full = false;
+        visit_changes(&tx, space_id, cursor, space.head_rev, usize::MAX, |change| {
+            if change.rev != cursor + 1 {
+                return false;
+            }
+            let rev = change.rev;
+            if !visit(change) {
+                page_full = true;
+                return false;
+            }
+            cursor = rev;
+            true
+        })?;
+        need_snapshot = !page_full && cursor != space.head_rev;
+        if page_full && apply_per_page {
+            need_snapshot = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM changes ch JOIN entries entry
+                 ON entry.space_id=ch.space_id AND entry.path=ch.path
+                 WHERE ch.space_id=?1 AND ch.rev>?2 AND ch.rev<=?3 AND entry.entry_rev>?3)"
+            ).and_then(|mut stmt| stmt.query_row(params![space_id, page_start, cursor], |row| row.get(0)))
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    tx.commit().map_err(|err| err.to_string())?;
+    Ok(Some(PullState { space, need_snapshot }))
+}
+
+fn query_live_page(conn: &Connection, space_id: i64, after: &str, limit: usize) -> Result<Vec<EntryRecord>, String> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND kind != 3 AND path>?2 ORDER BY path LIMIT ?3",
+    ).map_err(|err| err.to_string())?;
+    let mut rows = stmt.query(params![space_id, after, limit as i64]).map_err(|err| err.to_string())?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+        entries.push(read_entry(row)?);
+    }
+    Ok(entries)
+}
+
+fn stream_snapshot_tx(
+    conn: &Connection, space_id: i64, limit: usize, mut emit: impl FnMut(&SpaceRecord, Vec<EntryRecord>, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    if limit == 0 || limit >= i64::MAX as usize {
+        return Err("快照分页大小无效".into());
+    }
+    let tx = conn.unchecked_transaction().map_err(|err| err.to_string())?;
+    let space = query_space_by_id(&tx, space_id)?.ok_or("Space 不存在")?;
+    let mut after = String::new();
+    loop {
+        let mut entries = query_live_page(&tx, space_id, &after, limit + 1)?;
+        let done = entries.len() <= limit;
+        if !done {
+            entries.truncate(limit);
+            after.clone_from(&entries[limit - 1].path);
+        }
+        emit(&space, entries, done)?;
+        if done {
+            break;
+        }
+    }
+    tx.commit().map_err(|err| err.to_string())
+}
 
 fn query_space_by_id(conn: &Connection, id: i64) -> Result<Option<SpaceRecord>, String> {
     conn.query_row(
@@ -1800,6 +1986,62 @@ fn query_authenticate_token(conn: &Connection, token: &str, space_id: i64) -> Re
     )
     .optional()
     .map_err(|err| err.to_string())
+}
+
+fn query_live_file_hashes(conn: &Connection) -> Result<HashSet<Digest>, String> {
+    let mut stmt = conn.prepare_cached("SELECT content_hash FROM entries WHERE kind=1 AND content_hash IS NOT NULL").map_err(|err| err.to_string())?;
+    let mut rows = stmt.query([]).map_err(|err| err.to_string())?;
+    let mut live = HashSet::new();
+    while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+        live.insert(digest_from_slice(row.get_ref(0).map_err(|err| err.to_string())?.as_blob().map_err(|err| err.to_string())?)?);
+    }
+    Ok(live)
+}
+
+fn query_cached_block_hashes(conn: &Connection, content_hash: Digest, expected_size: u64) -> Result<Option<Vec<Digest>>, String> {
+    use crate::hash::expected_leaves;
+    let mut stmt = conn.prepare_cached("SELECT block_index, size, leaf_hash FROM file_blocks WHERE content_hash=?1 ORDER BY block_index")
+        .map_err(|err| err.to_string())?;
+    let rows = stmt.query_map(params![content_hash.as_slice()], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Vec<u8>>(2)?))
+    }).map_err(|err| err.to_string())?;
+    let mut out = Vec::new();
+    for (pos, row) in rows.enumerate() {
+        let (idx, size, blob) = row.map_err(|err| err.to_string())?;
+        if idx as u64 != pos as u64 || from_i64(size)? != expected_size {
+            return Ok(None);
+        }
+        out.push(digest_from_slice(&blob)?);
+    }
+    if out.len() as u64 != expected_leaves(expected_size) {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+fn check_ingest_sessions(conn: &Connection, specs: &[&IngestSpec]) -> Result<Vec<bool>, String> {
+    let ids: Vec<_> = specs.iter().map(|spec| &spec.transfer_id).collect();
+    let mut stmt = conn.prepare_cached(
+        "SELECT sessions.space_id, sessions.target_path, sessions.temp_path, sessions.expected_size,
+                sessions.expected_hash, sessions.state, sessions.received_bytes
+         FROM json_each(?1) AS ids LEFT JOIN ingest_sessions AS sessions ON sessions.transfer_id=ids.value
+         ORDER BY ids.key"
+    ).map_err(|err| err.to_string())?;
+    let mut rows = stmt.query([serde_json::to_string(&ids).map_err(|err| err.to_string())?]).map_err(|err| err.to_string())?;
+    let mut fresh = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let row = rows.next().map_err(|err| err.to_string())?.ok_or("上传会话不存在")?;
+        if row.get::<_, Option<i64>>(0).map_err(|err| err.to_string())? != Some(spec.space_id)
+            || row.get::<_, String>(1).map_err(|err| err.to_string())? != spec.target_path
+            || row.get::<_, String>(2).map_err(|err| err.to_string())? != spec.temp_path
+            || row.get::<_, i64>(3).map_err(|err| err.to_string())? != to_i64(spec.expected_size)?
+            || row.get::<_, Vec<u8>>(4).map_err(|err| err.to_string())? != spec.expected_hash {
+            return Err("同一 transfer_id 对应了不同的上传目标或内容".into());
+        }
+        fresh.push(row.get::<_, i32>(5).map_err(|err| err.to_string())? == 0
+            && row.get::<_, i64>(6).map_err(|err| err.to_string())? == 0);
+    }
+    Ok(fresh)
 }
 
 fn query_ingest_info(conn: &Connection, transfer_id: &str) -> Result<Option<IngestInfo>, String> {
@@ -1891,10 +2133,10 @@ fn query_live_entries_under(conn: &Connection, space_id: i64, root: &str) -> Res
     }
     // Two primary-key queries (point lookup + B-Tree range scan) avoid the OR
     // optimizer fallback and never scan unrelated prefixes like "dir2".
-    let mut by_path: std::collections::BTreeMap<String, EntryRecord> = std::collections::BTreeMap::new();
+    let mut entries = Vec::new();
     if let Some(row) = ServerStore::current_entry(conn, space_id, root)? {
         if row.kind != KIND_DELETED {
-            by_path.insert(row.path.clone(), row);
+            entries.push(row);
         }
     }
     // '/' (0x2F) + 1 == '0' (0x30): [root + "/", root + "0") is the exact subtree prefix range.
@@ -1905,44 +2147,38 @@ fn query_live_entries_under(conn: &Connection, space_id: i64, root: &str) -> Res
         .map_err(|err| err.to_string())?;
     let rows = stmt.query_map(params![space_id, lo, hi], mapper).map_err(|err| err.to_string())?;
     for row in rows {
-        let rec = to_record(row.map_err(|err| err.to_string())?)?;
-        by_path.insert(rec.path.clone(), rec);
+        entries.push(to_record(row.map_err(|err| err.to_string())?)?);
     }
-    Ok(by_path.into_values().collect())
+    Ok(entries)
 }
 
+const ENTRIES_AT_MANY: &str = "SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries
+    WHERE space_id=?1 AND path IN (SELECT value FROM json_each(?2))";
+
 fn query_entries_at_many(conn: &Connection, space_id: i64, paths: &[String]) -> Result<std::collections::HashMap<String, EntryRecord>, String> {
-    let mut out = std::collections::HashMap::new();
+    let mut out = std::collections::HashMap::with_capacity(paths.len());
     if paths.is_empty() {
         return Ok(out);
     }
-    for chunk in paths.chunks(500) {
-        let placeholders = chunk.iter().enumerate().map(|(i, _)| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT path,kind,size,mtime_ns,content_hash,entry_rev FROM entries WHERE space_id=?1 AND path IN ({placeholders})");
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(chunk.len() + 1);
-        params_vec.push(Box::new(space_id));
-        for p in chunk {
-            params_vec.push(Box::new(p.clone()));
-        }
-        let mut stmt = conn.prepare(&sql).map_err(|err| err.to_string())?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params_vec.iter().map(|b| b.as_ref())), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i32>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<Vec<u8>>>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })
-            .map_err(|err| err.to_string())?;
-        for row in rows {
-            let (path, kind, size, mtime_ns, hash, entry_rev) = row.map_err(|err| err.to_string())?;
-            out.insert(path.clone(), EntryRecord { path, kind, size, mtime_ns, content_hash: digest_opt(hash)?, entry_rev });
-        }
+    let paths_json = serde_json::to_string(paths).map_err(|err| err.to_string())?;
+    let mut stmt = conn.prepare_cached(ENTRIES_AT_MANY).map_err(|err| err.to_string())?;
+    let mut rows = stmt.query(params![space_id, paths_json]).map_err(|err| err.to_string())?;
+    while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+        let entry = read_entry(row)?;
+        out.insert(entry.path.clone(), entry);
     }
     Ok(out)
+}
+
+fn read_entry(row: &rusqlite::Row<'_>) -> Result<EntryRecord, String> {
+    Ok(EntryRecord {
+        path: row.get(0).map_err(|err| err.to_string())?,
+        kind: row.get(1).map_err(|err| err.to_string())?,
+        size: row.get(2).map_err(|err| err.to_string())?,
+        mtime_ns: row.get(3).map_err(|err| err.to_string())?,
+        content_hash: digest_opt(row.get(4).map_err(|err| err.to_string())?)?,
+        entry_rev: row.get(5).map_err(|err| err.to_string())?,
+    })
 }
 
 fn query_find_live_file_by_hash(conn: &Connection, space_id: i64, size: u64, hash: Digest) -> Result<Option<EntryRecord>, String> {
@@ -1960,24 +2196,21 @@ fn query_find_live_file_by_hash(conn: &Connection, space_id: i64, size: u64, has
     .transpose()
 }
 
+const PROCESSED_RESULTS: &str = "SELECT op_id, result_json FROM processed_ops
+    WHERE client_id=?1 AND op_id IN (SELECT value FROM json_each(?2))";
+
 fn query_processed_results(conn: &Connection, client_id: &str, op_ids: &[String]) -> Result<std::collections::HashMap<String, OpResult>, String> {
-    if op_ids.is_empty() {
-        return Ok(std::collections::HashMap::new());
-    }
     let mut out = std::collections::HashMap::new();
-    for chunk in op_ids.chunks(500) {
-        let placeholders = chunk.iter().enumerate().map(|(i, _)| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT op_id, result_json FROM processed_ops WHERE client_id=?1 AND op_id IN ({placeholders})");
-        let mut stmt = conn.prepare(&sql).map_err(|err| err.to_string())?;
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::with_capacity(chunk.len() + 1);
-        params_vec.push(Box::new(client_id.to_string()));
-        for id in chunk { params_vec.push(Box::new(id.clone())); }
-        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter().map(|b| b.as_ref())), |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))
-            .map_err(|err| err.to_string())?;
-        for row in rows {
-            let (op_id, json) = row.map_err(|err| err.to_string())?;
-            out.entry(op_id).or_insert_with(|| serde_json::from_str(&json).expect("stored result_json must be valid"));
-        }
+    if op_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids_json = serde_json::to_string(op_ids).map_err(|err| err.to_string())?;
+    let mut stmt = conn.prepare_cached(PROCESSED_RESULTS).map_err(|err| err.to_string())?;
+    let rows = stmt.query_map(params![client_id, ids_json], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|err| err.to_string())?;
+    for row in rows {
+        let (op_id, json) = row.map_err(|err| err.to_string())?;
+        out.insert(op_id, serde_json::from_str(&json).map_err(|err| format!("已处理操作记录损坏：{err}"))?);
     }
     Ok(out)
 }
@@ -2068,6 +2301,18 @@ impl ServerStoreReader {
         }
     }
 
+    pub fn live_entries_under(&self, space_id: i64, root: &str) -> Result<Vec<EntryRecord>, String> {
+        self.with_conn(|conn| query_live_entries_under(conn, space_id, root))
+    }
+
+    pub fn live_file_hashes(&self) -> Result<HashSet<Digest>, String> {
+        self.with_conn(query_live_file_hashes)
+    }
+
+    pub fn cached_block_hashes(&self, content_hash: Digest, expected_size: u64) -> Result<Option<Vec<Digest>>, String> {
+        self.with_conn(|conn| query_cached_block_hashes(conn, content_hash, expected_size))
+    }
+
     pub fn space_by_id(&self, id: i64) -> Result<Option<SpaceRecord>, String> {
         self.with_conn(|c| query_space_by_id(c, id))
     }
@@ -2117,16 +2362,15 @@ impl ServerStoreReader {
     }
 
     pub fn has_space_journals(&self, space_id: i64) -> Result<bool, String> {
-        self.with_conn(|c| {
-            let found: bool = c
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pending_ops WHERE kind='client_batch' AND space_id=?1)",
-                    params![space_id],
-                    |row| row.get(0),
-                )
-                .map_err(|err| err.to_string())?;
-            Ok(found)
-        })
+        self.with_conn(|conn| query_has_journals(conn, space_id))
+    }
+
+    pub fn pull_changes(&self, space_id: i64, cursor: i64, filter: u32, apply_per_page: bool, visit: impl FnMut(ChangeRecord) -> bool) -> Result<Option<PullState>, String> {
+        self.with_conn(|conn| pull_changes_tx(conn, space_id, cursor, filter, apply_per_page, visit))
+    }
+
+    pub fn stream_snapshot(&self, space_id: i64, limit: usize, emit: impl FnMut(&SpaceRecord, Vec<EntryRecord>, bool) -> Result<(), String>) -> Result<(), String> {
+        self.with_conn(|conn| stream_snapshot_tx(conn, space_id, limit, emit))
     }
 }
 
@@ -2148,6 +2392,92 @@ mod tests {
             base_hash,
             intent: ClientIntent::Put(FileMeta { size: 100, mtime_ns: 1234, hash: [hash_id; 32] }),
         }
+    }
+
+    #[test]
+    fn snapshot_streaming_pages_match_snapshot_entries_during_concurrent_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = ServerStore::open(&temp.path().join("db.sqlite"), true).unwrap();
+        let space = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        let reader = store.reader().unwrap();
+        reader.stream_snapshot(space, 1000, |state, rows, done| {
+            assert!(done && rows.is_empty() && state.head_rev == 0);
+            Ok(())
+        }).unwrap();
+        let ops: Vec<_> = (0..10_006).map(|index| put_op(&format!("seed-{index}"), &format!("file-{index}"), 1, None)).collect();
+        let planned = store.plan_client_batch(space, 1, "pc", &ops).unwrap();
+        store.commit_planned(space, "pc", 1, &planned).unwrap();
+        store.apply_external_changes(space, &[], &["file-3".into()]).unwrap();
+        let (head, expected) = store.snapshot_entries(space).unwrap();
+        assert_eq!(expected.len(), 10_005);
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        reader.stream_snapshot(space, 1000, |state, rows, done| {
+            pages += 1;
+            assert_eq!((state.head_rev, state.filter_version, state.filter_json.as_str()), (head, 1, "{}"));
+            assert_eq!(done, pages == 11);
+            if pages == 1 {
+                store.apply_external_changes(space, &[], &["file-9999".into()])?;
+            }
+            seen.extend(rows);
+            Ok(())
+        }).unwrap();
+        assert_eq!(seen, expected);
+        assert_eq!(store.snapshot_entries(space).unwrap().0, head + 1);
+    }
+
+    #[test]
+    fn batch_queries_match_individual_lookups_and_use_indexes() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        let ops: Vec<_> = (0..2000).map(|index| put_op(&format!("op-{index}"), &format!("文件-{index}.txt"), 1, None)).collect();
+        let planned = store.plan_client_batch(space, 1, "pc", &ops).unwrap();
+        let committed = store.commit_planned(space, "pc", 1, &planned).unwrap();
+        let paths: Vec<_> = ops.iter().map(|op| op.path.clone()).collect();
+        let ids: Vec<_> = ops.iter().map(|op| op.op_id.clone()).collect();
+        for count in [0, 1, 500, 501, 2000] {
+            let entries = store.entries_at_many(space, &paths[..count]).unwrap();
+            let results = store.processed_results("pc", &ids[..count]).unwrap();
+            assert_eq!((entries.len(), results.len()), (count, count));
+            for index in 0..count {
+                assert_eq!(entries[&paths[index]], store.entry_at(space, &paths[index]).unwrap().unwrap());
+                assert_eq!(results[&ids[index]], committed.results[index]);
+            }
+        }
+        assert!(store.processed_results("other", &ids).unwrap().is_empty());
+        let other = store.create_space("other", "/tmp/other", 1, 3, "{}", true).unwrap();
+        store.save_batch_journal("one", space, "{}").unwrap();
+        store.save_batch_journal("two", other, "{}").unwrap();
+        assert_eq!(store.batch_journals_for_space(space).unwrap(), vec![("one".into(), "{}".into())]);
+        assert_eq!(store.batch_journals().unwrap().len(), 2);
+        for (query, expected) in [
+            (ENTRIES_AT_MANY, "SEARCH entries"),
+            (PROCESSED_RESULTS, "SEARCH processed_ops"),
+            ("SELECT 1 FROM pending_ops WHERE kind='client_batch' AND space_id=?1 LIMIT 1", "pending_ops_kind_space_created"),
+        ] {
+            let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {query}")).unwrap();
+            let mut rows = stmt.raw_query();
+            let mut plan = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                plan.push(row.get::<_, String>(3).unwrap());
+            }
+            assert!(plan.iter().any(|line| line.contains(expected)), "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn conflict_candidate_outside_input_paths_is_not_overwritten() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        let mut previous = String::new();
+        for index in 0..3 {
+            let input = put_op(&format!("op-{index}"), "a.txt", if index == 0 { 1 } else { 2 }, None);
+            let planned = store.plan_client_batch(space, 1, "pc", &[input]).unwrap();
+            assert_ne!(planned[0].path, previous);
+            previous = planned[0].path.clone();
+            store.commit_planned(space, "pc", 1, &planned).unwrap();
+        }
+        assert_eq!(store.entries_for_space(space, false).unwrap().len(), 3);
     }
 
     #[test]
@@ -2400,6 +2730,68 @@ mod tests {
     }
 
     #[test]
+    fn retention_large_batches_keep_boundary_and_use_primary_key() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        store.conn.execute_batch("
+            WITH RECURSIVE seq(rev) AS (VALUES(1) UNION ALL SELECT rev+1 FROM seq WHERE rev<200000)
+            INSERT INTO changes(space_id,rev,path,kind,filter_version,created_at)
+                SELECT 1,rev,'file',1,1,rev FROM seq;
+            UPDATE spaces SET head_rev=200000;
+            INSERT INTO processed_ops(client_id,op_id,result_json,created_at)
+                SELECT 'client',cast(rev AS TEXT),'{}',rev FROM changes WHERE rev<=100000;
+        ").unwrap();
+        let plan: String = store.conn.query_row(
+            "EXPLAIN QUERY PLAN SELECT rev,created_at FROM changes WHERE space_id=1 AND rev>=0 ORDER BY rev LIMIT 5000",
+            [], |row| row.get(3),
+        ).unwrap();
+        assert!(plan.contains("PRIMARY KEY") && !plan.contains("SCAN"), "{plan}");
+        for page in 1..=30 {
+            assert_eq!(store.prune_changes(space, 150001, 5000).unwrap(), 5000);
+            assert_eq!(store.min_change_rev(space).unwrap(), page * 5000 + 1);
+        }
+        assert_eq!(store.prune_changes(space, 150001, 5000).unwrap(), 0);
+        for _ in 0..10 {
+            assert_eq!(store.prune_processed_ops(50001, 5000).unwrap(), 5000);
+        }
+        assert_eq!(store.prune_processed_ops(50001, 5000).unwrap(), 0);
+        let stats = store.retention_stats().unwrap();
+        assert_eq!((stats.change_events, stats.processed_ops), (50000, 50000));
+    }
+
+    #[test]
+    fn retention_tombstones_and_blocks_only_remove_obsolete_rows() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let space = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
+        let items = ["a", "b", "c"].map(|path| ExternalUpsert { path: path.into(), hash: [2; 32], size: 1, mtime_ns: 0 });
+        store.apply_external_changes(space, &items, &[]).unwrap();
+        store.apply_external_changes(space, &[], &["b".into(), "c".into()]).unwrap();
+        store.age_all_changes_for_test().unwrap();
+        assert_eq!(store.prune_changes(space, now_secs(), 100).unwrap(), 5);
+        let mut after = String::new();
+        while let Some(path) = store.prune_tombstones_batch(space, &after, 1).unwrap() {
+            assert!(path > after);
+            after = path;
+        }
+        assert_eq!(store.entry_at(space, "a").unwrap().unwrap().kind, KIND_FILE);
+        assert!(store.entry_at(space, "b").unwrap().is_none());
+        assert_eq!(store.entry_at(space, "c").unwrap().unwrap().kind, KIND_DELETED);
+        store.save_block_hashes([0; 32], 1, &vec![[1; 32]; 5001]).unwrap();
+        store.save_block_hashes([2; 32], 1, &[[3; 32]]).unwrap();
+        store.save_block_hashes([4; 32], 1, &[[5; 32]]).unwrap();
+        let live = store.live_file_hashes().unwrap();
+        let mut cursor = None;
+        while let Some(next) = store.prune_file_blocks_batch(cursor, &live, 5000).unwrap() {
+            assert!(Some(next) > cursor);
+            cursor = Some(next);
+        }
+        assert_eq!(store.cached_block_hashes([2; 32], 1).unwrap(), Some(vec![[3; 32]]));
+        assert_eq!(store.conn.query_row("SELECT count(*) FROM file_blocks", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        store.apply_external_changes(space, &items, &[]).unwrap();
+        assert_eq!(store.entry_at(space, "b").unwrap().unwrap().kind, KIND_FILE);
+    }
+
+    #[test]
     fn prune_processed_ops_deletes_only_records_older_than_the_cutoff() {
         let mut store = ServerStore::open_memory().unwrap();
         let space_id = store.create_space("docs", "/tmp/docs", 1, 2, "{}", true).unwrap();
@@ -2421,6 +2813,31 @@ mod tests {
             .unwrap();
         assert_eq!(still_there, 0, "the expired record must be gone");
         assert_eq!(store.prune_processed_ops(now - 30 * 86_400, 100).unwrap(), 0);
+    }
+
+    #[test]
+    fn batched_prefills_match_individual_missing_ranges_and_recheck_sessions() {
+        let mut store = ServerStore::open_memory().unwrap();
+        let mut specs: Vec<_> = (0..64).map(|index| IngestSpec {
+            transfer_id: format!("batch-{index}"), space_id: 1, target_path: format!("file-{index}"),
+            expected_size: 1000, expected_hash: [5; 32], mtime_ns: 1, temp_path: format!("{index}.part"),
+        }).collect();
+        store.open_ingest_batch(&specs).unwrap();
+        let copies: Vec<_> = specs.iter().map(|_| None).collect();
+        let mut seed = 11u32;
+        for (index, spec) in specs.iter().enumerate() {
+            for _ in 0..index % 13 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let start = u64::from(seed % 960);
+                store.record_ingest_range(&spec.transfer_id, start, start + 40).unwrap();
+            }
+        }
+        let missing = store.apply_ingest_prefills(1, &specs, &copies).unwrap();
+        for (spec, ranges) in specs.iter().zip(missing) {
+            assert_eq!(ranges, store.missing_ingest_ranges(&spec.transfer_id).unwrap());
+        }
+        specs[17].expected_hash = [1; 32];
+        assert!(store.apply_ingest_prefills(1, &specs, &copies).is_err());
     }
 
     #[test]

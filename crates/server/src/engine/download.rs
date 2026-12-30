@@ -29,13 +29,16 @@ pub(super) fn pack(root: &Path, request: DownloadFilesRequest) -> Result<SmallPa
 pub(super) fn blocks(runtime: &ServerRuntime, root: &Path, space: i64, item: DownloadItem) -> Result<DownloadBlocks, String> {
     let hash = digest_from_slice(&item.expected_hash)?;
     let file = checked_join(root, &item.path)?;
-    let entry = runtime.store().entry_at(space, &item.path)?.ok_or("下载目标已变化")?;
+    let entry = match runtime.reader() {
+        Some(reader) => reader.entry_at(space, &item.path)?,
+        None => runtime.store().entry_at(space, &item.path)?,
+    }.ok_or("下载目标已变化")?;
     if entry.kind != KIND_FILE || entry.content_hash != Some(hash) || entry.size as u64 != item.length {
         return Err("下载目标版本已变化".into());
     }
     let mut leaves = Vec::new();
     if expected_leaves(item.length) <= MAX_BLOCK_LIST_LEAVES {
-        if let Some(hashes) = load_basis_blocks(runtime, &file, item.length, hash)? {
+        if let Some(hashes) = load_basis_blocks(runtime, &file, None, item.length, hash)? {
             leaves = hashes.into_flattened();
         }
     }

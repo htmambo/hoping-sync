@@ -1,7 +1,7 @@
 use crate::engine::ServerRuntime;
-use hoping_sync_core::hash::{ContentHasher, Digest};
-use hoping_sync_core::rules::{is_reserved, system_time_to_nanos, FilterRules, CompiledFilters};
-use hoping_sync_core::store::{ExternalUpsert, EntryRecord, KIND_FILE};
+use hoping_sync_core::hash::{ContentHasher, Digest, LEAF_SIZE};
+use hoping_sync_core::rules::{checked_join, is_reserved, system_time_to_nanos, FilterRules, CompiledFilters};
+use hoping_sync_core::store::{EntryRecord, ExternalUpsert, KIND_DELETED, KIND_FILE};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -16,6 +16,7 @@ use walkdir::WalkDir;
 const DEBOUNCE_QUIET: Duration = Duration::from_millis(120);
 const MAX_BATCH_HOLD: Duration = Duration::from_secs(1);
 const IDLE_TICK: Duration = Duration::from_millis(200);
+const RESCAN_PERIOD: Duration = Duration::from_secs(300);
 const EXPECT_TTL: Duration = Duration::from_secs(30);
 /// Backoff before a path whose hash could not be computed is retried. A file
 /// that is still being written always fails to hash (its mtime changes between
@@ -40,21 +41,20 @@ struct RetryScheduler {
 }
 
 impl RetryScheduler {
-    /// True when every pending path may be attempted now.
-    fn ready(&self, pending: &BTreeSet<String>, now: Instant) -> bool {
-        pending
-            .iter()
-            .all(|path| self.state.get(path).is_none_or(|(_, ready_at)| now >= *ready_at))
+    fn is_ready(&self, path: &str, now: Instant) -> bool {
+        self.state.get(path).is_none_or(|(_, ready_at)| now >= *ready_at)
     }
 
-    /// Time until the earliest pending path may be attempted again.
-    fn next_delay(&self, pending: &BTreeSet<String>, now: Instant) -> Duration {
-        pending
-            .iter()
-            .filter_map(|path| self.state.get(path).map(|(_, ready_at)| *ready_at))
-            .min()
-            .map(|ready_at| ready_at.saturating_duration_since(now))
-            .unwrap_or(Duration::ZERO)
+    fn next_retry_delay(&self, pending: &BTreeSet<String>, now: Instant) -> Option<Duration> {
+        pending.iter().filter_map(|path| self.state.get(path))
+            .map(|(_, ready_at)| ready_at.saturating_duration_since(now)).min()
+    }
+
+    fn take_ready(&self, pending: &mut BTreeSet<String>, now: Instant) -> BTreeSet<String> {
+        if self.state.is_empty() {
+            return std::mem::take(pending);
+        }
+        pending.extract_if(.., |path| self.is_ready(path, now)).collect()
     }
 
     /// Records the outcome of an attempt: the failed paths are rescheduled with
@@ -97,7 +97,7 @@ pub struct ExpectedState {
     pub expires: Instant,
 }
 
-pub type SelfExpectMap = HashMap<(i64, String), ExpectedState>;
+pub type SelfExpectMap = HashMap<i64, HashMap<String, ExpectedState>>;
 
 fn metadata_ino(meta: &fs::Metadata) -> u64 {
     #[cfg(unix)]
@@ -112,54 +112,57 @@ fn metadata_ino(meta: &fs::Metadata) -> u64 {
     }
 }
 
-pub fn expect_present(map: &Arc<Mutex<SelfExpectMap>>, space_id: i64, rel: &str, path: &Path, mtime_ns: i64) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 4096 {
-            guard.retain(|_, v| v.expires > Instant::now());
-        }
-        guard.insert((space_id, rel.to_string()), ExpectedState {
-            expected: Some((metadata_ino(&meta), meta.len(), mtime_ns)),
-            expires: Instant::now() + EXPECT_TTL,
-        });
+fn expect(map: &Mutex<SelfExpectMap>, space_id: i64, rel: &str, expected: Option<(u64, u64, i64)>) {
+    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+    let space = guard.entry(space_id).or_default();
+    let now = Instant::now();
+    if space.len() >= 4096 && space.len().is_multiple_of(4096) {
+        space.retain(|_, state| state.expires > now);
     }
+    space.insert(rel.to_owned(), ExpectedState { expected, expires: now + EXPECT_TTL });
+}
+
+pub fn expect_present(map: &Arc<Mutex<SelfExpectMap>>, space_id: i64, rel: &str, meta: &fs::Metadata, mtime_ns: i64) {
+    expect(map, space_id, rel, Some((metadata_ino(meta), meta.len(), mtime_ns)));
 }
 
 pub fn expect_absent(map: &Arc<Mutex<SelfExpectMap>>, space_id: i64, rel: &str) {
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= 4096 {
-        guard.retain(|_, v| v.expires > Instant::now());
-    }
-    guard.insert((space_id, rel.to_string()), ExpectedState { expected: None, expires: Instant::now() + EXPECT_TTL });
+    expect(map, space_id, rel, None);
 }
 
-fn matches_expectation(map: &Arc<Mutex<SelfExpectMap>>, space_id: i64, rel: &str, meta: Option<&fs::Metadata>, mtime_ns: i64) -> bool {
-    let key = (space_id, rel.to_string());
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.get(&key).is_some_and(|e| e.expires <= Instant::now()) {
-        guard.remove(&key);
-        return false;
+struct ObservedFile {
+    path: String,
+    stamp: (u64, u64, i64),
+    expected_rev: Option<i64>,
+}
+
+fn filter_expected(map: &Mutex<SelfExpectMap>, space_id: i64, files: &mut Vec<ObservedFile>, deletes: &mut Vec<(String, i64)>) {
+    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+    let Some(space) = guard.get_mut(&space_id) else { return };
+    let now = Instant::now();
+    space.retain(|_, state| state.expires > now);
+    if space.is_empty() {
+        return;
     }
-    let Some(state) = guard.get(&key) else { return false };
-    let matched = match (&state.expected, meta) {
-        (None, None) => true,
-        (Some((ino, size, mt)), Some(m)) if m.is_file() => *ino == metadata_ino(m) && *size == m.len() && *mt == mtime_ns,
-        _ => false,
+    let mut keep = |path: &str, stamp| {
+        if space.get(path).is_some_and(|state| state.expected == stamp) {
+            space.remove(path);
+            return false;
+        }
+        true
     };
-    if matched {
-        guard.remove(&key);
-    }
-    matched
+    files.retain(|file| keep(&file.path, Some(file.stamp)));
+    deletes.retain(|(path, _)| keep(path, None));
 }
 
 fn hash_stable(path: &Path, expected_size: u64, expected_mtime: i64) -> Option<Digest> {
     let before = fs::symlink_metadata(path).ok()?;
-    if before.len() != expected_size || system_time_to_nanos(before.modified().ok()?) != expected_mtime {
+    if !before.is_file() || before.len() != expected_size || system_time_to_nanos(before.modified().ok()?) != expected_mtime {
         return None;
     }
     let mut file = File::open(path).ok()?;
     let mut hasher = ContentHasher::new(expected_size);
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; expected_size.clamp(1, LEAF_SIZE) as usize];
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
@@ -168,7 +171,7 @@ fn hash_stable(path: &Path, expected_size: u64, expected_mtime: i64) -> Option<D
         }
     }
     let after = fs::symlink_metadata(path).ok()?;
-    if after.len() != expected_size || system_time_to_nanos(after.modified().ok()?) != expected_mtime {
+    if !after.is_file() || after.len() != expected_size || system_time_to_nanos(after.modified().ok()?) != expected_mtime {
         return None;
     }
     hasher.finalize().ok()
@@ -216,15 +219,15 @@ fn reduced_roots(pending: &BTreeSet<String>) -> Vec<String> {
     out
 }
 
-fn collect_subtree_files(root: &Path, target: &Path, filters: &CompiledFilters) -> Option<Vec<(String, fs::Metadata)>> {
+fn collect_subtree_files(root: &Path, target: &Path, meta: fs::Metadata, filters: &CompiledFilters) -> Option<Vec<(String, fs::Metadata)>> {
     let mut out = Vec::new();
-    if target.is_file() {
+    if meta.is_file() {
         let name = target.file_name()?.to_string_lossy();
         if filters.excludes(&name, false) {
             return Some(Vec::new());
         }
         let rel = target.strip_prefix(root).ok()?.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
-        return Some(vec![(rel, fs::symlink_metadata(target).ok()?)]);
+        return Some(vec![(rel, meta)]);
     }
     for entry in WalkDir::new(target)
         .follow_root_links(false)
@@ -245,106 +248,111 @@ fn collect_subtree_files(root: &Path, target: &Path, filters: &CompiledFilters) 
     Some(out)
 }
 
-fn reconcile(runtime: &Arc<ServerRuntime>, space_id: i64, root: &Path, filters: &CompiledFilters, roots: &[String], self_map: &Arc<Mutex<SelfExpectMap>>) -> Result<BTreeSet<String>, String> {
-    if runtime.space_root_checked(space_id).is_err() {
-        return Err("同步根目录不可用，跳过本轮外部变更提交".into());
+fn revision_matches(entry: Option<&EntryRecord>, expected: Option<i64>, scan_head: i64) -> bool {
+    match entry {
+        Some(current) if current.kind == KIND_DELETED => expected.is_none() && current.entry_rev <= scan_head,
+        Some(current) => expected == Some(current.entry_rev),
+        None => expected.is_none(),
     }
-    // Track entry_rev observed during scan so CAS re-check under space_lock can
-    // drop entries concurrently modified by a ClientBatch commit after the scan.
-    let mut candidates: Vec<(ExternalUpsert, Option<i64>)> = Vec::new();
-    let mut deletes: Vec<(String, Option<i64>)> = Vec::new();
-    let mut retry_paths: BTreeSet<String> = BTreeSet::new();
+}
 
+fn reconcile(runtime: &ServerRuntime, space_id: i64, root: &Path, filters: &CompiledFilters, roots: &[String]) -> Result<BTreeSet<String>, String> {
+    let reader = runtime.reader();
+    let space = match &reader {
+        Some(reader) => reader.space_by_id(space_id)?,
+        None => runtime.store().space_by_id(space_id)?,
+    }.ok_or("Space 不存在")?;
+    crate::verify_root_identity(root, space.root_dev, space.root_ino)?;
+    let mut observed = Vec::new();
+    let mut deletes = Vec::new();
+    let mut retry_paths = BTreeSet::new();
     for root_rel in roots {
-        let root_abs = if root_rel.is_empty() { root.to_path_buf() } else { root.join(root_rel) };
-        let db_entries: HashMap<String, EntryRecord> = runtime.store().live_entries_under(space_id, root_rel)?.into_iter().map(|e| (e.path.clone(), e)).collect();
-
-        let meta = fs::symlink_metadata(&root_abs);
-        if let Err(err) = &meta {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                if matches_expectation(self_map, space_id, root_rel, None, 0) {
-                    continue;
-                }
-                deletes.extend(db_entries.iter().map(|(k, e)| (k.clone(), Some(e.entry_rev))));
+        if let Some((parent, _)) = root_rel.rsplit_once('/') {
+            if checked_join(root, parent).is_err() {
                 continue;
             }
         }
-
-        let Some(files) = collect_subtree_files(root, &root_abs, filters) else {
+        let root_abs = root.join(root_rel);
+        let entries = match &reader {
+            Some(reader) => reader.live_entries_under(space_id, root_rel)?,
+            None => runtime.store().live_entries_under(space_id, root_rel)?,
+        };
+        let files = match fs::symlink_metadata(&root_abs) {
+            Ok(meta) if meta.is_dir() || meta.is_file() => collect_subtree_files(root, &root_abs, meta, filters),
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !root_rel.is_empty() => Some(Vec::new()),
+            Err(_) => None,
+        };
+        let Some(files) = files else {
+            retry_paths.insert(root_rel.clone());
             continue;
         };
-        let mut seen: BTreeSet<String> = BTreeSet::new();
-        for (rel, m) in files {
-            seen.insert(rel.clone());
-            let mtime_ns = system_time_to_nanos(m.modified().map_err(|err| err.to_string())?);
-            if matches_expectation(self_map, space_id, &rel, Some(&m), mtime_ns) {
+        let mut unseen: HashMap<_, _> = entries.into_iter().map(|entry| {
+            (entry.path, (entry.entry_rev, entry.kind, entry.size, entry.mtime_ns))
+        }).collect();
+        for (path, meta) in files {
+            let mtime = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);
+            let previous = unseen.remove(&path);
+            if previous.is_some_and(|(_, kind, size, mt)| kind == KIND_FILE && size == meta.len() as i64 && mt == mtime) {
                 continue;
             }
-            let db_entry = db_entries.get(&rel);
-            if let Some(entry) = db_entry {
-                if entry.kind == KIND_FILE && entry.size == m.len() as i64 && entry.mtime_ns == mtime_ns {
-                    continue;
-                }
-            }
-            match hash_stable(&root.join(&rel), m.len(), mtime_ns) {
-                Some(hash) => {
-                    let rev = db_entries.get(&rel).map(|e| e.entry_rev);
-                    candidates.push((ExternalUpsert { path: rel, size: m.len(), mtime_ns, hash }, rev));
-                }
-                None => {
-                    retry_paths.insert(rel);
-                }
-            }
+            observed.push(ObservedFile {
+                path, stamp: (metadata_ino(&meta), meta.len(), mtime), expected_rev: previous.map(|record| record.0),
+            });
         }
-        for (path, db_entry) in &db_entries {
-            if !seen.contains(path) {
-                let full = root.join(path);
-                if full.exists() && full.is_file() {
-                    continue;
-                }
-                if !matches_expectation(self_map, space_id, path, None, 0) {
-                    deletes.push((path.clone(), Some(db_entry.entry_rev)));
-                }
-            }
+        deletes.extend(unseen.into_iter().map(|(path, record)| (path, record.0)));
+    }
+    filter_expected(&runtime.self_expected, space_id, &mut observed, &mut deletes);
+    let mut candidates = Vec::new();
+    for ObservedFile { path, stamp: (_, size, mtime_ns), expected_rev } in observed {
+        if let Some(hash) = hash_stable(&root.join(&path), size, mtime_ns) {
+            candidates.push((ExternalUpsert { path, size, mtime_ns, hash }, expected_rev));
+        } else {
+            retry_paths.insert(path);
         }
     }
-
     if candidates.is_empty() && deletes.is_empty() {
         return Ok(retry_paths);
     }
+    let paths: Vec<_> = candidates.iter().map(|(file, _)| file.path.clone())
+        .chain(deletes.iter().map(|(path, _)| path.clone())).collect();
     let lock = runtime.lock_space_for_watcher(space_id);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let (fresh_candidates, fresh_deletes): (Vec<ExternalUpsert>, Vec<String>) = {
-        let store = runtime.store();
-        let candidates = candidates
-            .into_iter()
-            .filter(|(c, expected_rev)| {
-                let db_rev = store.entry_at(space_id, &c.path).ok().flatten().map(|e| e.entry_rev);
-                if db_rev != *expected_rev {
-                    return false;
-                }
-                let p = root.join(&c.path);
-                fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() == c.size && m.modified().ok().is_some_and(|t| system_time_to_nanos(t) == c.mtime_ns))
-            })
-            .map(|(c, _)| c)
-            .collect();
-        let deletes = deletes
-            .into_iter()
-            .filter(|(path, expected_rev)| {
-                let db_rev = store.entry_at(space_id, path).ok().flatten().map(|e| e.entry_rev);
-                db_rev == *expected_rev && !root.join(path).is_file()
-            })
-            .map(|(p, _)| p)
-            .collect();
-        (candidates, deletes)
+    let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+    if runtime.has_space_journals(space_id)? {
+        return Err("空间有待恢复的同步批次，稍后重扫".into());
+    }
+    crate::verify_root_identity(root, space.root_dev, space.root_ino)?;
+    let current = match reader {
+        Some(reader) => reader.entries_at_many(space_id, &paths)?,
+        None => runtime.store().entries_at_many(space_id, &paths)?,
     };
-    let changed = {
-        let mut store = runtime.store();
-        let (_, changed) = store.apply_external_changes(space_id, &fresh_candidates, &fresh_deletes)?;
-        changed
-    };
-    if changed > 0 {
-        runtime.signal_commit_for(space_id);
+    let fresh_candidates: Vec<_> = candidates.into_iter().filter_map(|(file, expected)| {
+        if !revision_matches(current.get(&file.path), expected, space.head_rev) {
+            return None;
+        }
+        if fs::symlink_metadata(root.join(&file.path)).is_ok_and(|meta| meta.is_file() && meta.len() == file.size
+            && meta.modified().is_ok_and(|time| system_time_to_nanos(time) == file.mtime_ns)) {
+            Some(file)
+        } else {
+            retry_paths.insert(file.path);
+            None
+        }
+    }).collect();
+    let fresh_deletes: Vec<_> = deletes.into_iter().filter_map(|(path, expected)| {
+        if !revision_matches(current.get(&path), Some(expected), space.head_rev) {
+            return None;
+        }
+        match fs::symlink_metadata(root.join(&path)) {
+            Ok(meta) if meta.is_dir() => Some(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(path),
+            _ => None,
+        }
+    }).collect();
+    if !fresh_candidates.is_empty() || !fresh_deletes.is_empty() {
+        let (_, changed) = runtime.store().apply_external_changes(space_id, &fresh_candidates, &fresh_deletes)?;
+        if changed > 0 {
+            runtime.signal_commit_for(space_id);
+        }
     }
     Ok(retry_paths)
 }
@@ -370,7 +378,7 @@ pub fn spawn_space_watcher(runtime: Weak<ServerRuntime>, space_id: i64, stop: Ar
         let overflow_cb = overflow.clone();
         let mut watcher = match RecommendedWatcher::new(
             move |res| {
-                if tx.send(res).is_err() {
+                if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(res) {
                     overflow_cb.store(true, Ordering::Relaxed);
                 }
             },
@@ -387,106 +395,85 @@ pub fn spawn_space_watcher(runtime: Weak<ServerRuntime>, space_id: i64, stop: Ar
             return;
         }
 
-        // Initial reconcile covers modifications made while server was offline.
-        {
-            if let Some(rt) = runtime.upgrade() {
-                if let Err(err) = reconcile(&rt, space_id, &root, &filters, &["".to_string()], &rt.self_expected) {
-                    eprintln!("hoping-sync-server 初始目录核对失败：{err}");
-                }
-            } else {
-                return;
-            }
-        }
-
-        let mut pending: BTreeSet<String> = BTreeSet::new();
-        // Schedules the retry of paths whose hash could not be computed. A path
-        // that keeps failing (e.g. a file that is still being written) is
-        // retried with a growing backoff and finally dropped, so it can never
-        // spin the watcher at full CPU.
+        let mut pending = BTreeSet::new();
         let mut retry = RetryScheduler::default();
+        let mut first_event = None;
         let mut last_event = Instant::now();
-        let mut first_event: Option<Instant> = None;
+        let mut periodic = last_event + RESCAN_PERIOD;
+        let mut rescan_after = last_event;
+        overflow.store(true, Ordering::Relaxed);
         loop {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let wait = if pending.is_empty() {
-                IDLE_TICK
-            } else {
-                // Sleep until the debounce is satisfied, but never past the
-                // moment the earliest pending path may be retried: a path in
-                // backoff must not cause a busy loop.
-                let debounce = DEBOUNCE_QUIET.saturating_sub(last_event.elapsed());
-                let backoff = retry.next_delay(&pending, Instant::now());
-                debounce.min(backoff).min(Duration::from_millis(30)).max(Duration::from_millis(1))
-            };
-            match rx.recv_timeout(wait) {
-                Ok(ev) => {
-                    let mut local_overflow = false;
-                    // Remember which paths were already pending so only the
-                    // genuinely new ones get their retry budget reset.
-                    let before: BTreeSet<String> = pending.clone();
-                    add_event_paths(&root, &filters, &mut pending, ev, &mut local_overflow);
-                    for other in rx.try_iter() {
-                        add_event_paths(&root, &filters, &mut pending, other, &mut local_overflow);
-                    }
-                    // A fresh filesystem event means the file may have settled, so
-                    // its retry budget starts over instead of continuing to count
-                    // towards the give-up limit. Only the paths this event
-                    // actually touched are reset: resetting all of them would let
-                    // one permanently unhashable file keep the others alive
-                    // forever.
-                    for path in pending.difference(&before) {
-                        retry.forget(path);
-                    }
-                    if local_overflow {
-                        overflow.store(true, Ordering::Relaxed);
-                    }
-                    let now = Instant::now();
-                    if first_event.is_none() {
-                        first_event = Some(now);
-                    }
-                    last_event = now;
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-
-            let batch_full = first_event.is_some_and(|t| t.elapsed() >= MAX_BATCH_HOLD);
-            let quiet = last_event.elapsed() >= DEBOUNCE_QUIET;
-            let rescan = overflow.load(Ordering::Relaxed);
-            // A pending path whose backoff has not expired yet must not trigger a
-            // round; otherwise the round would hash the very same file again and
-            // keep the watcher at 100% CPU.
             let now = Instant::now();
-            let retry_ready = retry.ready(&pending, now);
-            if rescan || (!pending.is_empty() && (quiet || batch_full) && retry_ready) {
-                overflow.store(false, Ordering::Relaxed);
-                let Some(rt) = runtime.upgrade() else { return };
-                let roots = if rescan { vec!["".to_string()] } else { reduced_roots(&pending) };
-                first_event = None;
-                match reconcile(&rt, space_id, &root, &filters, &roots, &rt.self_expected) {
-                    Ok(failed) => {
-                        // Paths that hashed successfully drop out of the retry set;
-                        // the ones that failed are rescheduled with a growing
-                        // backoff and are given up on after RETRY_MAX_ATTEMPTS so a
-                        // permanently unhashable file cannot stall the watcher.
-                        pending = retry.update(failed, now);
-                        // Paths that hashed successfully are no longer pending, so
-                        // their retry state is dropped.
-                        retry.forget_missing(&pending);
-                        if !pending.is_empty() {
-                            // Do not re-arm the debounce here: the retry backoff
-                            // decides when the next attempt happens.
+            let wait = if overflow.load(Ordering::Relaxed) {
+                rescan_after.saturating_duration_since(now)
+            } else if let Some(first) = first_event {
+                (last_event + DEBOUNCE_QUIET).min(first + MAX_BATCH_HOLD).saturating_duration_since(now)
+            } else if pending.is_empty() {
+                periodic.saturating_duration_since(now)
+            } else {
+                retry.next_retry_delay(&pending, now).unwrap_or_default()
+            };
+            if !wait.is_zero() {
+                match rx.recv_timeout(wait.clamp(Duration::from_millis(10), IDLE_TICK)) {
+                    Ok(event) => {
+                        let mut touched = BTreeSet::new();
+                        let mut rescan = false;
+                        for event in std::iter::once(event).chain(rx.try_iter().take(4095)) {
+                            add_event_paths(&root, &filters, &mut touched, event, &mut rescan);
+                        }
+                        if !touched.is_empty() {
                             last_event = Instant::now();
+                            first_event.get_or_insert(last_event);
+                            for path in touched {
+                                retry.forget(&path);
+                                pending.insert(path);
+                            }
+                        }
+                        if rescan {
+                            overflow.store(true, Ordering::Relaxed);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("hoping-sync-server 外部变更核对失败：{err}");
-                        overflow.store(true, Ordering::Relaxed);
+                    Err(RecvTimeoutError::Timeout) => (),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            let now = Instant::now();
+            if now < rescan_after {
+                continue;
+            }
+            let rescan = overflow.swap(false, Ordering::Relaxed) || (pending.is_empty() && now >= periodic);
+            let roots = if rescan {
+                pending.clear();
+                vec![String::new()]
+            } else {
+                if pending.is_empty() || first_event.is_some_and(|first| now < first + MAX_BATCH_HOLD && now < last_event + DEBOUNCE_QUIET) {
+                    continue;
+                }
+                let ready = retry.take_ready(&mut pending, now);
+                if ready.is_empty() {
+                    continue;
+                }
+                reduced_roots(&ready)
+            };
+            first_event = None;
+            let Some(runtime_ref) = runtime.upgrade() else { return };
+            match reconcile(&runtime_ref, space_id, &root, &filters, &roots) {
+                Ok(failed) => {
+                    let finished = Instant::now();
+                    pending.extend(retry.update(failed, finished));
+                    retry.forget_missing(&pending);
+                    if rescan {
+                        periodic = finished + RESCAN_PERIOD;
                     }
                 }
-                drop(rt);
+                Err(err) => {
+                    eprintln!("hoping-sync-server 外部变更核对失败：{err}");
+                    rescan_after = Instant::now() + Duration::from_secs(5);
+                    overflow.store(true, Ordering::Relaxed);
+                }
             }
         }
     });
@@ -537,7 +524,7 @@ mod tests {
         let now = Instant::now();
 
         // The first attempt is allowed immediately.
-        assert!(scheduler.ready(&pending, now));
+        assert!(scheduler.is_ready(pending.first().unwrap(), now));
 
         // Every failure reschedules the path with a growing backoff, so the
         // next attempt is NOT ready right away. After RETRY_MAX_ATTEMPTS the
@@ -555,14 +542,14 @@ mod tests {
                 "the path must be given up on after {RETRY_MAX_ATTEMPTS} attempts"
             );
             assert!(
-                !scheduler.ready(&pending, now),
+                !scheduler.is_ready(pending.first().unwrap(), now),
                 "the path must not be retried immediately (attempt {rescheduled})"
             );
-            assert!(scheduler.next_delay(&pending, now) > Duration::ZERO);
+            assert!(scheduler.next_retry_delay(&pending, now).unwrap() > Duration::ZERO);
         }
         assert_eq!(rescheduled, RETRY_MAX_ATTEMPTS - 1);
-        assert!(scheduler.ready(&pending, now), "a dropped path must not block the loop");
-        assert_eq!(scheduler.next_delay(&pending, now), Duration::ZERO);
+        assert!(scheduler.is_ready(pending.first().unwrap(), now), "a dropped path must not block the loop");
+        assert_eq!(scheduler.next_retry_delay(&pending, now), None);
     }
 
     #[test]
@@ -573,14 +560,14 @@ mod tests {
 
         // Fail once, then succeed: the success must clear the retry state.
         scheduler.update(pending.clone(), now);
-        assert!(!scheduler.ready(&pending, now));
+        assert!(!scheduler.is_ready(pending.first().unwrap(), now));
 
         // The path is no longer pending, so its state is dropped.
         let still_pending = scheduler.update(BTreeSet::new(), now);
         assert!(still_pending.is_empty());
         scheduler.forget_missing(&still_pending);
-        assert!(scheduler.ready(&pending, now));
-        assert_eq!(scheduler.next_delay(&pending, now), Duration::ZERO);
+        assert!(scheduler.is_ready(pending.first().unwrap(), now));
+        assert_eq!(scheduler.next_retry_delay(&pending, now), None);
     }
 
     #[test]
@@ -591,8 +578,8 @@ mod tests {
         let other = paths(&["good.bin"]);
 
         scheduler.update(failed.clone(), now);
-        assert!(!scheduler.ready(&failed, now));
-        assert!(scheduler.ready(&other, now), "an unrelated path must stay ready");
+        assert!(!scheduler.is_ready(failed.first().unwrap(), now));
+        assert!(scheduler.is_ready(other.first().unwrap(), now), "an unrelated path must stay ready");
     }
 
     #[test]
@@ -602,11 +589,11 @@ mod tests {
         let now = Instant::now();
 
         scheduler.update(pending.clone(), now);
-        assert!(!scheduler.ready(&pending, now));
+        assert!(!scheduler.is_ready(pending.first().unwrap(), now));
 
         // A new filesystem event means the file may have settled.
         scheduler.forget("busy.bin");
-        assert!(scheduler.ready(&pending, now));
+        assert!(scheduler.is_ready(pending.first().unwrap(), now));
     }
 
     #[test]
@@ -618,18 +605,75 @@ mod tests {
 
         scheduler.update(busy.clone(), now);
         scheduler.update(other.clone(), now);
-        assert!(!scheduler.ready(&busy, now));
-        assert!(!scheduler.ready(&other, now));
+        assert!(!scheduler.is_ready(busy.first().unwrap(), now));
+        assert!(!scheduler.is_ready(other.first().unwrap(), now));
 
         // A new event for one path must not clear the backoff of the other:
         // otherwise a permanently unhashable file could keep the watcher
         // retrying forever through the other path's events.
         scheduler.forget("busy.bin");
-        assert!(scheduler.ready(&busy, now));
+        assert!(scheduler.is_ready(busy.first().unwrap(), now));
         assert!(
-            !scheduler.ready(&other, now),
+            !scheduler.is_ready(other.first().unwrap(), now),
             "the untouched path must keep its backoff"
         );
+    }
+
+    #[test]
+    fn retry_mixed_backoff_never_spins_and_does_not_block_ready_paths() {
+        let mut scheduler = RetryScheduler::default();
+        let mut pending = paths(&["slow", "fresh"]);
+        let now = Instant::now();
+        assert_eq!(scheduler.next_retry_delay(&pending, now), None);
+        scheduler.state.insert("slow".into(), (3, now + RETRY_BACKOFF_MAX));
+        assert_eq!(scheduler.next_retry_delay(&pending, now), Some(RETRY_BACKOFF_MAX));
+        let ready = scheduler.take_ready(&mut pending, now + DEBOUNCE_QUIET);
+        assert_eq!(ready, paths(&["fresh"]));
+        scheduler.forget_missing(&pending);
+        assert_eq!(pending, paths(&["slow"]));
+        assert_eq!(scheduler.next_retry_delay(&pending, now + DEBOUNCE_QUIET), Some(RETRY_BACKOFF_MAX - DEBOUNCE_QUIET));
+        assert_eq!(scheduler.next_retry_delay(&pending, now + RETRY_BACKOFF_MAX), Some(Duration::ZERO));
+        assert_eq!(scheduler.take_ready(&mut pending, now + RETRY_BACKOFF_MAX), paths(&["slow"]));
+    }
+
+    #[test]
+    fn mixed_retry_reconciles_ready_files_and_allows_external_recreation() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        crate::init_data_dir(&data, Some("127.0.0.1:0")).unwrap();
+        let runtime = ServerRuntime::open(&data).unwrap();
+        let root = temp.path().join("files");
+        fs::create_dir(&root).unwrap();
+        let (root, dev, ino) = crate::inspect_root(&root).unwrap();
+        let id = runtime.store().create_space("docs", &root.to_string_lossy(), dev, ino, "{}", true).unwrap();
+        let filters = FilterRules::default().compile().unwrap();
+        let mut scheduler = RetryScheduler::default();
+        let now = Instant::now();
+        scheduler.state.insert("slow".into(), (3, now + RETRY_BACKOFF_MAX));
+        let mut pending = paths(&["slow", "fresh"]);
+        let roots = reduced_roots(&scheduler.take_ready(&mut pending, now + DEBOUNCE_QUIET));
+        let scan = || assert!(reconcile(&runtime, id, &root, &filters, &roots).unwrap().is_empty());
+        let entry = || runtime.reader().unwrap().entry_at(id, "fresh").unwrap().unwrap();
+        fs::write(root.join("fresh"), b"first").unwrap();
+        scan();
+        let first = entry();
+        assert_eq!(first.entry_rev, 1);
+        fs::remove_file(root.join("fresh")).unwrap();
+        scan();
+        let deleted = entry();
+        assert_eq!(deleted.kind, KIND_DELETED);
+        assert!(!revision_matches(Some(&deleted), None, first.entry_rev));
+        fs::write(root.join("fresh"), b"again").unwrap();
+        scan();
+        scan();
+        let latest = entry();
+        assert_eq!(latest.entry_rev, 3);
+        assert_eq!(latest.kind, KIND_FILE);
+        assert!(!revision_matches(Some(&latest), Some(first.entry_rev), first.entry_rev));
+        runtime.store().save_batch_journal("pending", id, "{}").unwrap();
+        fs::write(root.join("fresh"), b"uncommitted").unwrap();
+        assert!(reconcile(&runtime, id, &root, &filters, &roots).unwrap_err().contains("待恢复"));
+        assert_eq!(entry().entry_rev, latest.entry_rev);
     }
 
     #[test]
@@ -641,7 +685,7 @@ mod tests {
         let mut delays = Vec::new();
         for _ in 0..(RETRY_MAX_ATTEMPTS - 1) {
             scheduler.update(pending.clone(), now);
-            delays.push(scheduler.next_delay(&pending, now));
+            delays.push(scheduler.next_retry_delay(&pending, now).unwrap());
         }
         assert!(delays.windows(2).all(|w| w[0] <= w[1]), "the backoff must not shrink: {delays:?}");
         assert!(delays.iter().all(|d| *d <= RETRY_BACKOFF_MAX), "the backoff must stay capped: {delays:?}");

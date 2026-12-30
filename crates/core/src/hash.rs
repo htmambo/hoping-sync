@@ -40,6 +40,45 @@ pub fn expected_leaves(size: u64) -> u64 {
     }
 }
 
+pub fn hash_file_leaves_parallel(file: &std::fs::File, size: u64) -> Result<Vec<Digest>, String> {
+    const WINDOW: usize = 16;
+    let count = usize::try_from(expected_leaves(size)).map_err(|_| "文件叶块数超出平台限制")?;
+    let workers = if count <= WINDOW || !cfg!(any(unix, windows)) {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, usize::from).min(8).min(count.div_ceil(WINDOW))
+    };
+    let mut leaves = vec![[0; 32]; count];
+    let hash_slice = |start: usize, output: &mut [Digest]| -> Result<(), String> {
+        let mut buffer = vec![0; size.min(LEAF_SIZE) as usize];
+        for (index, digest) in output.iter_mut().enumerate() {
+            let offset = (start + index) as u64 * LEAF_SIZE;
+            let length = (size - offset).min(LEAF_SIZE) as usize;
+            crate::file_io::read_at_pos(file, offset, &mut buffer[..length])?;
+            *digest = leaf_hash(&buffer[..length]);
+        }
+        Ok(())
+    };
+    if workers == 1 {
+        hash_slice(0, &mut leaves)?;
+    } else {
+        std::thread::scope(|scope| -> Result<(), String> {
+            let stride = count.div_ceil(workers);
+            let mut handles = Vec::new();
+            for (worker, output) in leaves.chunks_mut(stride).enumerate() {
+                let handle = std::thread::Builder::new().spawn_scoped(scope, move || hash_slice(worker * stride, output))
+                    .map_err(|err| err.to_string())?;
+                handles.push(handle);
+            }
+            for handle in handles {
+                handle.join().map_err(|_| "叶哈希线程异常")??;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(leaves)
+}
+
 fn outer_hasher(size: u64) -> blake3::Hasher {
     let mut outer = blake3::Hasher::new();
     outer.update(DOMAIN);
@@ -137,6 +176,29 @@ impl ContentHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_leaves_match_sequential_for_varied_sizes() {
+        #[cfg(unix)]
+        use std::io::Seek;
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        let leaf = LEAF_SIZE as usize;
+        let mut data = vec![0; 80 * leaf + 999];
+        for (index, chunk) in data.chunks_mut(leaf).enumerate() {
+            chunk.fill(index as u8);
+        }
+        file.write_all(&data).unwrap();
+        for size in [0, 1, leaf - 1, leaf, 16 * leaf - 1, 16 * leaf, 16 * leaf + 1, 33 * leaf + 12345, data.len()] {
+            let actual = hash_file_leaves_parallel(&file, size as u64).unwrap();
+            let expected = if size == 0 { vec![leaf_hash(&[])] } else { data[..size].chunks(leaf).map(leaf_hash).collect() };
+            assert_eq!(actual, expected);
+            assert_eq!(content_hash_from_leaves(size as u64, &actual).unwrap(), content_hash_bytes(&data[..size]));
+        }
+        #[cfg(unix)]
+        assert_eq!(file.stream_position().unwrap(), data.len() as u64);
+        assert!(hash_file_leaves_parallel(&file, data.len() as u64 + 1).is_err());
+    }
 
     #[test]
     fn streaming_matches_leaf_list_and_handles_boundaries() {

@@ -18,10 +18,12 @@ clap = { workspace = true }
 hoping-sync-core = { path = "../core" }
 hoping-sync-net = { path = "../net" }
 hoping-sync-proto = { path = "../proto" }
+prost = { workspace = true }
 zstd = "0.13"
 notify = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+socket2 = "0.6"
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 toml = { workspace = true }

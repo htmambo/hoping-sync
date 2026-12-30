@@ -304,7 +304,7 @@ pub struct DownloadBlocks {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SmallPackDownload {
-    #[prost(bytes = "vec", tag = "1")]
+    #[prost(bytes = "bytes", tag = "1")]
     pub payload: Bytes,
     #[prost(bool, tag = "2")]
     pub compressed: bool,

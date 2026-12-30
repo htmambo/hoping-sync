@@ -17,11 +17,10 @@ pub fn is_windows_reserved(part: &str) -> bool {
     if part.contains(['<', '>', '"', '|', '?', '*']) || part.ends_with(['.', ' ']) {
         return true;
     }
-    let stem = part.split('.').next().unwrap_or_default().to_ascii_uppercase();
-    matches!(stem.as_str(), "AUX" | "PRN" | "NUL" | "CON")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit())
+    let stem = part.split('.').next().unwrap_or_default().as_bytes();
+    [b"AUX", b"PRN", b"NUL", b"CON"].iter().any(|reserved| stem.eq_ignore_ascii_case(*reserved))
+        || (stem.len() == 4 && stem[3].is_ascii_digit()
+            && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT")))
 }
 
 pub fn validate_relative_path(path: &str) -> Result<(), String> {
@@ -130,100 +129,69 @@ impl CompiledFilters {
     pub fn excludes_path(&self, path: &str) -> bool {
         let mut parts = path.rsplit('/');
         let name = parts.next().unwrap_or_default();
-        (self.excludes(name, true) && self.excludes(name, false))
+        self.common_exclusion(name)
+            || (self.rules.dot_dirs && name.starts_with('.') && (self.rules.dot_files || self.temporary_file(name)))
             || parts.any(|part| self.excludes(part, true))
     }
 
     pub fn excludes(&self, name: &str, directory: bool) -> bool {
-        let rules = &self.rules;
-        let skip_dot = if directory { rules.dot_dirs } else { rules.dot_files };
-        if is_reserved(name) || (skip_dot && name.starts_with('.')) {
-            return true;
-        }
-        if rules.system {
-            let lower = name.to_ascii_lowercase();
-            if name.starts_with("._")
-                || matches!(
-                    lower.as_str(),
-                    ".ds_store"
-                        | ".appledouble"
-                        | ".spotlight-v100"
-                        | ".trashes"
-                        | ".fseventsd"
-                        | "thumbs.db"
-                        | "desktop.ini"
-                        | "icon\r"
-                        | "$recycle.bin"
-                        | "system volume information"
-                )
-            {
-                return true;
-            }
-        }
-        if rules.temporary && !directory {
-            let lower = name.to_ascii_lowercase();
-            if name.starts_with("~$")
-                || name.starts_with(".~lock.")
-                || name.ends_with('~')
-                || [".swp", ".swo", ".swn", ".swm", ".tmp"].iter().any(|ext| lower.ends_with(ext))
-            {
-                return true;
-            }
-        }
-        self.patterns.iter().any(|rule| rule.matches(name))
+        let skip_dot = if directory { self.rules.dot_dirs } else { self.rules.dot_files };
+        (skip_dot && name.starts_with('.')) || (!directory && self.temporary_file(name)) || self.common_exclusion(name)
+    }
+
+    fn common_exclusion(&self, name: &str) -> bool {
+        is_reserved(name)
+            || (self.rules.system && (name.starts_with("._") || [
+                ".ds_store", ".appledouble", ".spotlight-v100", ".trashes", ".fseventsd", "thumbs.db",
+                "desktop.ini", "icon\r", "$recycle.bin", "system volume information",
+            ].iter().any(|system| name.eq_ignore_ascii_case(system))))
+            || self.patterns.iter().any(|rule| rule.matches(name))
+    }
+
+    fn temporary_file(&self, name: &str) -> bool {
+        self.rules.temporary && (name.starts_with("~$") || name.starts_with(".~lock.") || name.ends_with('~')
+            || name.as_bytes().last_chunk::<4>().is_some_and(|suffix| {
+                [b".swp", b".swo", b".swn", b".swm", b".tmp"].iter().any(|ext| suffix.eq_ignore_ascii_case(*ext))
+            }))
     }
 }
 
-
-
 pub fn checked_join(root: &std::path::Path, relative: &str) -> Result<std::path::PathBuf, String> {
+    walk_relative(root, relative, false)
+}
+
+pub fn ensure_parent_dirs(root: &std::path::Path, relative: &str) -> Result<std::path::PathBuf, String> {
+    walk_relative(root, relative, true)
+}
+
+fn walk_relative(root: &std::path::Path, relative: &str, create: bool) -> Result<std::path::PathBuf, String> {
     validate_relative_path(relative)?;
     let mut current = root.to_path_buf();
-    let parts: Vec<&str> = relative.split('/').collect();
-    for (index, part) in parts.iter().enumerate() {
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
         current.push(part);
+        let parent = parts.peek().is_some();
         match std::fs::symlink_metadata(&current) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!("拒绝路径中的符号链接：{relative}"));
-                }
-                let is_last = index + 1 == parts.len();
-                if !is_last && !meta.is_dir() {
-                    return Err(format!("路径父组件不是目录：{relative}"));
+            Ok(meta) if meta.file_type().is_symlink() => return Err(format!("拒绝路径中的符号链接：{relative}")),
+            Ok(meta) if parent && !meta.is_dir() => return Err(format!("路径父组件不是目录：{relative}")),
+            Ok(_) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if create && parent {
+                    match std::fs::create_dir(&current) {
+                        Ok(()) => (),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if !std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.is_dir()) {
+                                return Err(format!("并发创建后目录类型异常：{}", current.display()));
+                            }
+                        }
+                        Err(err) => return Err(format!("创建目录失败 {}：{err}", current.display())),
+                    }
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
             Err(err) => return Err(format!("检查路径失败 {relative}：{err}")),
         }
     }
     Ok(current)
-}
-
-pub fn ensure_parent_dirs(root: &std::path::Path, relative: &str) -> Result<std::path::PathBuf, String> {
-    let target = checked_join(root, relative)?;
-    let mut current = root.to_path_buf();
-    let parts: Vec<&str> = relative.split('/').collect();
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        current.push(part);
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => (),
-            Ok(_) => return Err(format!("父目录路径被非目录或链接占用：{current:?}")),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::create_dir(&current) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if !std::fs::symlink_metadata(&current).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
-                            return Err(format!("并发创建后目录类型异常：{}", current.display()));
-                        }
-                    }
-                    Err(e) => return Err(format!("创建目录失败 {}：{e}", current.display())),
-                }
-            }
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    checked_join(root, relative)?;
-    Ok(target)
 }
 
 pub fn system_time_to_nanos(t: std::time::SystemTime) -> i64 {
@@ -274,6 +242,42 @@ mod tests {
         assert!(rules.excludes("x.bak", false));
         assert!(!rules.excludes("normal.txt", false));
         assert!(rules.excludes_path(".hoping-sync-trash/a"));
+    }
+
+    #[test]
+    fn single_pass_filters_match_file_and_directory_intersection() {
+        for flags in 0..16 {
+            let rules = FilterRules {
+                dot_files: flags & 1 != 0, dot_dirs: flags & 2 != 0, system: flags & 4 != 0,
+                temporary: flags & 8 != 0, empty: false, exclude: (0..100).map(|index| format!("*.ext{index}")).collect(),
+            }.compile().unwrap();
+            for path in [".dot", ".dot.TMP", "dir/foo.ext99", "test/.~lock.abc", "a/._b", "Thumbs.db", "文.tmp", "doc/abc", ".skip/file"] {
+                let mut parts = path.rsplit('/');
+                let name = parts.next().unwrap();
+                let original = (rules.excludes(name, true) && rules.excludes(name, false)) || parts.any(|part| rules.excludes(part, true));
+                assert_eq!(rules.excludes_path(path), original, "{flags} {path}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_pass_parent_creation_checks_every_component() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for depth in 0..=12 {
+            let rel = format!("{}company.txt", "dir/".repeat(depth));
+            assert_eq!(ensure_parent_dirs(root, &rel).unwrap(), checked_join(root, &rel).unwrap());
+        }
+        std::fs::write(root.join("plain"), b"file").unwrap();
+        for invalid in ["../file", "/file", "plain/child", "COM1", "con.txt", "lpt9.x", "cOm0.txt"] {
+            assert!(ensure_parent_dirs(root, invalid).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("dir"), root.join("link")).unwrap();
+            assert!(ensure_parent_dirs(root, "link").is_err());
+            assert!(ensure_parent_dirs(root, "link/child").is_err());
+        }
     }
 
     #[test]

@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at INTEGER NOT NULL,
     UNIQUE (space_id, path)
 );
+CREATE INDEX IF NOT EXISTS outbox_space_seq ON outbox(space_id, seq);
 CREATE TABLE IF NOT EXISTS pending_applies (
     op_id TEXT PRIMARY KEY,
     space_id TEXT NOT NULL,
@@ -144,7 +145,13 @@ impl ClientStore {
     }
 
     fn init(conn: Connection) -> Result<Self, String> {
-        conn.execute_batch("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;")
+        conn.execute_batch("PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA foreign_keys=ON;
+            PRAGMA busy_timeout=5000;
+            PRAGMA cache_size=-32768;
+            PRAGMA mmap_size=268435456;
+            PRAGMA temp_store=MEMORY;")
             .map_err(|err| err.to_string())?;
         let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(|err| err.to_string())?;
         if version > CLIENT_SCHEMA_VERSION {
@@ -354,30 +361,33 @@ impl ClientStore {
         if current != expected_prev_rev || new_rev < expected_prev_rev {
             return Err(format!("本地基线游标已变化（当前 {current}，期望 {expected_prev_rev}）"));
         }
-        for update in base_changes {
-            if update.delete {
-                tx.execute("DELETE FROM base_entries WHERE space_id=?1 AND path=?2", params![space_id, update.path]).map_err(|err| err.to_string())?;
-            } else if let Some(value) = &update.value {
-                tx.execute(
-                    "INSERT INTO base_entries(space_id,path,kind,size,mtime_ns,content_hash) VALUES(?1,?2,?3,?4,?5,?6)
-                     ON CONFLICT(space_id,path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime_ns=excluded.mtime_ns,content_hash=excluded.content_hash",
-                    params![space_id, update.path, value.kind, value.size as i64, value.mtime_ns, blob_opt(value.hash)],
-                )
-                .map_err(|err| err.to_string())?;
+        if !base_changes.is_empty() {
+            let mut delete = tx.prepare_cached("DELETE FROM base_entries WHERE space_id=?1 AND path=?2").map_err(|err| err.to_string())?;
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO base_entries(space_id,path,kind,size,mtime_ns,content_hash) VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(space_id,path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime_ns=excluded.mtime_ns,content_hash=excluded.content_hash",
+            ).map_err(|err| err.to_string())?;
+            for update in base_changes {
+                if update.delete {
+                    delete.execute(params![space_id, update.path]).map_err(|err| err.to_string())?;
+                } else if let Some(value) = &update.value {
+                    upsert.execute(params![space_id, update.path, value.kind, value.size as i64, value.mtime_ns, blob_opt(value.hash)])
+                        .map_err(|err| err.to_string())?;
+                }
             }
         }
-        for (path, record) in local_changes {
-            match record {
-                Some(rec) => {
-                    tx.execute(
-                        "INSERT INTO local_entries(space_id,path,kind,size,mtime_ns,stamp,content_hash,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
-                         ON CONFLICT(space_id,path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime_ns=excluded.mtime_ns,stamp=excluded.stamp,content_hash=excluded.content_hash,dirty=excluded.dirty",
-                        params![space_id, path, rec.kind, rec.size, rec.mtime_ns, rec.stamp, blob_opt(rec.content_hash), rec.dirty],
-                    )
-                    .map_err(|err| err.to_string())?;
-                }
-                None => {
-                    tx.execute("DELETE FROM local_entries WHERE space_id=?1 AND path=?2", params![space_id, path]).map_err(|err| err.to_string())?;
+        if !local_changes.is_empty() {
+            let mut delete = tx.prepare_cached("DELETE FROM local_entries WHERE space_id=?1 AND path=?2").map_err(|err| err.to_string())?;
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO local_entries(space_id,path,kind,size,mtime_ns,stamp,content_hash,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(space_id,path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime_ns=excluded.mtime_ns,stamp=excluded.stamp,content_hash=excluded.content_hash,dirty=excluded.dirty",
+            ).map_err(|err| err.to_string())?;
+            for (path, record) in local_changes {
+                if let Some(rec) = record {
+                    upsert.execute(params![space_id, path, rec.kind, rec.size, rec.mtime_ns, rec.stamp, blob_opt(rec.content_hash), rec.dirty])
+                        .map_err(|err| err.to_string())?;
+                } else {
+                    delete.execute(params![space_id, path]).map_err(|err| err.to_string())?;
                 }
             }
         }
@@ -395,26 +405,27 @@ impl ClientStore {
 
     pub fn update_local_cache(&mut self, space_id: &str, cached: &[LocalEntryRecord], records: &[LocalEntryRecord]) -> Result<(), String> {
         let mut existing: std::collections::HashMap<_, _> = cached.iter().map(|rec| (rec.path.as_str(), rec)).collect();
+        let changed: Vec<_> = records.iter().filter(|record| existing.remove(record.path.as_str()) != Some(*record)).collect();
+        if changed.is_empty() && existing.is_empty() {
+            return Ok(());
+        }
         let tx = self.conn.transaction().map_err(|err| err.to_string())?;
         {
             let mut upsert = tx
-                .prepare(
+                .prepare_cached(
                     "INSERT INTO local_entries(space_id,path,kind,size,mtime_ns,stamp,content_hash,dirty) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                      ON CONFLICT(space_id,path) DO UPDATE SET kind=excluded.kind,size=excluded.size,mtime_ns=excluded.mtime_ns,
                      stamp=excluded.stamp,content_hash=excluded.content_hash,dirty=excluded.dirty",
                 )
                 .map_err(|err| err.to_string())?;
-            for rec in records {
-                if existing.remove(rec.path.as_str()) == Some(rec) {
-                    continue;
-                }
+            for rec in changed {
                 upsert
                     .execute(params![space_id, rec.path, rec.kind, rec.size, rec.mtime_ns, rec.stamp, blob_opt(rec.content_hash), rec.dirty])
                     .map_err(|err| err.to_string())?;
             }
         }
         {
-            let mut del = tx.prepare("DELETE FROM local_entries WHERE space_id=?1 AND path=?2").map_err(|err| err.to_string())?;
+            let mut del = tx.prepare_cached("DELETE FROM local_entries WHERE space_id=?1 AND path=?2").map_err(|err| err.to_string())?;
             for old_path in existing.keys() {
                 del.execute(params![space_id, old_path]).map_err(|err| err.to_string())?;
             }
@@ -571,11 +582,13 @@ impl ClientStore {
     }
 
     pub fn ack_outbox(&mut self, op_ids: &[String]) -> Result<(), String> {
-        let tx = self.conn.transaction().map_err(|err| err.to_string())?;
-        for id in op_ids {
-            tx.execute("DELETE FROM outbox WHERE op_id=?1", params![id]).map_err(|err| err.to_string())?;
+        if op_ids.is_empty() {
+            return Ok(());
         }
-        tx.commit().map_err(|err| err.to_string())
+        let ids = serde_json::to_string(op_ids).map_err(|err| err.to_string())?;
+        self.conn.prepare_cached("DELETE FROM outbox WHERE op_id IN (SELECT value FROM json_each(?1))")
+            .and_then(|mut stmt| stmt.execute([ids])).map_err(|err| err.to_string())?;
+        Ok(())
     }
 
     pub fn outbox_count(&self) -> Result<i64, String> {
@@ -592,6 +605,53 @@ mod tests {
     use super::*;
     use crate::store::KIND_FILE;
     use tempfile::tempdir;
+
+    #[test]
+    fn local_cache_skips_unchanged_scans_and_only_writes_differences() {
+        let mut store = ClientStore::open_memory().unwrap();
+        let records = ["first", "second"].map(|path| LocalEntryRecord {
+            path: path.into(), kind: KIND_FILE, size: 1, mtime_ns: 2, stamp: "stamp".into(),
+            content_hash: Some([1; 32]), dirty: false,
+        });
+        store.replace_local_cache("space", &records).unwrap();
+        let before = store.conn.total_changes();
+        let mut next = records.clone();
+        next.reverse();
+        store.conn.execute_batch("BEGIN").unwrap();
+        store.update_local_cache("space", &records, &next).unwrap();
+        store.conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(store.conn.total_changes(), before);
+        next[0].dirty = true;
+        store.update_local_cache("space", &records, &next[..1]).unwrap();
+        assert_eq!(store.conn.total_changes(), before + 2);
+        assert_eq!(store.all_local_entries("space").unwrap(), next[..1]);
+    }
+
+    #[test]
+    fn outbox_batch_ack_is_idempotent_and_uses_space_order() {
+        let mut store = ClientStore::open_memory().unwrap();
+        let ops: Vec<_> = (0..1501).map(|index| LocalOutboxOp {
+            op_id: String::new(), space_id: "s".into(), path: format!("{index}.txt"), kind: "put".into(), size: 1,
+            mtime_ns: 5, hash_hex: "aa".into(), base_kind: 0, base_size: 0, base_hash_hex: String::new(), transfer_id: String::new(),
+        }).collect();
+        store.enqueue_outbox_batch(&ops).unwrap();
+        let changes = store.conn.total_changes();
+        store.enqueue_outbox_batch(&ops).unwrap();
+        assert_eq!(store.conn.total_changes(), changes);
+        let mut updated = ops[0].clone();
+        updated.size += 1;
+        store.enqueue_outbox(&updated).unwrap();
+        assert_eq!(store.conn.total_changes(), changes + 1);
+        let ids: Vec<_> = store.outbox_batch_for_space("s", 1500).unwrap().into_iter().map(|op| op.op_id).collect();
+        for _ in 0..2 {
+            store.ack_outbox(&ids).unwrap();
+            assert_eq!(store.outbox_count().unwrap(), 1);
+        }
+        let mut stmt = store.conn.prepare("EXPLAIN QUERY PLAN SELECT payload_json FROM outbox WHERE space_id=?1 ORDER BY seq LIMIT ?2").unwrap();
+        let plan = stmt.query_map(params!["s", 1500], |row| row.get::<_, String>(3)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(plan.iter().any(|line| line.contains("outbox_space_seq")), "{plan:?}");
+        assert!(!plan.iter().any(|line| line.contains("TEMP B-TREE")), "{plan:?}");
+    }
 
     #[test]
     fn identity_outbox_supersede_and_restart_persistence() {

@@ -19,7 +19,7 @@ use bytes::Bytes;
 use hoping_sync_proto::{read_frame, MAX_CONTROL_FRAME};
 use prost::Message;
 use std::io;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Framed message transport over any full-duplex byte stream (TCP, TLS, yamux or
 /// an in-memory duplex pipe). Callers serialize concurrent writes with a Mutex
@@ -75,6 +75,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FramedStream<S> {
         self.io.flush().await
     }
 
+    pub async fn read_one_or_eof(&mut self) -> io::Result<usize> {
+        self.io.read(&mut [0; 1]).await
+    }
+
     pub async fn recv<M: Message + Default>(&mut self) -> io::Result<Option<M>> {
         read_frame(&mut self.io, self.max_frame)
             .await?
@@ -105,6 +109,24 @@ mod tests {
     use super::*;
     use hoping_sync_proto::{Heartbeat, Welcome};
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn idle_read_can_be_cancelled_and_detects_partial_header_or_eof() {
+        let (mut client, server) = tokio::io::duplex(64);
+        let mut framed = FramedStream::new(server);
+        tokio::select! {
+            biased;
+            _ = framed.read_one_or_eof() => panic!("idle stream was readable"),
+            _ = std::future::ready(()) => {}
+        }
+        client.write_all(&[0, 0, 0, 2, 7, 8]).await.unwrap();
+        assert_eq!(framed.recv_raw().await.unwrap().unwrap(), [7, 8]);
+        client.write_all(&[0]).await.unwrap();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(1), framed.read_one_or_eof()).await.unwrap();
+        assert_eq!(read.unwrap(), 1);
+        drop(client);
+        assert_eq!(framed.read_one_or_eof().await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn exchanges_typed_messages_over_loopback_tcp() {

@@ -2,7 +2,7 @@ use bytes::{Bytes, BytesMut};
 use hoping_sync_core::client_store::{
     BaseEntryUpdate, ClientStore, LocalEntryRecord, LocalOutboxOp,
 };
-use hoping_sync_core::hash::{content_hash_from_leaves, digest_from_hex, digest_from_slice, hex_digest, leaf_hash, ContentHasher, Digest, LEAF_SIZE};
+use hoping_sync_core::hash::{content_hash_from_leaves, digest_from_hex, digest_from_slice, hex_digest, hash_file_leaves_parallel, leaf_hash, ContentHasher, Digest, LEAF_SIZE};
 use hoping_sync_core::rules::is_reserved;
 use hoping_sync_core::rules::{
     ensure_parent_dirs, system_time_from_nanos, system_time_to_nanos, validate_relative_path, CompiledFilters, FilterRules,
@@ -308,6 +308,48 @@ struct Session {
     pool: HelperPool,
 }
 
+struct LeavesCache {
+    entries: HashMap<Digest, (Vec<Digest>, u64)>,
+    max_bytes: usize,
+    bytes: usize,
+    clock: u64,
+}
+
+impl LeavesCache {
+    fn new(max_bytes: usize) -> Self {
+        Self { entries: HashMap::new(), max_bytes, bytes: 0, clock: 0 }
+    }
+
+    fn get(&mut self, hash: &Digest) -> Option<&[Digest]> {
+        let (leaves, last) = self.entries.get_mut(hash)?;
+        self.clock += 1;
+        *last = self.clock;
+        Some(leaves)
+    }
+
+    fn insert(&mut self, hash: Digest, leaves: Vec<Digest>) {
+        let bytes = leaves.capacity() * size_of::<Digest>();
+        if bytes > self.max_bytes || self.get(&hash).is_some() {
+            return;
+        }
+        if self.bytes + bytes > self.max_bytes {
+            let mut oldest: Vec<_> = self.entries.iter().map(|(key, (_, clock))| (*clock, *key)).collect();
+            oldest.sort_unstable();
+            for (_, key) in oldest {
+                if self.bytes + bytes <= self.max_bytes * 3 / 4 {
+                    break;
+                }
+                if let Some((removed, _)) = self.entries.remove(&key) {
+                    self.bytes -= removed.capacity() * size_of::<Digest>();
+                }
+            }
+        }
+        self.clock += 1;
+        self.bytes += bytes;
+        self.entries.insert(hash, (leaves, self.clock));
+    }
+}
+
 pub struct ClientEngine {
     config: ClientEngineConfig,
     store: ClientStore,
@@ -315,7 +357,8 @@ pub struct ClientEngine {
     local_identity: String,
     session: Option<Session>,
     failed_cooldown: HashMap<String, (String, Instant)>,
-    leaves_cache: HashMap<String, Vec<Digest>>,
+    leaves_cache: LeavesCache,
+    verified_parts: Arc<small::VerifiedParts>,
     self_writes: Arc<std::sync::Mutex<HashSet<String>>>,
     changes: Arc<Mutex<Changes>>,
     index: Option<LiveIndex>,
@@ -328,9 +371,6 @@ pub struct ClientEngine {
 struct LocalFile {
     record: LocalEntryRecord,
     hash: Digest,
-    /// Leaf hashes computed during scan for large files (size >= CLIENT_DELTA_MIN_SIZE).
-    /// Avoids a second full-file read when building PrepareUploads block_hashes.
-    leaves: Option<Vec<Digest>>,
 }
 
 #[derive(Clone, Debug)]
@@ -491,7 +531,8 @@ impl ClientEngine {
         let store = ClientStore::open(&config.data_dir.join("client_index.sqlite3"))?;
         Ok(Self {
             config, store, root, local_identity, session: None, failed_cooldown: HashMap::new(),
-            leaves_cache: HashMap::new(), self_writes: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            verified_parts: Arc::default(),
+            leaves_cache: LeavesCache::new(32 * 1024 * 1024), self_writes: Arc::new(std::sync::Mutex::new(HashSet::new())),
             changes: Arc::default(), index: None,
             local_notify: None, local_stop: None, progress_cb: None,
         })
@@ -643,6 +684,7 @@ impl ClientEngine {
                 cfg: &self.config,
                 failed_cooldown: &mut self.failed_cooldown,
                 leaves_cache: &mut self.leaves_cache,
+                verified_parts: &self.verified_parts,
                 self_writes: &self.self_writes,
                 rt: &rt,
                 progress: &self.progress_cb,
@@ -729,7 +771,7 @@ impl ClientEngine {
             #[cfg(not(unix))]
             { 0 }
         };
-        let (local_map, _, _skipped) = scan_local(&self.root, &rules, &cached, root_dev, std::slice::from_ref(&self.root))?;
+        let (local_map, _, _skipped) = scan_local(&self.root, &rules, &cached, root_dev, std::slice::from_ref(&self.root), None)?;
         let state = self.store.space_state(&session.space_key)?;
         let known_fv = state.map_or(session.filter_version as i64, |s| s.filter_version) as u32;
         let (_, _, _, entries) = fetch_snapshot(&mut session.framed, known_fv, &rt)?;
@@ -812,21 +854,13 @@ mod notify_watcher {
 const CLIENT_DELTA_MIN_SIZE: u64 = 4 * 1024 * 1024;
 
 fn hash_file_leaves(path: &Path, size: u64) -> Result<Vec<Digest>, String> {
-    let mut file = File::open(path).map_err(|err| err.to_string())?;
+    let file = File::open(path).map_err(|err| err.to_string())?;
     let before = file.metadata().map_err(|err| err.to_string())?;
     let before_mtime = system_time_to_nanos(before.modified().map_err(|err| err.to_string())?);
-    let mut leaves = Vec::new();
-    let mut buf = vec![0u8; LEAF_SIZE as usize];
-    let mut left = size;
-    while left > 0 {
-        let want = left.min(LEAF_SIZE) as usize;
-        file.read_exact(&mut buf[..want]).map_err(|err| err.to_string())?;
-        leaves.push(leaf_hash(&buf[..want]));
-        left -= want as u64;
+    if before.len() != size {
+        return Err(format!("文件在计算块哈希前发生变化：{}", path.display()));
     }
-    if size == 0 {
-        leaves.push(leaf_hash(&[]));
-    }
+    let leaves = hash_file_leaves_parallel(&file, size)?;
     let after = file.metadata().map_err(|err| err.to_string())?;
     if after.len() != size || system_time_to_nanos(after.modified().map_err(|err| err.to_string())?) != before_mtime {
         return Err(format!("文件在计算块哈希期间发生变化：{}", path.display()));
@@ -845,7 +879,7 @@ fn pack_hashes(leaves: &[Digest]) -> Vec<u8> {
 fn hash_file(path: &Path, size: u64) -> Result<Digest, String> {
     let mut file = File::open(path).map_err(|err| err.to_string())?;
     let mut hasher = ContentHasher::new(size);
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; size.clamp(1, LEAF_SIZE) as usize];
     loop {
         let n = file.read(&mut buf).map_err(|err| err.to_string())?;
         if n == 0 {
@@ -854,33 +888,6 @@ fn hash_file(path: &Path, size: u64) -> Result<Digest, String> {
         hasher.update(&buf[..n])?;
     }
     hasher.finalize()
-}
-
-/// Single-pass variant of [`hash_file`] that also returns per-leaf hashes.
-/// Reads the file once in LEAF_SIZE chunks and derives the content hash from
-/// the collected leaves, so large files are hashed exactly one time per round.
-fn hash_file_full(path: &Path, size: u64) -> Result<(Digest, Vec<Digest>), String> {
-    let mut file = File::open(path).map_err(|err| err.to_string())?;
-    let before = file.metadata().map_err(|err| err.to_string())?;
-    let before_mtime = system_time_to_nanos(before.modified().map_err(|err| err.to_string())?);
-    let mut leaves = Vec::new();
-    let mut buf = vec![0u8; LEAF_SIZE as usize];
-    let mut left = size;
-    while left > 0 {
-        let want = left.min(LEAF_SIZE) as usize;
-        file.read_exact(&mut buf[..want]).map_err(|err| err.to_string())?;
-        leaves.push(leaf_hash(&buf[..want]));
-        left -= want as u64;
-    }
-    if size == 0 {
-        leaves.push(leaf_hash(&[]));
-    }
-    let after = file.metadata().map_err(|err| err.to_string())?;
-    if after.len() != size || system_time_to_nanos(after.modified().map_err(|err| err.to_string())?) != before_mtime {
-        return Err(format!("文件在计算哈希期间发生变化：{}", path.display()));
-    }
-    let hash = content_hash_from_leaves(size, &leaves)?;
-    Ok((hash, leaves))
 }
 
 fn file_stamp(meta: &fs::Metadata, mtime_ns: i64) -> String {
@@ -909,6 +916,7 @@ fn scan_local(
     cached: &[LocalEntryRecord],
     root_dev: u64,
     starts: &[PathBuf],
+    mut leaves_cache: Option<&mut LeavesCache>,
 ) -> Result<ScanResult, String> {
     let cache_map: HashMap<&str, &LocalEntryRecord> = cached.iter().map(|r| (r.path.as_str(), r)).collect();
     let mut map = HashMap::new();
@@ -936,10 +944,6 @@ fn scan_local(
         let rel = entry.path().strip_prefix(root).map_err(|err| err.to_string())?
             .to_str().ok_or("文件名不是 UTF-8")?
             .replace(std::path::MAIN_SEPARATOR, "/");
-        let name = entry.file_name().to_string_lossy();
-        if rules.excludes(&name, entry.file_type().is_dir()) {
-            continue;
-        }
         // A name the protocol cannot represent (illegal separator, reserved
         // Windows name, ...) would make the server reject the WHOLE batch.
         // Skip it here so the rest of the directory still syncs.
@@ -961,17 +965,21 @@ fn scan_local(
         }
         let mtime_ns = system_time_to_nanos(meta.modified().map_err(|err| err.to_string())?);
         let stamp = file_stamp(&meta, mtime_ns);
-        let (hash, leaves): (Digest, Option<Vec<Digest>>) = {
+        let hash = {
             let cached_hash = cache_map.get(rel.as_str()).and_then(|old| {
                 if old.stamp == stamp { old.content_hash } else { None }
             });
             if let Some(h) = cached_hash {
-                (h, None)
+                h
             } else if meta.len() >= CLIENT_DELTA_MIN_SIZE {
-                let (h, lv) = hash_file_full(entry.path(), meta.len())?;
-                (h, Some(lv))
+                let leaves = hash_file_leaves(entry.path(), meta.len())?;
+                let hash = content_hash_from_leaves(meta.len(), &leaves)?;
+                if let Some(cache) = leaves_cache.as_deref_mut() {
+                    cache.insert(hash, leaves);
+                }
+                hash
             } else {
-                (hash_file(entry.path(), meta.len())?, None)
+                hash_file(entry.path(), meta.len())?
             }
         };
         let rec = LocalEntryRecord {
@@ -984,7 +992,7 @@ fn scan_local(
             dirty: false,
         };
         records.push(rec.clone());
-        map.insert(rel, LocalFile { record: rec, hash, leaves });
+        map.insert(rel, LocalFile { record: rec, hash });
     }
     Ok((map, records, skipped))
 }
@@ -1042,6 +1050,18 @@ fn make_outbox_put(space_key: &str, client_salt: &str, local: &LocalFile, base: 
         base_hash_hex: base_hex,
         transfer_id,
     }
+}
+
+fn outbox_batch_limit(outbox: &[LocalOutboxOp]) -> usize {
+    let mut budget = PREP_FRAME_BUDGET;
+    outbox.iter().take(MAX_BATCH_OPS).take_while(|op| {
+        let reserve = 4 * op.path.len() + op.op_id.len() + 768;
+        if reserve > budget {
+            return false;
+        }
+        budget -= reserve;
+        true
+    }).count()
 }
 
 fn make_outbox_remove(space_key: &str, path: &str, base: &EntryRecord) -> LocalOutboxOp {
@@ -1855,15 +1875,21 @@ impl RateLimiter {
     }
 }
 
+struct DownloadInputs<'a> {
+    local: &'a HashMap<String, LocalFile>,
+    progress: &'a Option<ProgressCallback>,
+    verified: &'a Arc<small::VerifiedParts>,
+}
+
 fn download_multi(
     session: &mut Session,
     cfg: &ClientEngineConfig,
     root: &Path,
     tasks: Vec<DownloadTask>,
     rt: &Handle,
-    local: &HashMap<String, LocalFile>,
-    progress_cb: &Option<ProgressCallback>,
+    inputs: DownloadInputs<'_>,
 ) -> Result<(u64, usize), String> {
+    let DownloadInputs { local, progress: progress_cb, verified } = inputs;
     if tasks.is_empty() {
         return Ok((0, 0));
     }
@@ -1913,13 +1939,18 @@ fn download_multi(
         });
     }
     let context = DownloadContext { cfg, root, tasks: &tasks, rt, progress, limiter, pool, local };
-    download_ranges_multi(session_framed, context)
+    download_ranges_multi(session_framed, context, verified)
 }
 
 /// Range size for downloads (multiple of LEAF_SIZE, so range leaf hashes compose).
 const DL_RANGE_SIZE: u64 = 32 * 1024 * 1024;
 
-type StageShared = (Arc<File>, Arc<Mutex<()>>, Arc<RangeManifest>);
+const RANGE_DL_REQ_ITEMS: usize = 8;
+const RANGE_DL_REQ_BYTES: u64 = 64 * 1024 * 1024;
+const RANGE_DL_MAX_INFLIGHT_REQS: usize = 4;
+const RANGE_DL_INFLIGHT_BYTES: u64 = 256 * 1024 * 1024;
+
+type StageShared = (Arc<File>, Arc<RangeManifest>);
 
 #[derive(Clone, Debug)]
 struct RangeWork {
@@ -1975,8 +2006,11 @@ impl RangeManifest {
         if count <= 4 || count.is_power_of_two() {
             entries.insert((start, end), leaves);
             let snapshot = self.snapshot_json(&entries)?;
-            drop(entries);
-            return self.write_atomic_inner(&snapshot);
+            if let Err(err) = self.write_atomic_inner(&snapshot) {
+                entries.remove(&(start, end));
+                return Err(err);
+            }
+            return Ok(());
         }
         let mut log = OpenOptions::new().create(true).append(true).open(self.path.with_extension("log"))
             .map_err(|err| err.to_string())?;
@@ -2103,12 +2137,21 @@ fn ranged_stage_file(stage_dir: &Path, path: &str, hash: &Digest) -> PathBuf {
     stage_dir.join(format!("dl-ranged-{}-{}.part", &path_tag[..12], hex_digest(&hash[..16])))
 }
 
-fn write_range_at(file: &File, seek_lock: &Mutex<()>, offset: u64, data: &[u8]) -> Result<(), String> {
-    #[cfg(not(unix))]
-    let _guard = seek_lock.lock().unwrap_or_else(|err| err.into_inner());
-    #[cfg(unix)]
-    let _ = seek_lock;
-    hoping_sync_core::file_io::write_at_pos(file, offset, data)
+fn push_chunk_leaves(leaf_buf: &mut Vec<u8>, mut data: &[u8], leaves: &mut Vec<Digest>) {
+    let leaf_size = LEAF_SIZE as usize;
+    if !leaf_buf.is_empty() {
+        let count = (leaf_size - leaf_buf.len()).min(data.len());
+        leaf_buf.extend_from_slice(&data[..count]);
+        if leaf_buf.len() < leaf_size {
+            return;
+        }
+        leaves.push(leaf_hash(leaf_buf));
+        leaf_buf.clear();
+        data = &data[count..];
+    }
+    let full = data.chunks_exact(leaf_size);
+    leaf_buf.extend_from_slice(full.remainder());
+    leaves.extend(full.map(leaf_hash));
 }
 
 /// Reads `[start, end)` from `path` and computes its leaf hashes. Used when
@@ -2130,35 +2173,27 @@ fn read_range_leaves(path: &Path, start: u64, end: u64) -> Result<Vec<Digest>, S
     Ok(leaves)
 }
 
-/// Streams one `[start, end)` range from `server` over `framed`, calling
-/// `sink(offset, bytes)` for each chunk. Verifies the range header (path version,
-/// offset, file size, expected hash) and contiguity/length of chunks, and checks
-/// that the BLAKE3 of the range matches what the server reports. Returns the
-/// network bytes received.
-fn recv_range_from_server(
+/// Reads one pipelined range response for `[start, end)` — the `expected_index`-th
+/// item of a request batch already sent on `framed` — calling `sink(offset, bytes)`
+/// for each chunk. Verifies the range header (path version, offset, file size,
+/// expected hash) and contiguity/length of chunks, and checks that the BLAKE3 of
+/// the range matches what the server reports. Returns the network bytes received.
+fn recv_one_item_range_from_server(
     framed: &mut TlsFramed,
     task: &DownloadTask,
-    start: u64,
-    end: u64,
+    range: &RangeWork,
+    expected_index: u32,
     rt: &Handle,
     limiter: Option<&RateLimiter>,
     mut sink: impl FnMut(u64, &[u8]) -> Result<(), String>,
 ) -> Result<u64, String> {
-    let len = end - start;
-    send_req(framed, ClientPayload::DownloadFiles(DownloadFilesRequest {
-        items: vec![DownloadItem {
-            path: task.path.clone(),
-            expected_hash: task.hash.to_vec(),
-            mtime_ns: task.mtime_ns,
-            offset: start,
-            length: len,
-        }],
-    }), rt)?;
+    let start = range.start;
+    let len = range.end - start;
     let mut hasher = blake3::Hasher::new();
     let mut received = 0u64;
     match recv_res(framed, rt)? {
-        ServerPayload::DownloadFileStart(s) if s.index == 0 => {
-            if s.offset != start || s.size != task.size || s.content_hash != task.hash.to_vec() {
+        ServerPayload::DownloadFileStart(s) if s.index == expected_index => {
+            if s.path != task.path || s.offset != start || s.size != task.size || s.content_hash != task.hash.as_slice() {
                 return Err(format!("下载范围头与请求不符：{}（文件可能在下载前被修改）", task.path));
             }
         }
@@ -2169,7 +2204,7 @@ fn recv_range_from_server(
             l.throttle(len.saturating_sub(received).min(LEAF_SIZE));
         }
         match recv_res(framed, rt)? {
-            ServerPayload::DownloadChunk(c) if c.index == 0 => {
+            ServerPayload::DownloadChunk(c) if c.index == expected_index => {
                 if c.offset != start + received || c.data.is_empty() || received + c.data.len() as u64 > len {
                     return Err("下载块偏移或长度超出请求范围".into());
                 }
@@ -2177,12 +2212,12 @@ fn recv_range_from_server(
                 sink(start + received, &c.data)?;
                 received += c.data.len() as u64;
             }
-            ServerPayload::DownloadFileEnd(end_msg) if end_msg.index == 0 => {
+            ServerPayload::DownloadFileEnd(end_msg) if end_msg.index == expected_index => {
                 // Whole-file requests (length 0, i.e. an empty file) report the
                 // protocol content hash, checked by the caller instead.
                 if len > 0 {
                     let local: [u8; 32] = hasher.finalize().into();
-                    if end_msg.content_hash != local.to_vec() {
+                    if end_msg.content_hash != local.as_slice() {
                         return Err("下载范围摘要与服务端不符".into());
                     }
                 }
@@ -2197,56 +2232,206 @@ fn recv_range_from_server(
     Ok(received)
 }
 
-/// Downloads the assigned ranges of multi-range files into their shared staged
-/// file using positional writes, computing each range's leaf hashes on the fly
-/// and persisting them in the manifest. Stops at the first connection error and
-/// returns the ranges completed so far (already recorded in the manifest).
-fn download_ranges_on_conn(
-    framed: &mut TlsFramed,
-    tasks: &[DownloadTask],
-    work: &[RangeWork],
-    staged_files: &HashMap<usize, StageShared>,
-    rt: &Handle,
-    progress: Option<WorkProgress>,
-    limiter: Option<&RateLimiter>,
-) -> Result<u64, String> {
-    // Invariant: when this returns Err, the caller must NOT reuse `framed` (some
-    // DownloadChunk frames of the failed range may still be unread). Both callers
-    // fail the whole sync round on any error, which drops the session and reconnects.
-    let mut net_bytes = 0u64;
-    for w in work {
-        let task = &tasks[w.task_index];
-        let (file, seek_lock, manifest) = staged_files.get(&w.task_index).ok_or("缺少范围暂存文件")?;
-        if manifest.get(w.start, w.end).is_some() {
-            continue;
+#[derive(Default)]
+struct RangeAttempt {
+    reading: bool,
+    bytes: u64,
+}
+
+struct RangeQueue {
+    pending: VecDeque<RangeWork>,
+    retries: HashMap<(usize, u64), u32>,
+    workers: usize,
+    failures: Vec<String>,
+    aborted: bool,
+}
+
+impl RangeQueue {
+    fn fill(&mut self, window: &mut VecDeque<RangeWork>) {
+        if self.aborted {
+            return;
         }
-        // Hash leaves incrementally while writing chunks at their offsets, so a
-        // range never sits in memory and is never read back from disk.
-        let mut leaf_buf: Vec<u8> = Vec::with_capacity(LEAF_SIZE as usize);
-        let mut leaves: Vec<Digest> = Vec::new();
-        let got = recv_range_from_server(framed, task, w.start, w.end, rt, limiter, |off, data| {
-            write_range_at(file, seek_lock, off, data)?;
-            if leaf_buf.is_empty() && data.len() == LEAF_SIZE as usize {
-                leaves.push(leaf_hash(data));
-            } else {
-                leaf_buf.extend_from_slice(data);
-                while leaf_buf.len() >= LEAF_SIZE as usize {
-                    leaves.push(leaf_hash(&leaf_buf[..LEAF_SIZE as usize]));
-                    leaf_buf.drain(..LEAF_SIZE as usize);
-                }
+        let limit = (window.len() + self.pending.len().div_ceil(self.workers))
+            .min(RANGE_DL_REQ_ITEMS * RANGE_DL_MAX_INFLIGHT_REQS);
+        let mut bytes: u64 = window.iter().map(|range| range.end - range.start).sum();
+        while window.len() < limit {
+            let Some(next) = self.pending.front() else { break };
+            let length = next.end - next.start;
+            if bytes + length > RANGE_DL_INFLIGHT_BYTES {
+                break;
             }
-            Ok(())
-        })?;
-        if !leaf_buf.is_empty() {
-            leaves.push(leaf_hash(&leaf_buf));
-        }
-        manifest.insert(w.start, w.end, leaves)?;
-        net_bytes += got;
-        if let Some(p) = &progress {
-            p.bump("正在分块下载大文件", 0, got);
+            bytes += length;
+            window.push_back(self.pending.pop_front().unwrap());
         }
     }
-    Ok(net_bytes)
+
+    fn retry(&mut self, window: VecDeque<RangeWork>, attempt: &RangeAttempt, error: String) {
+        let mut remaining = window.into_iter();
+        if attempt.reading {
+            if let Some(failed) = remaining.next() {
+                let retries = self.retries.entry((failed.task_index, failed.start)).or_default();
+                *retries += 1;
+                if *retries > SMALL_ITEM_MAX_RETRIES {
+                    self.failures.push(error);
+                } else {
+                    self.pending.push_back(failed);
+                }
+            }
+        }
+        self.pending.extend(remaining);
+    }
+}
+
+struct RangeWorker<'a> {
+    queue: &'a Mutex<RangeQueue>,
+    files: &'a HashMap<usize, StageShared>,
+    tasks: &'a [DownloadTask],
+    cfg: &'a ClientEngineConfig,
+    pool: &'a HelperPool,
+    rt: &'a Handle,
+    progress: Option<WorkProgress>,
+    limiter: Option<&'a RateLimiter>,
+}
+
+impl RangeWorker<'_> {
+    fn run(&self, mut main: Option<&mut TlsFramed>) -> (u64, bool) {
+        let mut dirty = false;
+        let mut owned = None;
+        let mut bytes = 0;
+        let mut failures = 0u32;
+        loop {
+            let mut window = VecDeque::new();
+            self.queue.lock().unwrap_or_else(|err| err.into_inner()).fill(&mut window);
+            if window.is_empty() {
+                break;
+            }
+            let mut attempt = RangeAttempt::default();
+            let result = (|| {
+                let framed = match main.as_deref_mut() {
+                    Some(stream) => stream,
+                    None => {
+                        if owned.is_none() {
+                            owned = Some(self.pool.take(self.cfg, self.rt)?);
+                        }
+                        owned.as_mut().unwrap()
+                    }
+                };
+                download_ranges_on_conn(framed, self, &mut window, &mut attempt)
+            })();
+            bytes += attempt.bytes;
+            if let Err(error) = result {
+                dirty |= main.take().is_some();
+                owned = None;
+                if attempt.reading {
+                    failures = 0;
+                } else {
+                    failures += 1;
+                }
+                {
+                    let mut queue = self.queue.lock().unwrap_or_else(|err| err.into_inner());
+                    if failures >= SMALL_MAX_CONN_OPEN_FAILURES {
+                        queue.failures.push(format!("范围下载连接连续失败：{error}"));
+                        queue.aborted = true;
+                        break;
+                    }
+                    queue.retry(window, &attempt, error);
+                }
+                if failures > 0 {
+                    std::thread::sleep(Duration::from_millis((200u64 << failures).min(5000)));
+                }
+            } else {
+                failures = 0;
+            }
+        }
+        if let Some(stream) = owned {
+            self.pool.put(stream);
+        }
+        (bytes, dirty)
+    }
+}
+
+/// Downloads the assigned ranges of multi-range files into their shared staged
+/// file using positional writes, computing each range's leaf hashes on the fly
+/// and persisting them in the manifest. Ranges are requested in pipelined
+/// batches — the server answers requests in order on one connection — so the
+/// next range starts transferring without a round-trip gap. Stops at the first
+/// connection error and returns the ranges completed so far (already recorded
+/// in the manifest).
+fn download_ranges_on_conn(
+    framed: &mut TlsFramed, worker: &RangeWorker<'_>, work: &mut VecDeque<RangeWork>, attempt: &mut RangeAttempt,
+) -> Result<(), String> {
+    let tasks = worker.tasks;
+    let rt = worker.rt;
+    let mut in_flight = VecDeque::new();
+    let mut in_flight_bytes = 0u64;
+    let mut sent = 0usize;
+    let mut leaf_buf = Vec::new();
+    loop {
+        while sent < work.len() && in_flight.len() < RANGE_DL_MAX_INFLIGHT_REQS {
+            let budget = RANGE_DL_REQ_BYTES.min(RANGE_DL_INFLIGHT_BYTES.saturating_sub(in_flight_bytes));
+            let mut req_bytes = 0u64;
+            let mut items = Vec::new();
+            let task_index = work[sent].task_index;
+            for range in work.iter().skip(sent).take(RANGE_DL_REQ_ITEMS) {
+                if range.task_index != task_index {
+                    break;
+                }
+                let length = range.end - range.start;
+                if req_bytes + length > budget && (!items.is_empty() || !in_flight.is_empty()) {
+                    break;
+                }
+                let task = &tasks[range.task_index];
+                items.push(DownloadItem {
+                    path: task.path.clone(),
+                    expected_hash: task.hash.to_vec(),
+                    mtime_ns: task.mtime_ns,
+                    offset: range.start,
+                    length,
+                });
+                req_bytes += length;
+            }
+            if items.is_empty() {
+                break;
+            }
+            let count = items.len();
+            send_req(framed, ClientPayload::DownloadFiles(DownloadFilesRequest { items }), rt)?;
+            sent += count;
+            in_flight_bytes += req_bytes;
+            in_flight.push_back((count, req_bytes));
+        }
+
+        let Some((count, req_bytes)) = in_flight.pop_front() else { break };
+        for req_idx in 0..count {
+            let range = &work[0];
+            let task = &tasks[range.task_index];
+            let (file, manifest) = worker.files.get(&range.task_index).ok_or("缺少范围暂存文件")?;
+            leaf_buf.clear();
+            let mut leaves = Vec::with_capacity((range.end - range.start).div_ceil(LEAF_SIZE) as usize);
+            attempt.reading = true;
+            let got = recv_one_item_range_from_server(
+                framed, task, range, req_idx as u32, rt, worker.limiter,
+                |off, data| {
+                    hoping_sync_core::file_io::write_at_pos(file, off, data)?;
+                    push_chunk_leaves(&mut leaf_buf, data, &mut leaves);
+                    Ok(())
+                },
+            )?;
+            if !leaf_buf.is_empty() {
+                leaves.push(leaf_hash(&leaf_buf));
+            }
+            manifest.insert(range.start, range.end, leaves)?;
+            work.pop_front();
+            sent -= 1;
+            attempt.bytes += got;
+            attempt.reading = false;
+            if let Some(meter) = &worker.progress {
+                meter.bump("正在分块下载大文件", 0, got);
+            }
+        }
+        in_flight_bytes -= req_bytes;
+        worker.queue.lock().unwrap_or_else(|err| err.into_inner()).fill(work);
+    }
+    Ok(())
 }
 
 fn place_staged_file(full_path: &Path, target: &Path) -> Result<(), String> {
@@ -2287,7 +2472,9 @@ struct DownloadContext<'a> {
 /// Nothing is moved into the sync root unless EVERY task in this call succeeded;
 /// partial progress stays in the stage directory for the next attempt, keeping
 /// base/local bookkeeping in step with what was placed.
-fn download_ranges_multi(session_framed: &mut TlsFramed, context: DownloadContext<'_>) -> Result<(u64, usize), String> {
+fn download_ranges_multi(
+    session_framed: &mut TlsFramed, context: DownloadContext<'_>, verified: &Arc<small::VerifiedParts>,
+) -> Result<(u64, usize), String> {
     let DownloadContext { cfg, root, tasks, rt, progress, limiter, pool, local } = context;
     let stage_dir = ensure_stage_dir(root)?;
     let mut net_bytes = 0u64;
@@ -2313,10 +2500,12 @@ fn download_ranges_multi(session_framed: &mut TlsFramed, context: DownloadContex
     for (task_index, task) in tasks.iter().enumerate() {
         let tmp = small_stage_file(&stage_dir, &task.path, &task.hash);
         keep_stage.insert(tmp.clone());
-        if small_file_matches_hash(&tmp, task.size, &task.hash)
+        let cached = verified.take(&tmp, task);
+        if cached || small_file_matches_hash(&tmp, task.size, &task.hash)
             || candidates.get(&task.hash).is_some_and(|source| reuse::local_copy(root, source, task, &tmp)) {
             let file = OpenOptions::new().write(true).open(&tmp).map_err(|err| err.to_string())?;
-            small::sync_file(file, task.mtime_ns)?;
+            small::sync_file(&file, task.mtime_ns)?;
+            verified.remember(&tmp, &file, task.hash);
             ready_small.push((task_index, tmp));
             cached_items += 1;
             cached_bytes += task.size;
@@ -2334,7 +2523,7 @@ fn download_ranges_multi(session_framed: &mut TlsFramed, context: DownloadContex
         let batches = small_download_batches(&small_todo, tasks);
         let worker_count = cfg.transfer_streams.clamp(1, 8).min(batches.len());
         let queue = SmallWorkQueue::new(batches, tasks.len());
-        let flush = small::FlushQueue::new(cfg.transfer_streams.clamp(1, 8).min(small_todo.len()));
+        let flush = small::FlushQueue::new(cfg.transfer_streams.clamp(1, 8).min(small_todo.len()), verified.clone());
         let small_ctx = SmallDlShared { cfg, pool, flush: &flush, stage_dir: &stage_dir, tasks, queue: &queue, rt, progress: &progress, limiter };
         let (sb, sr, main_dirty, main_replacement) = std::thread::scope(|scope| {
             let mut handles = Vec::new();
@@ -2391,7 +2580,6 @@ fn download_ranges_multi(session_framed: &mut TlsFramed, context: DownloadContex
         missing: Vec<RangeWork>,
         manifest: Arc<RangeManifest>,
         file: Arc<File>,
-        seek_lock: Arc<Mutex<()>>,
     }
 
     let mut big_stages: Vec<BigStage> = Vec::new();
@@ -2474,7 +2662,6 @@ fn download_ranges_multi(session_framed: &mut TlsFramed, context: DownloadContex
             missing,
             manifest,
             file,
-            seek_lock: Arc::new(Mutex::new(())),
         });
     }
 
@@ -2487,63 +2674,28 @@ fn download_ranges_multi(session_framed: &mut TlsFramed, context: DownloadContex
     if !all_missing.is_empty() {
         let mut lookup: HashMap<usize, StageShared> = HashMap::new();
         for b in &big_stages {
-            lookup.insert(b.task_index, (Arc::clone(&b.file), Arc::clone(&b.seek_lock), Arc::clone(&b.manifest)));
+            lookup.insert(b.task_index, (Arc::clone(&b.file), Arc::clone(&b.manifest)));
         }
-        let lookup = Arc::new(lookup);
-        let weights: Vec<u64> = all_missing.iter().map(|w| w.end - w.start).collect();
-        let groups = lpt_partition(&all_missing, &weights, cfg.transfer_streams.clamp(1, 8));
-        if groups.len() <= 1 {
-            if main_ok {
-                match download_ranges_on_conn(session_framed, tasks, &all_missing, &lookup, rt, progress.clone(), limiter) {
-                    Ok(b) => net_bytes += b,
-                    Err(e) => failures.push(e),
-                }
-            } else {
-                match pool.take(cfg, rt) {
-                    Ok(mut helper) => match download_ranges_on_conn(&mut helper, tasks, &all_missing, &lookup, rt, progress.clone(), limiter) {
-                        Ok(b) => net_bytes += b,
-                        Err(e) => failures.push(e),
-                    },
-                    Err(e) => failures.push(e),
+        let workers = cfg.transfer_streams.clamp(1, 8).min(all_missing.len());
+        let queue = Mutex::new(RangeQueue {
+            pending: all_missing.into(), retries: HashMap::new(), workers, failures: Vec::new(), aborted: false,
+        });
+        let worker = RangeWorker { queue: &queue, files: &lookup, tasks, cfg, pool, rt, progress: progress.clone(), limiter };
+        let dirty = std::thread::scope(|scope| {
+            let handles: Vec<_> = (1..workers).map(|_| scope.spawn(|| worker.run(None))).collect();
+            let (bytes, dirty) = worker.run(main_ok.then_some(&mut *session_framed));
+            net_bytes += bytes;
+            for handle in handles {
+                match handle.join() {
+                    Ok((bytes, _)) => net_bytes += bytes,
+                    Err(_) => failures.push("并行下载线程异常".into()),
                 }
             }
-        } else {
-            let (first_group, rest_groups) = groups.split_first().unwrap();
-            let (b, errs) = std::thread::scope(|scope| -> (u64, Vec<String>) {
-                let mut handles = Vec::new();
-                for g in rest_groups {
-                    let lookup = Arc::clone(&lookup);
-                    let progress = progress.clone();
-                    handles.push(scope.spawn(move || {
-                        let mut helper = pool.take(cfg, rt)?;
-                        let bytes = download_ranges_on_conn(&mut helper, tasks, g, &lookup, rt, progress, limiter)?;
-                        pool.put(helper);
-                        Ok::<_, String>(bytes)
-                    }));
-                }
-                let mut errs = Vec::new();
-                let mut bytes = if main_ok {
-                    match download_ranges_on_conn(session_framed, tasks, first_group, &lookup, rt, progress.clone(), limiter) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            errs.push(e);
-                            0
-                        }
-                    }
-                } else {
-                    0
-                };
-                for h in handles {
-                    match h.join() {
-                        Ok(Ok(b)) => bytes += b,
-                        Ok(Err(e)) => errs.push(e),
-                        Err(_) => errs.push("并行下载线程异常".to_string()),
-                    }
-                }
-                (bytes, errs)
-            });
-            net_bytes += b;
-            failures.extend(errs);
+            dirty
+        });
+        failures.extend(queue.into_inner().unwrap_or_else(|err| err.into_inner()).failures);
+        if dirty && failures.is_empty() {
+            *session_framed = pool.take(cfg, rt)?;
         }
     }
 
@@ -2610,6 +2762,8 @@ fn download_ranges_multi(session_framed: &mut TlsFramed, context: DownloadContex
         let placed = verify_target_path(root, &task.path).and_then(|target| place_staged_file(tmp, &target));
         if let Err(e) = placed {
             place_errs.push(e);
+        } else {
+            verified.remove(tmp);
         }
     }
     for (task_index, staged_path, manifest) in &ready_big {
@@ -2662,7 +2816,14 @@ struct SmallWorkQueue {
     inner: Mutex<SmallWorkQueueState>,
 }
 
+enum SmallFailure {
+    BeforeHeader,
+    Reading,
+    Sending,
+}
+
 struct SmallWorkQueueState {
+    send_failures: u32,
     queue: VecDeque<Vec<usize>>,
     in_progress: usize,
     attempts: Vec<u32>,
@@ -2675,6 +2836,7 @@ impl SmallWorkQueue {
     fn new(batches: Vec<Vec<usize>>, task_count: usize) -> Self {
         Self {
             inner: Mutex::new(SmallWorkQueueState {
+                send_failures: 0,
                 queue: batches.into_iter().collect(),
                 in_progress: 0,
                 attempts: vec![0; task_count],
@@ -2703,34 +2865,48 @@ impl SmallWorkQueue {
     fn complete_batch(&self) {
         let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         s.in_progress = s.in_progress.saturating_sub(1);
+        s.send_failures = 0;
     }
 
     /// Returns items that were claimed (part of in-flight batches, or one batch
     /// whose request failed to send) back to the retry pool or to `failed_items`.
     /// Decrements `in_progress` by `batch_count` atomically under the same lock.
-    fn return_items(&self, batch_count: usize, items: Vec<usize>, tasks: &[DownloadTask], err: &str) {
-        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        s.in_progress = s.in_progress.saturating_sub(batch_count);
-        s.last_item_error = err.to_string();
-        if s.aborted.is_some() {
+    fn return_items(&self, mut batches: VecDeque<Vec<usize>>, confirmed: usize, failure: SmallFailure, err: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        state.in_progress = state.in_progress.saturating_sub(batches.len());
+        if state.aborted.is_some() {
             return;
         }
-        let mut retry = Vec::new();
-        for idx in items {
-            let n = {
-                let a = &mut s.attempts[idx];
-                *a += 1;
-                *a
-            };
-            if n <= SMALL_ITEM_MAX_RETRIES {
-                retry.push(idx);
-            } else {
-                s.failed_items.push(idx);
+        state.last_item_error = err.to_string();
+        if let Some(mut front) = batches.pop_front() {
+            front.drain(..confirmed);
+            match failure {
+                SmallFailure::BeforeHeader if front.len() > 1 => {
+                    let tail = front.split_off(front.len().div_ceil(2));
+                    state.queue.push_back(front);
+                    front = tail;
+                }
+                SmallFailure::BeforeHeader | SmallFailure::Reading => {
+                    let index = front[0];
+                    state.attempts[index] += 1;
+                    if state.attempts[index] > SMALL_ITEM_MAX_RETRIES {
+                        state.failed_items.push(index);
+                        front.remove(0);
+                    }
+                }
+                SmallFailure::Sending => {
+                    state.send_failures += 1;
+                    if state.send_failures >= SMALL_MAX_CONN_OPEN_FAILURES {
+                        state.aborted = Some(format!("下载请求连续发送失败：{err}"));
+                        return;
+                    }
+                }
+            }
+            if !front.is_empty() {
+                state.queue.push_back(front);
             }
         }
-        for batch in small_download_batches(&retry, tasks) {
-            s.queue.push_back(batch);
-        }
+        state.queue.extend(batches);
     }
 
     fn should_stop(&self) -> bool {
@@ -2802,13 +2978,7 @@ fn run_small_pipeline_on_conn(
 
     loop {
         if queue.is_aborted() {
-            let mut remaining = Vec::new();
-            for (pos, b) in in_flight.iter().enumerate() {
-                let start = if pos == 0 { done_front } else { 0 };
-                remaining.extend_from_slice(&b[start..]);
-            }
-            let batch_count = in_flight.len();
-            queue.return_items(batch_count, remaining, tasks, "下载队列已中止");
+            queue.return_items(in_flight, done_front, SmallFailure::Sending, "下载队列已中止");
             return Err("下载队列已中止".into());
         }
         loop {
@@ -2824,14 +2994,8 @@ fn run_small_pipeline_on_conn(
                     in_flight.push_back(next_batch);
                 }
                 Err(err) => {
-                    let mut remaining = Vec::new();
-                    for (pos, b) in in_flight.iter().enumerate() {
-                        let start = if pos == 0 { done_front } else { 0 };
-                        remaining.extend_from_slice(&b[start..]);
-                    }
-                    remaining.extend_from_slice(&next_batch);
-                    let batch_count = in_flight.len() + 1;
-                    queue.return_items(batch_count, remaining, tasks, &err);
+                    in_flight.push_back(next_batch);
+                    queue.return_items(in_flight, done_front, SmallFailure::Sending, &err);
                     return Err(err);
                 }
             }
@@ -2841,15 +3005,17 @@ fn run_small_pipeline_on_conn(
             return Ok(done_this_conn);
         };
         let batch = &in_flight[0];
+        let mut started = done_front != 0;
         let result = if small::can_pack(ctx.pool.caps, batch, tasks) {
-            pack.read(framed, ctx, batch, done_front)
+            pack.read(framed, ctx, batch, done_front, &mut started)
         } else {
-            read_one_small_item(framed, stage_dir, &tasks[task_idx], done_front as u32, rt, limiter)
+            read_one_small_item(framed, stage_dir, &tasks[task_idx], done_front as u32, rt, limiter, &mut started)
         };
         match result {
             Ok((b, tmp, file)) => {
-                if let Err(err) = ctx.flush.submit(file, tasks[task_idx].mtime_ns) {
+                if let Err(err) = ctx.flush.submit(file, &tmp, &tasks[task_idx]) {
                     queue.abort(&err);
+                    queue.return_items(in_flight, done_front, SmallFailure::Reading, &err);
                     return Err(err);
                 }
                 *net_bytes += b;
@@ -2867,13 +3033,8 @@ fn run_small_pipeline_on_conn(
                 }
             }
             Err(err) => {
-                let mut remaining = Vec::new();
-                for (pos, b) in in_flight.iter().enumerate() {
-                    let start = if pos == 0 { done_front } else { 0 };
-                    remaining.extend_from_slice(&b[start..]);
-                }
-                let batch_count = in_flight.len();
-                queue.return_items(batch_count, remaining, tasks, &err);
+                let failure = if started { SmallFailure::Reading } else { SmallFailure::BeforeHeader };
+                queue.return_items(in_flight, done_front, failure, &err);
                 return Err(err);
             }
         }
@@ -2970,13 +3131,15 @@ fn read_one_small_item(
     expected_index: u32,
     rt: &Handle,
     limiter: Option<&RateLimiter>,
+    started: &mut bool,
 ) -> Result<(u64, PathBuf, File), String> {
     let tmp = small_stage_file(stage_dir, &task.path, &task.hash);
     let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(|err| err.to_string())?;
     let result: Result<u64, String> = (|| {
         match recv_download_res(framed, rt)? {
             ServerPayload::DownloadFileStart(s) if s.index == expected_index => {
-                if s.offset != 0 || s.size != task.size || s.content_hash != task.hash.to_vec() {
+                *started = true;
+                if s.offset != 0 || s.path != task.path || s.size != task.size || s.content_hash != task.hash {
                     return Err(format!("下载文件头与请求不符：{}（文件可能在下载前被修改）", task.path));
                 }
             }
@@ -3131,14 +3294,15 @@ struct RoundContext<'a> {
     root: &'a Path,
     cfg: &'a ClientEngineConfig,
     failed_cooldown: &'a mut HashMap<String, (String, Instant)>,
-    leaves_cache: &'a mut HashMap<String, Vec<Digest>>,
+    leaves_cache: &'a mut LeavesCache,
+    verified_parts: &'a Arc<small::VerifiedParts>,
     self_writes: &'a Arc<std::sync::Mutex<HashSet<String>>>,
     rt: &'a Handle,
     progress: &'a Option<ProgressCallback>,
 }
 
 fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport, String> {
-    let RoundContext { store, root, cfg, failed_cooldown, leaves_cache, self_writes, rt, progress, index, mut changed } = ctx;
+    let RoundContext { store, root, cfg, failed_cooldown, leaves_cache, verified_parts, self_writes, rt, progress, index, mut changed } = ctx;
     let polled = session.polled.take();
     session.more = false;
     let mut report = SyncReport::default();
@@ -3150,6 +3314,9 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     let rules = filter_rules.compile()?;
     let need_snapshot = !state.base_initialized || session.need_snapshot || state.filter_version != session.filter_version as i64;
     let polled = polled.filter(|(cursor, _)| !need_snapshot && *cursor == state.last_server_rev).map(|(_, result)| result);
+    if polled.as_ref().is_some_and(|page| page.events.last().is_some_and(|event| event.rev < page.head_rev)) {
+        changed = None;
+    }
     let mut previous = index.take().filter(|prior| !need_snapshot && prior.valid(session, state.last_server_rev));
     if let Some(paths) = &mut changed {
         paths.extend(failed_cooldown.keys().cloned());
@@ -3186,7 +3353,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     };
     report_stage(progress, "正在扫描本机目录并比对差异", "");
     let starts = roots.unwrap_or_else(|| vec![root.to_path_buf()]);
-    let (scanned, local_records, skipped) = scan_local(root, &rules, &cached_local, root_dev, &starts)?;
+    let (scanned, local_records, skipped) = scan_local(root, &rules, &cached_local, root_dev, &starts, Some(leaves_cache))?;
     let (mut local_map, old_base) = if let Some(prior) = previous {
         affected.extend(scanned.keys().cloned());
         let mut combined = prior.local;
@@ -3246,7 +3413,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
                 stamp: String::new(), content_hash: Some(dl.hash), dirty: false,
             }));
         }
-        let (dl_bytes, dl_count) = download_multi(session, cfg, root, downloads.clone(), rt, &local_map, progress)?;
+        let (dl_bytes, dl_count) = download_multi(session, cfg, root, downloads.clone(), rt, DownloadInputs { local: &local_map, progress, verified: verified_parts })?;
         if !downloads.is_empty() {
         report_stage(progress, "下载传输完成，正在落盘更新索引", "");
     }
@@ -3274,7 +3441,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         for (path, rec) in &local_updates {
             match rec {
                 Some(r) if r.content_hash.is_some() => {
-                    local_map.insert(path.clone(), LocalFile { record: r.clone(), hash: r.content_hash.unwrap(), leaves: None });
+                    local_map.insert(path.clone(), LocalFile { record: r.clone(), hash: r.content_hash.unwrap() });
                 }
                 _ => {
                     local_map.remove(path);
@@ -3342,8 +3509,9 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         }
     }
     let mut outbox = store.outbox_batch_for_space(&space_key, MAX_BATCH_OPS + 1)?;
-    let mut backlog = outbox.len() > MAX_BATCH_OPS;
-    outbox.truncate(MAX_BATCH_OPS);
+    let limit = outbox_batch_limit(&outbox);
+    let mut backlog = outbox.len() > limit;
+    outbox.truncate(limit);
     let mut rescan = false;
     let mut skip_upload_ids = HashSet::new();
     let mut ok_transfers = HashSet::new();
@@ -3357,27 +3525,16 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             let content_bytes = op_digest_from_hex(&op.hash_hex).unwrap_or_default();
             let expected_hash = digest_from_slice(&content_bytes).unwrap_or_default();
             let mut block_hashes = Vec::new();
-            if op.size >= CLIENT_DELTA_MIN_SIZE {
-                let from_mem = local_map
-                    .get(&op.path)
-                    .and_then(|lf| lf.leaves.clone())
-                    .or_else(|| leaves_cache.get(&op.hash_hex).cloned());
-                let leaves_res: Result<Vec<Digest>, String> = match from_mem {
-                    Some(lv) => Ok(lv),
-                    None => hash_file_leaves(&root.join(&op.path), op.size),
-                };
-                if let Ok(lv) = leaves_res {
-                    if content_hash_from_leaves(op.size, &lv).ok() == Some(expected_hash) {
-                        block_hashes = pack_hashes(&lv);
-                        if leaves_cache.len() >= 256 {
-                            leaves_cache.clear();
-                        }
-                        leaves_cache.insert(op.hash_hex.clone(), lv);
+            if op.base_kind == KIND_FILE as u32 && op.size >= CLIENT_DELTA_MIN_SIZE
+                && hoping_sync_core::hash::expected_leaves(op.size) * 32 <= (PREP_FRAME_BUDGET / 2) as u64 {
+                if let Some(leaves) = leaves_cache.get(&expected_hash) {
+                    block_hashes = pack_hashes(leaves);
+                } else if let Ok(leaves) = hash_file_leaves(&root.join(&op.path), op.size) {
+                    if content_hash_from_leaves(op.size, &leaves).ok() == Some(expected_hash) {
+                        block_hashes = pack_hashes(&leaves);
+                        leaves_cache.insert(expected_hash, leaves);
                     }
                 }
-            }
-            if block_hashes.len() > PREP_FRAME_BUDGET / 2 {
-                block_hashes.clear();
             }
             let request = PrepareItem {
                 transfer_id: op.transfer_id.clone(),
@@ -3501,7 +3658,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     }
 
     let mut polled_consumed = false;
-    let result = if let Some(result) = polled.filter(|_| client_ops.is_empty()) {
+    let mut page = if let Some(result) = polled.filter(|_| client_ops.is_empty()) {
         polled_consumed = true;
         result
     } else {
@@ -3518,13 +3675,49 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         }
     };
 
-    if result.need_snapshot || result.filter_version != session.filter_version {
-        session.filter_version = result.filter_version;
-        session.filter_json = result.filter_json;
-        session.need_snapshot = true;
-        session.more = !need_snapshot;
-        report.last_server_rev = state.last_server_rev;
-        return Ok(report);
+    let target_head = page.head_rev;
+    let ack = page.ack.take();
+    let mut cursor = state.last_server_rev;
+    let mut events = HashMap::new();
+    loop {
+        if page.need_snapshot || page.filter_version != session.filter_version {
+            session.filter_version = page.filter_version;
+            session.filter_json = page.filter_json;
+            session.need_snapshot = true;
+        } else if page.head_rev < target_head || page.head_rev < cursor {
+            session.need_snapshot = true;
+        } else {
+            let previous_cursor = cursor;
+            for event in page.events {
+                if cursor == target_head {
+                    break;
+                }
+                if event.rev != cursor + 1 || event.entry.as_ref().is_none_or(|meta| meta.path != event.path) {
+                    session.need_snapshot = true;
+                    break;
+                }
+                cursor = event.rev;
+                events.insert(event.path.clone(), event);
+            }
+            if cursor < target_head && cursor == previous_cursor {
+                session.need_snapshot = true;
+            }
+        }
+        if session.need_snapshot {
+            session.more = !need_snapshot;
+            report.last_server_rev = state.last_server_rev;
+            return Ok(report);
+        }
+        if cursor == target_head {
+            break;
+        }
+        send_req(&mut session.framed, ClientPayload::ClientBatch(ClientBatch {
+            client_cursor: cursor, filter_version: session.filter_version, ops: Vec::new(), wait_ms: 0,
+        }), rt)?;
+        page = match recv_res(&mut session.framed, rt)? {
+            ServerPayload::ClientBatchResult(next) => next,
+            _ => return Err("增量分页响应类型错误".into()),
+        };
     }
 
     let mut to_ack_outbox: Vec<String> = Vec::new();
@@ -3532,7 +3725,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     let mut local_updates: BTreeMap<String, Option<LocalEntryRecord>> = BTreeMap::new();
     let mut downloads: BTreeMap<String, DownloadTask> = BTreeMap::new();
 
-    if let Some(ack) = result.ack {
+    if let Some(ack) = ack {
         for item in &ack.items {
             to_ack_outbox.push(item.op_id.clone());
             failed_cooldown.remove(&item.request_path);
@@ -3627,25 +3820,14 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         }
     }
 
-    let my_client_id = session.server_client_id.clone();
-    let mut cursor = state.last_server_rev;
-    for event in &result.events {
-        if event.rev <= cursor {
+    let mut events: Vec<_> = events.into_values().collect();
+    events.sort_unstable_by_key(|event| event.rev);
+    for event in events {
+        if event.origin_client == session.server_client_id {
             continue;
-        }
-        if event.rev != cursor + 1 {
-            session.need_snapshot = true;
-            break;
         }
         let path = event.path.clone();
-        cursor = event.rev;
-        if event.origin_client == my_client_id {
-            continue;
-        }
-        let Some(meta) = &event.entry else {
-            session.need_snapshot = true;
-            break;
-        };
+        let meta = event.entry.as_ref().ok_or("增量事件缺少文件信息")?;
         let origin_source = if event.origin_client == "server-external" {
             "服务端外部写入".to_string()
         } else if !event.origin_device.is_empty() {
@@ -3690,7 +3872,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     }
 
     // Snapshot and base updates for downloads happen only after every byte is verified.
-    let (dl_bytes, dl_count) = download_multi(session, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt, &local_map, progress)?;
+    let (dl_bytes, dl_count) = download_multi(session, cfg, root, downloads.values().cloned().collect::<Vec<_>>(), rt, DownloadInputs { local: &local_map, progress, verified: verified_parts })?;
     if !downloads.is_empty() {
         report_stage(progress, "下载传输完成，正在落盘更新索引", "");
     }
@@ -3725,7 +3907,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
     }
     session.more = (backlog && !to_ack_outbox.is_empty() && failed_transfers.is_empty())
         || (session.need_snapshot && !need_snapshot)
-        || (!need_snapshot && !polled_consumed && result.head_rev > state.last_server_rev);
+        || (!need_snapshot && !polled_consumed && target_head > state.last_server_rev);
     if !rescan && !session.need_snapshot && failed_transfers.is_empty() {
         for update in base_vec {
             if let Some(value) = update.value {
@@ -3739,7 +3921,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
         }
         for (path, record) in local_vec {
             if let Some((record, hash)) = record.and_then(|rec| rec.content_hash.map(|hash| (rec, hash))) {
-                local_map.insert(path, LocalFile { record, hash, leaves: None });
+                local_map.insert(path, LocalFile { record, hash });
             } else {
                 local_map.remove(&path);
             }
@@ -3825,6 +4007,19 @@ mod progress_speed_tests {
     }
 
     #[test]
+    fn outbox_reserves_ack_space_for_long_paths_without_reducing_short_batches() {
+        let base = EntryRecord {
+            path: "file".into(), kind: KIND_FILE, size: 1, mtime_ns: 0, content_hash: Some([1; 32]), entry_rev: 1,
+        };
+        let short = make_outbox_remove("space", &base.path, &base);
+        assert_eq!(outbox_batch_limit(&vec![short; MAX_BATCH_OPS + 1]), MAX_BATCH_OPS);
+        let mut long = make_outbox_remove("space", &"a".repeat(4096), &base);
+        long.op_id = "b".repeat(32);
+        let count = outbox_batch_limit(&vec![long; MAX_BATCH_OPS]);
+        assert_eq!(count, PREP_FRAME_BUDGET / (4096 * 4 + 32 + 768));
+    }
+
+    #[test]
     fn small_download_batches_respect_file_count_byte_budget_and_single_large_file() {
         let task = |size: u64| DownloadTask {
             path: format!("{size}.bin"), size, mtime_ns: 0, hash: [0; 32], entry_rev: 1, source: "test".into(),
@@ -3907,6 +4102,27 @@ mod progress_speed_tests {
     }
 
     #[test]
+    fn range_queue_refills_before_window_drains_and_only_retries_current() {
+        let mut queue = RangeQueue {
+            pending: (0..10).map(|index| RangeWork {
+                task_index: 0, start: index * DL_RANGE_SIZE, end: (index + 1) * DL_RANGE_SIZE,
+            }).collect(),
+            workers: 1, retries: HashMap::new(), failures: Vec::new(), aborted: false,
+        };
+        let mut window = VecDeque::new();
+        queue.fill(&mut window);
+        assert_eq!(window.len(), 8);
+        window.drain(..2);
+        queue.fill(&mut window);
+        assert_eq!(window.len(), 8);
+        assert!(queue.pending.is_empty());
+        queue.retry(window, &RangeAttempt { reading: true, bytes: 0 }, "断流".into());
+        assert_eq!(queue.retries, HashMap::from([((0, 2 * DL_RANGE_SIZE), 1)]));
+        assert_eq!(queue.pending.len(), 8);
+        assert!(queue.pending.iter().all(|range| range.start >= 2 * DL_RANGE_SIZE));
+    }
+
+    #[test]
     fn small_work_queue_requeues_unfinished_and_bounds_retries() {
         let tasks: Vec<DownloadTask> = (0..4).map(|i| DownloadTask {
             path: format!("t{i}.bin"), size: 1024, mtime_ns: 0, hash: [0; 32], entry_rev: 1, source: "test".into(),
@@ -3915,25 +4131,51 @@ mod progress_speed_tests {
 
         assert_eq!(queue.claim(0, true, &tasks), Some(vec![0, 1, 2, 3]));
         assert!(queue.claim(0, true, &tasks).is_none(), "queue is empty while batch is claimed");
-        queue.return_items(1, vec![2, 3], &tasks, "simulated cut");
+        queue.return_items(VecDeque::from([vec![0, 1, 2, 3]]), 2, SmallFailure::Reading, "simulated cut");
         assert!(!queue.should_stop());
 
-        // Items 2 and 3 have failed once; each further failure requeues until retry budget is spent.
         for fail_no in 2..=SMALL_ITEM_MAX_RETRIES + 1 {
             let b = queue.claim(0, true, &tasks).unwrap();
             assert_eq!(b, vec![2, 3], "only unfinished items are requeued");
-            queue.return_items(1, b, &tasks, "simulated cut");
+            queue.return_items(VecDeque::from([b]), 0, SmallFailure::Reading, "simulated cut");
             if fail_no <= SMALL_ITEM_MAX_RETRIES {
                 assert!(!queue.should_stop(), "retry {fail_no} should still be queued");
             }
         }
+        assert_eq!(queue.claim(0, true, &tasks), Some(vec![3]));
+        queue.complete_batch();
         assert!(queue.should_stop());
-        assert_eq!(queue.failures_summary().unwrap(), "2 个文件多次重试后仍下载失败（最后错误：simulated cut）");
+        assert_eq!(queue.failures_summary().unwrap(), "1 个文件多次重试后仍下载失败（最后错误：simulated cut）");
         {
             let s = queue.inner.lock().unwrap();
             assert_eq!(s.in_progress, 0);
-            assert_eq!(s.attempts, vec![0, 0, 4, 4], "completed items 0 and 1 must not be retried");
+            assert_eq!(s.attempts, vec![0, 0, 4, 0], "only task 2 failed");
         }
+    }
+
+    #[test]
+    fn small_queue_splits_preserving_unattempted_batches() {
+        let tasks: Vec<_> = (0..64).map(|index| DownloadTask {
+            path: index.to_string(), size: 1, mtime_ns: 0, hash: [0; 32], entry_rev: 1, source: String::new(),
+        }).collect();
+        let queue = SmallWorkQueue::new(vec![(0..32).collect(), (32..64).collect()], 64);
+        let first = queue.claim(0, true, &tasks).unwrap();
+        let prefetched = queue.claim(0, true, &tasks).unwrap();
+        queue.return_items(VecDeque::from([first, prefetched]), 0, SmallFailure::BeforeHeader, "preflight");
+        let mut healthy = HashSet::new();
+        while let Some(batch) = queue.claim(0, true, &tasks) {
+            if batch.contains(&7) {
+                queue.return_items(VecDeque::from([batch]), 0, SmallFailure::BeforeHeader, "preflight");
+            } else {
+                healthy.extend(batch);
+                queue.complete_batch();
+            }
+        }
+        assert_eq!(healthy.len(), 63);
+        assert!(queue.should_stop());
+        let state = queue.inner.lock().unwrap();
+        assert_eq!(state.failed_items, [7]);
+        assert_eq!(state.attempts.iter().sum::<u32>(), SMALL_ITEM_MAX_RETRIES + 1);
     }
 
     #[test]
@@ -3953,7 +4195,7 @@ mod progress_speed_tests {
 
         queue.abort("network down");
         assert!(queue.claim(0, true, &tasks).is_none(), "aborted queue refuses new claims");
-        queue.return_items(1, vec![1], &tasks, "cut after abort");
+        queue.return_items(VecDeque::from([vec![1]]), 0, SmallFailure::Sending, "cut after abort");
         assert!(queue.should_stop());
         {
             let s = queue.inner.lock().unwrap();
@@ -3973,6 +4215,31 @@ mod download_stage_tests {
         let old = UNIX_EPOCH + Duration::from_secs(1_000_000);
         let f = OpenOptions::new().write(true).open(path).unwrap();
         f.set_times(FileTimes::new().set_modified(old).set_accessed(old)).unwrap();
+    }
+
+    #[test]
+    fn verified_part_cache_rejects_same_size_replacement_and_wrong_hash() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file.part");
+        let cache = small::VerifiedParts::default();
+        let task = DownloadTask { path: "file".into(), size: 3, mtime_ns: 0, hash: leaf_hash(b"abc"), entry_rev: 1, source: String::new() };
+        fs::write(&path, b"abc").unwrap();
+        let file = File::open(&path).unwrap();
+        cache.remember(&path, &file, task.hash);
+        assert_eq!(cache.take(&path, &task), cfg!(unix));
+        assert!(!cache.take(&path, &task));
+        cache.remember(&path, &file, [1; 32]);
+        assert!(!cache.take(&path, &task));
+        cache.remember(&path, &file, task.hash);
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let replacement = temp.path().join("replacement");
+        fs::write(&replacement, b"xyz").unwrap();
+        File::options().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
+        drop(file);
+        fs::remove_file(&path).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert!(!cache.take(&path, &task));
     }
 
     #[test]
@@ -4074,5 +4341,76 @@ mod root_identity_tests {
         assert!(volume_uuid(Path::new("/")).is_some());
         assert!(id_root.starts_with("macvol:") && id_sub.starts_with("macvol:"));
         assert_ne!(id_root, id_sub);
+    }
+}
+
+#[cfg(test)]
+mod leaf_chunk_tests {
+    use super::*;
+
+    #[test]
+    fn leaves_lru_evicts_oldest_by_bytes_and_keeps_hot_items() {
+        let mut cache = LeavesCache::new(8 * 32);
+        for index in 1..=4 {
+            cache.insert([index; 32], vec![[index; 32]; 2]);
+        }
+        assert!(cache.get(&[1; 32]).is_some());
+        cache.insert([5; 32], vec![[5; 32]; 2]);
+        assert_eq!(cache.bytes, 6 * 32);
+        for index in 1..=5 {
+            assert_eq!(cache.get(&[index; 32]).is_some(), matches!(index, 1 | 4 | 5));
+        }
+        cache.insert([6; 32], vec![[6; 32]; 9]);
+        assert_eq!(cache.bytes, 6 * 32);
+    }
+
+    #[test]
+    fn push_chunk_leaves_matches_direct_leaf_hashing() {
+        let leaf = LEAF_SIZE as usize;
+
+        // 恰好 1 MiB 整批：零拷贝直通。
+        let full = vec![7u8; leaf];
+        let mut buf = Vec::new();
+        let mut leaves = Vec::new();
+        push_chunk_leaves(&mut buf, &full, &mut leaves);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 0);
+        assert_eq!(leaves, vec![leaf_hash(&full)]);
+
+        // 3 字节碎块：不足一叶时暂存，由调用方收尾哈希。
+        let mut buf = Vec::new();
+        let mut leaves = Vec::new();
+        push_chunk_leaves(&mut buf, b"abc", &mut leaves);
+        assert!(leaves.is_empty());
+        assert_eq!(&buf[..], b"abc");
+        leaves.push(leaf_hash(&buf));
+        assert_eq!(leaves, vec![leaf_hash(b"abc")]);
+
+        // 1 MiB + 100B 与 512KiB - 100B 跨块：严格按 1 MiB 切叶。
+        let a = vec![1u8; leaf + 100];
+        let b = vec![2u8; leaf / 2 - 100];
+        let mut buf = Vec::new();
+        let mut leaves = Vec::new();
+        push_chunk_leaves(&mut buf, &a, &mut leaves);
+        push_chunk_leaves(&mut buf, &b, &mut leaves);
+        assert_eq!(leaves, vec![leaf_hash(&a[..leaf])]);
+        assert_eq!(buf.len(), leaf / 2);
+        let mut tail = a[leaf..].to_vec();
+        tail.extend_from_slice(&b);
+        assert_eq!(leaf_hash(&buf), leaf_hash(&tail));
+
+        let mut cross = tail;
+        cross.extend_from_slice(&full[..leaf / 2]);
+        push_chunk_leaves(&mut buf, &full[..leaf / 2], &mut leaves);
+        assert_eq!(leaves[1], leaf_hash(&cross));
+        let capacity = buf.capacity();
+        assert!(capacity >= leaf);
+        leaves.clear();
+        for _ in 0..100 {
+            push_chunk_leaves(&mut buf, &full, &mut leaves);
+        }
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), capacity);
+        assert_eq!(leaves.len(), 100);
     }
 }

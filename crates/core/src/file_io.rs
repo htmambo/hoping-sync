@@ -1,33 +1,72 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-#[cfg(not(unix))]
-use std::io::{Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(any(unix, windows))]
 pub fn write_at_pos(file: &File, mut offset: u64, mut data: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        while !data.is_empty() {
-            match file.write_at(data, offset) {
-                Ok(0) => return Err("暂存文件位置写入返回 0 字节".into()),
-                Ok(n) => {
-                    offset += n as u64;
-                    data = &data[n..];
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(format!("写入暂存文件失败：{err}")),
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    while !data.is_empty() {
+        #[cfg(unix)]
+        let result = file.write_at(data, offset);
+        #[cfg(windows)]
+        let result = file.seek_write(data, offset);
+        match result {
+            Ok(0) => return Err("暂存文件位置写入返回 0 字节".into()),
+            Ok(count) => {
+                offset += count as u64;
+                data = &data[count..];
             }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("写入暂存文件失败：{err}")),
         }
-        Ok(())
     }
-    #[cfg(not(unix))]
-    {
-        let mut f = file;
-        f.seek(SeekFrom::Start(offset)).map_err(|err| format!("定位暂存文件失败：{err}"))?;
-        f.write_all(data).map_err(|err| format!("写入暂存文件失败：{err}"))
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn write_at_pos(mut file: &File, offset: u64, data: &[u8]) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    use std::sync::Mutex;
+    static SEEK_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = SEEK_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    file.seek(SeekFrom::Start(offset)).map_err(|err| format!("定位暂存文件失败：{err}"))?;
+    file.write_all(data).map_err(|err| format!("写入暂存文件失败：{err}"))
+}
+
+#[cfg(unix)]
+pub fn read_at_pos(file: &File, offset: u64, data: &mut [u8]) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(data, offset).map_err(|err| err.to_string())
+}
+
+#[cfg(windows)]
+pub fn read_at_pos(file: &File, mut offset: u64, mut data: &mut [u8]) -> Result<(), String> {
+    use std::os::windows::fs::FileExt;
+    while !data.is_empty() {
+        match file.seek_read(data, offset) {
+            Ok(0) => return Err("基础文件提前结束".into()),
+            Ok(count) => {
+                offset += count as u64;
+                data = &mut data[count..];
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.to_string()),
+        }
     }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn read_at_pos(mut file: &File, offset: u64, data: &mut [u8]) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    static SEEK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SEEK_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    file.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
+    file.read_exact(data).map_err(|err| err.to_string())
 }
 
 fn buffered_copy(src: &File, dst: &File, len: u64) -> Result<(), String> {

@@ -179,7 +179,12 @@ mod gui {
             loop {
                 let quitting = handle.state::<Mutex<AppState>>().lock().unwrap().quitting;
                 if quitting {
-                    handle.state::<Mutex<RemoteTasks>>().lock().unwrap().shutdown();
+                    let tasks = handle.state::<Mutex<RemoteTasks>>();
+                    let workers = tasks.lock().unwrap().stop_all();
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                    tasks.lock().unwrap().finish_stop();
                     window_state::save_main(&handle);
                     handle.exit(0);
                     return;

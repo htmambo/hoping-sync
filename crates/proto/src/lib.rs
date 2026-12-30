@@ -7,7 +7,8 @@ pub use frame::{read_frame, read_proto, write_frame, write_frame_no_flush, write
 pub use messages::*;
 
 pub const PROTOCOL_MAJOR: u32 = 1;
-pub const PROTOCOL_MINOR: u32 = 1;
+pub const ATOMIC_PAGES_MINOR: u32 = 2;
+pub const PROTOCOL_MINOR: u32 = ATOMIC_PAGES_MINOR;
 pub const MAX_CONTROL_FRAME: usize = 2 * 1024 * 1024;
 pub const MAX_DATA_HEADER: usize = 64 * 1024;
 pub const WIRE_CHUNK_SIZE: u64 = 1024 * 1024;
@@ -85,6 +86,9 @@ mod tests {
         let server = VersionRange { min_major: 1, max_major: 2, max_minor: 5 };
         let client = VersionRange { min_major: 1, max_major: 3, max_minor: 8 };
         assert_eq!(negotiate(client, server).unwrap(), (2, 5));
+        let legacy = VersionRange { max_minor: 1, ..VersionRange::current() };
+        assert_eq!(negotiate(legacy, VersionRange::current()).unwrap(), (1, 1));
+        assert_eq!(negotiate(VersionRange::current(), legacy).unwrap(), (1, 1));
         assert!(negotiate(
             VersionRange { min_major: 3, max_major: 3, max_minor: 0 },
             VersionRange { min_major: 1, max_major: 2, max_minor: 5 },

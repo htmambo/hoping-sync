@@ -1,25 +1,26 @@
 use bytes::Bytes;
 use crate::{open_store, verify_root_identity};
 use crate::watcher::{self, SelfExpectMap};
-use hoping_sync_core::file_io::{clone_or_copy_file, write_at_pos};
-use hoping_sync_core::hash::{content_hash_from_leaves, digest_from_slice, expected_leaves, hex_digest, leaf_hash, Digest, LEAF_SIZE};
+use hoping_sync_core::file_io::{clone_or_copy_file, read_at_pos, write_at_pos};
+use hoping_sync_core::hash::{content_hash_from_leaves, digest_from_slice, expected_leaves, hash_file_leaves_parallel, hex_digest, leaf_hash, Digest, LEAF_SIZE};
 use hoping_sync_core::merge::{ClientIntent, FileMeta};
 use hoping_sync_core::rules::{
     checked_join, ensure_parent_dirs, path_norm, system_time_from_nanos, system_time_to_nanos, validate_relative_path,
 };
 use hoping_sync_core::store::{
     ClientBatchCommit,
-    ClientChangeInput, CommitOutcome, EntryRecord, IngestReady, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf, RetentionStats,
-    ServerStore, ServerStoreReader,
+    ClientChangeInput, EntryRecord, IngestPrefill, IngestReady, IngestSpec, PlannedKind, PlannedOp, PrefillLeaf, RetentionStats,
+    ChangeRecord, ServerStore, ServerStoreReader, SpaceRecord,
     KIND_DELETED, KIND_DIR, KIND_FILE,
 };
 use hoping_sync_net::tls::{accept_tls, server_acceptor};
 use hoping_sync_net::FramedStream;
 use hoping_sync_proto::*;
+use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -42,12 +43,8 @@ const CHANGE_LOG_RETENTION_SECS: i64 = 30 * 86_400;
 /// Events / records removed per transaction while pruning, so a large backlog
 /// never holds the write lock for long.
 const PRUNE_BATCH: usize = 5_000;
-/// A client whose cursor is more than this many revisions behind gets a snapshot
-/// instead of a replay of the whole change log.
-const MAX_INCREMENTAL_SPAN: i64 = 50_000;
-/// Trash batches removed per retention pass and space. The pass holds the
-/// space's commit lock while deleting, so the work per pass is bounded; what is
-/// left over is picked up by the next hourly pass.
+const PRUNE_BATCH_PAUSE: std::time::Duration = std::time::Duration::from_micros(500);
+const EVENTS_PAGE_BYTE_BUDGET: usize = 2_500_000;
 const TRASH_PRUNE_BATCHES_PER_PASS: usize = 200;
 const SNAPSHOT_PAGE_SIZE: usize = 1_000;
 const ORPHAN_INGEST_AGE_SECS: i64 = 24 * 60 * 60;
@@ -96,7 +93,6 @@ impl ServerRuntime {
             advertised_caps: AtomicU64::new(SYNC_CAPABILITIES),
         });
         runtime.recover_pending_batches(None)?;
-        runtime.store().prune_file_blocks()?;
         runtime.sweep_orphan_ingest();
         let space_ids: Vec<i64> = runtime.store().list_spaces()?.into_iter().map(|s| s.id).collect();
         for id in space_ids {
@@ -198,6 +194,7 @@ impl ServerRuntime {
     /// database work is split into small transactions and the trash removal only
     /// deletes files that are already unlinked from the live tree.
     pub fn run_retention_pass(&self) -> Result<(), String> {
+        const MAX_BATCHES: usize = 200;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
         let spaces = self.store().list_spaces()?;
         for space in &spaces {
@@ -205,9 +202,10 @@ impl ServerRuntime {
             // Drain in short transactions, releasing the write lock between batches.
             // A space that fails (e.g. removed meanwhile) is logged and skipped so
             // the other spaces are still pruned in this pass.
-            loop {
-                match self.store().prune_changes(space.id, keep_from, PRUNE_BATCH) {
-                    Ok(deleted) if deleted >= PRUNE_BATCH => continue,
+            for _ in 0..MAX_BATCHES {
+                let result = self.store().prune_changes(space.id, keep_from, PRUNE_BATCH);
+                match result {
+                    Ok(deleted) if deleted >= PRUNE_BATCH => std::thread::sleep(PRUNE_BATCH_PAUSE),
                     Ok(_) => break,
                     Err(err) => {
                         eprintln!("保留期清理失败（Space {}）：{err}", space.name);
@@ -215,8 +213,30 @@ impl ServerRuntime {
                     }
                 }
             }
+            let lock = self.space_lock(space.id);
+            let mut after = String::new();
+            loop {
+                let next = {
+                    let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+                    self.store().prune_tombstones_batch(space.id, &after, PRUNE_BATCH)
+                };
+                match next {
+                    Ok(Some(path)) => {
+                        after = path;
+                        std::thread::sleep(PRUNE_BATCH_PAUSE);
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        eprintln!("墓碑清理失败（Space {}）：{err}", space.name);
+                        break;
+                    }
+                }
+            }
         }
-        loop {
+        if let Err(err) = self.prune_block_cache() {
+            eprintln!("孤立块缓存清理失败：{err}");
+        }
+        for _ in 0..MAX_BATCHES {
             // Log and move on rather than aborting the pass: the trash stage below
             // is independent and still needs to run this hour.
             let deleted = match self.store().prune_processed_ops(now - CHANGE_LOG_RETENTION_SECS, PRUNE_BATCH) {
@@ -229,6 +249,7 @@ impl ServerRuntime {
             if deleted < PRUNE_BATCH {
                 break;
             }
+            std::thread::sleep(PRUNE_BATCH_PAUSE);
         }
         for space in &spaces {
             let root = match self.space_root_checked(space.id) {
@@ -242,12 +263,15 @@ impl ServerRuntime {
             if ttl == 0 {
                 continue;
             }
-            // Hold the space's commit lock while scanning and deleting, so a
-            // commit never moves a file into a batch that is being removed.
             let lock = self.space_lock(space.id);
-            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Errors from one space's trash must not stop the other spaces.
-            match prune_trash(&root, now - ttl, TRASH_PRUNE_BATCHES_PER_PASS) {
+            let result = {
+                let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+                if self.has_space_journals(space.id)? {
+                    continue;
+                }
+                detach_expired_trash(&root, now - ttl, TRASH_PRUNE_BATCHES_PER_PASS)
+            };
+            match result.and_then(remove_detached_trash) {
                 // Hit the per-pass bound: more expired batches remain for the next pass.
                 Ok(TRASH_PRUNE_BATCHES_PER_PASS) => eprintln!("回收目录仍有未清理完的过期批次，下一轮继续（{}）", space.name),
                 Ok(_) => {}
@@ -255,6 +279,21 @@ impl ServerRuntime {
             }
         }
         Ok(())
+    }
+
+    fn prune_block_cache(&self) -> Result<(), String> {
+        let live = match self.reader() {
+            Some(reader) => reader.live_file_hashes()?,
+            None => self.store().live_file_hashes()?,
+        };
+        let mut after = None;
+        loop {
+            after = self.store().prune_file_blocks_batch(after, &live, PRUNE_BATCH)?;
+            if after.is_none() {
+                return Ok(());
+            }
+            std::thread::sleep(PRUNE_BATCH_PAUSE);
+        }
     }
 
     /// Change-log size and retention boundary of the first space, for tests and
@@ -352,7 +391,7 @@ impl ServerRuntime {
     }
 
     fn recover_space_locked(&self, space_id: i64) -> Result<(), String> {
-        let journals = self.store().batch_journals()?;
+        let journals = self.store().batch_journals_for_space(space_id)?;
         for (journal_id, json) in journals {
             let batch: RecoveryBatch = serde_json::from_str(&json).map_err(|err| format!("恢复日志 {journal_id} 损坏：{err}"))?;
             if batch.space_id == space_id {
@@ -363,7 +402,10 @@ impl ServerRuntime {
     }
 
     fn recover_pending_batches(&self, only_space: Option<i64>) -> Result<(), String> {
-        let journals = self.store().batch_journals()?;
+        let journals = match only_space {
+            Some(space_id) => self.store().batch_journals_for_space(space_id)?,
+            None => self.store().batch_journals()?,
+        };
         for (journal_id, json) in journals {
             let batch: RecoveryBatch = serde_json::from_str(&json).map_err(|err| format!("恢复日志 {journal_id} 损坏：{err}"))?;
             if only_space.is_some_and(|s| s != batch.space_id) {
@@ -470,7 +512,7 @@ impl ServerRuntime {
         Ok(())
     }
 
-    fn has_space_journals(&self, space_id: i64) -> Result<bool, String> {
+    pub(crate) fn has_space_journals(&self, space_id: i64) -> Result<bool, String> {
         match self.reader() {
             Some(r) => r.has_space_journals(space_id),
             None => self.store().has_space_journals(space_id),
@@ -546,15 +588,20 @@ fn is_expected_stage_part(path: &Path, tid: &str) -> bool {
         && fs::symlink_metadata(path).map(|m| m.is_file() && !m.file_type().is_symlink()).unwrap_or(false)
 }
 
+fn ensure_directory(path: &Path) -> Result<(), String> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) => Ok(()),
+        Err(err) => Err(format!("无法创建目录 {}：{err}", path.display())),
+    }
+}
+
 fn apply_batch_fs(root: &Path, batch: &RecoveryBatch, space_id: i64, self_map: &Arc<Mutex<SelfExpectMap>>) -> Result<(), String> {
     for p in &batch.planned {
         if let PlannedKind::PutEntry { value, .. } = &p.kind {
             if value.kind == KIND_DIR {
-                ensure_parent_dirs(root, &p.path)?;
-                let dir = checked_join(root, &p.path)?;
-                if !dir.exists() {
-                    fs::create_dir(&dir).map_err(|err| err.to_string())?;
-                }
+                let dir = ensure_parent_dirs(root, &p.path)?;
+                ensure_directory(&dir)?;
             }
         }
     }
@@ -562,31 +609,29 @@ fn apply_batch_fs(root: &Path, batch: &RecoveryBatch, space_id: i64, self_map: &
         if let Some(src) = &item.staged_path {
             let src_path = Path::new(src);
             let target = ensure_parent_dirs(root, &item.write_path)?;
-            if src_path.is_file() {
+            if let Some(meta) = fs::symlink_metadata(src_path).ok().filter(|meta| meta.is_file()) {
                 set_file_mtime(src_path, item.mtime_ns)?;
-                watcher::expect_present(self_map, space_id, &item.write_path, src_path, item.mtime_ns);
+                watcher::expect_present(self_map, space_id, &item.write_path, &meta, item.mtime_ns);
                 fs::rename(src_path, &target).map_err(|err| format!("原子写入 {} 失败：{err}", item.write_path))?;
             } else if !target.is_file() {
                 return Err(format!("暂存源与目标都不存在：{}", item.write_path));
             }
         }
     }
+    let mut trash_batch = None;
     for item in &batch.items {
         if item.is_delete {
             let live = checked_join(root, &item.write_path)?;
             if live.exists() {
                 watcher::expect_absent(self_map, space_id, &item.write_path);
-                let trash_root = root.join(TRASH_DIR_NAME);
-                match fs::symlink_metadata(&trash_root) {
-                    Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => return Err("回收目录不是普通目录".into()),
-                    Ok(_) => (),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&trash_root).map_err(|e| e.to_string())?,
-                    Err(err) => return Err(err.to_string()),
+                if trash_batch.is_none() {
+                    let trash_root = root.join(TRASH_DIR_NAME);
+                    ensure_directory(&trash_root)?;
+                    let batch_dir = ensure_parent_dirs(&trash_root, &batch.trash_subfolder)?;
+                    ensure_directory(&batch_dir)?;
+                    trash_batch = Some(batch_dir);
                 }
-                let trash_dest = trash_root.join(&batch.trash_subfolder).join(&item.write_path);
-                if let Some(parent) = trash_dest.parent() {
-                    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-                }
+                let trash_dest = ensure_parent_dirs(trash_batch.as_ref().unwrap(), &item.write_path)?;
                 fs::rename(&live, &trash_dest).map_err(|err| format!("移入回收目录失败 {}：{err}", item.write_path))?;
             }
         }
@@ -612,17 +657,18 @@ fn apply_batch_fs(root: &Path, batch: &RecoveryBatch, space_id: i64, self_map: &
 ///
 /// Symbolic links are never followed: a link is skipped rather than used as a
 /// deletion target. At most `max_batches` expired batches are removed per call.
-fn prune_trash(root: &Path, cutoff: i64, max_batches: usize) -> Result<usize, String> {
+fn detach_expired_trash(root: &Path, cutoff: i64, max_batches: usize) -> Result<Vec<PathBuf>, String> {
+    if max_batches == 0 { return Ok(Vec::new()); }
     let trash_root = root.join(TRASH_DIR_NAME);
     let meta = match fs::symlink_metadata(&trash_root) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err.to_string()),
     };
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err("回收目录不是普通目录".into());
     }
-    let mut stale: Vec<PathBuf> = Vec::new();
+    let mut stale = HashSet::new();
     for entry in fs::read_dir(&trash_root).map_err(|err| err.to_string())? {
         let entry = entry.map_err(|err| err.to_string())?;
         // symlink_metadata: a link in place of a batch directory is left alone.
@@ -635,18 +681,29 @@ fn prune_trash(root: &Path, cutoff: i64, max_batches: usize) -> Result<usize, St
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs() as i64);
-        if deleted_at < cutoff {
-            stale.push(entry.path());
-            if stale.len() >= max_batches {
-                break;
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".deleting-") {
+            stale.insert(entry.path());
+        } else if deleted_at < cutoff {
+            let mut detached = std::ffi::OsString::from(".deleting-");
+            detached.push(name);
+            let target = trash_root.join(detached);
+            if fs::symlink_metadata(&target).is_ok() {
+                continue;
             }
+            fs::rename(entry.path(), &target).map_err(|err| err.to_string())?;
+            stale.insert(target);
+        }
+        if stale.len() >= max_batches {
+            break;
         }
     }
+    Ok(stale.into_iter().collect())
+}
+
+fn remove_detached_trash(stale: Vec<PathBuf>) -> Result<usize, String> {
     let removed = stale.len();
     for dir in stale {
-        // `dir` is `<trash_root>/<batch>`, built from a read_dir entry of the
-        // trash root, so it cannot escape the trash directory. remove_dir_all
-        // removes a symlink it meets without following it.
         match fs::remove_dir_all(&dir) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -691,6 +748,10 @@ pub async fn serve_tcp(runtime: Arc<ServerRuntime>, listener: TcpListener, mut s
             accepted = listener.accept() => {
                 let (socket, _) = accepted.map_err(|err| err.to_string())?;
                 socket.set_nodelay(true).ok();
+                let keepalive = socket2::TcpKeepalive::new().with_time(std::time::Duration::from_secs(60));
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                let keepalive = keepalive.with_interval(std::time::Duration::from_secs(15));
+                let _ = socket2::SockRef::from(&socket).set_tcp_keepalive(&keepalive);
                 let acceptor = acceptor.clone();
                 let runtime = runtime.clone();
                 tasks.spawn(async move {
@@ -896,19 +957,11 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
                     };
                     if head_now <= batch.client_cursor {
                         let wait = std::time::Duration::from_millis(u64::from(batch.wait_ms.min(25_000)));
-                        let client_closed = tokio::select! {
-                            _ = tokio::time::timeout(wait, rx.changed()) => false,
-                            incoming = framed.recv::<ClientEnvelope>() => {
-                                match incoming {
-                                    Ok(None) | Err(_) => true,
-                                    // Never silently swallow a pipelined request: fail explicitly so
-                                    // client reconnects cleanly rather than losing its request frame.
-                                    Ok(Some(_)) => true,
-                                }
+                        tokio::select! {
+                            _ = tokio::time::timeout(wait, rx.changed()) => {}
+                            _ = framed.read_one_or_eof() => {
+                                return Err("长轮询期间客户端连接已断开或发送了非预期请求".into());
                             }
-                        };
-                        if client_closed {
-                            return Err("长轮询期间客户端连接已断开或发送了非预期请求".into());
                         }
                     }
                 }
@@ -918,7 +971,8 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
                 let cid = identity.client_id.clone();
                 let device = identity.device_name.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    handle_client_batch_sync(&rt, &root, space.id, &cid, &device, batch, conn_id)
+                    let peer = BatchPeer { client_id: &cid, device_name: &device, conn_id, minor };
+                    handle_client_batch_sync(&rt, &root, space.id, peer, batch)
                 })
                 .await
                 .map_err(|err| format!("批次提交任务异常：{err}"))?;
@@ -934,28 +988,45 @@ async fn handle_connection(stream: tokio_rustls::TlsStream<TcpStream>, runtime: 
                 }
             }
             ClientPayload::GetSnapshot(_) => {
-                let (head_rev, entries) = match runtime.reader() {
-                    Some(r) => r.snapshot_entries(space.id)?,
-                    None => runtime.store().snapshot_entries(space.id)?,
-                };
-                let space_now = match runtime.reader() {
-                    Some(r) => r.space_by_id(space.id)?,
-                    None => runtime.store().space_by_id(space.id)?,
-                }.ok_or("Space 不存在")?;
-                if entries.is_empty() {
-                    send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(SnapshotPage {
-                        entries: Vec::new(), done: true, head_rev, filter_version: space_now.filter_version, filter_json: space_now.filter_json,
-                    })) }).await?;
-                } else {
-                    let total = entries.len();
-                    for (page_idx, chunk) in entries.chunks(SNAPSHOT_PAGE_SIZE).enumerate() {
-                        let done = (page_idx + 1) * SNAPSHOT_PAGE_SIZE >= total;
-                        let items: Vec<EntryMeta> = chunk.iter().map(entry_to_proto).collect();
-                        send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(SnapshotPage {
-                            entries: items, done, head_rev, filter_version: space_now.filter_version, filter_json: space_now.filter_json.clone(),
-                        })) }).await?;
+                let worker = runtime.clone();
+                let (sender, mut pages) = tokio::sync::mpsc::channel(2);
+                let producer = tokio::task::spawn_blocking(move || {
+                    let emit = |space: &SpaceRecord, rows: Vec<EntryRecord>, done| {
+                        let mut page = SnapshotPage {
+                            entries: Vec::with_capacity(rows.len()), done: false, head_rev: space.head_rev,
+                            filter_version: space.filter_version, filter_json: space.filter_json.clone(),
+                        };
+                        let mut size = page.encoded_len() + 32;
+                        for row in rows {
+                            let entry = entry_to_proto(&row);
+                            let bytes = entry.encoded_len() + 6;
+                            if size + bytes > MAX_STREAM_FRAME && !page.entries.is_empty() {
+                                let next = SnapshotPage {
+                                    entries: Vec::new(), done: false, head_rev: space.head_rev,
+                                    filter_version: space.filter_version, filter_json: space.filter_json.clone(),
+                                };
+                                sender.blocking_send(page).map_err(|_| "快照接收端已断开")?;
+                                page = next;
+                                size = page.encoded_len() + 32;
+                            }
+                            if size + bytes > MAX_STREAM_FRAME {
+                                return Err("单条快照超出帧大小上限".to_string());
+                            }
+                            size += bytes;
+                            page.entries.push(entry);
+                        }
+                        page.done = done;
+                        sender.blocking_send(page).map_err(|_| "快照接收端已断开".to_string())
+                    };
+                    match worker.reader() {
+                        Some(reader) => reader.stream_snapshot(space.id, SNAPSHOT_PAGE_SIZE, emit),
+                        None => worker.store().stream_snapshot(space.id, SNAPSHOT_PAGE_SIZE, emit),
                     }
+                });
+                while let Some(page) = pages.recv().await {
+                    send_msg(&mut framed, &ServerEnvelope { payload: Some(ServerPayload::SnapshotPage(page)) }).await?;
                 }
+                producer.await.map_err(|err| format!("快照读取任务异常：{err}"))??;
             }
             ClientPayload::DownloadPack(request) if caps & CAP_ZSTD_SMALL_DOWNLOAD != 0 => {
                 let root = canonical_root.clone();
@@ -992,31 +1063,30 @@ fn parse_leaf_hashes(bytes: &[u8], size: u64) -> Result<Vec<Digest>, String> {
     bytes.as_chunks::<32>().0.iter().map(|b| digest_from_slice(b)).collect()
 }
 
-fn load_basis_blocks(runtime: &ServerRuntime, basis_path: &Path, size: u64, expected_hash: Digest) -> Result<Option<Vec<Digest>>, String> {
-    let cached_blocks = runtime.store().cached_block_hashes(expected_hash, size)?;
+fn load_basis_blocks(runtime: &ServerRuntime, basis_path: &Path, source: Option<&File>, size: u64, expected_hash: Digest) -> Result<Option<Vec<Digest>>, String> {
+    let cached_blocks = match runtime.reader() {
+        Some(reader) => reader.cached_block_hashes(expected_hash, size)?,
+        None => runtime.store().cached_block_hashes(expected_hash, size)?,
+    };
     if let Some(cached) = cached_blocks {
         if content_hash_from_leaves(size, &cached)? == expected_hash {
             return Ok(Some(cached));
         }
     }
-    let mut file = File::open(basis_path).map_err(|err| err.to_string())?;
+    let opened;
+    let file = match source {
+        Some(source) => source,
+        None => {
+            opened = File::open(basis_path).map_err(|err| err.to_string())?;
+            &opened
+        }
+    };
     let before = file.metadata().map_err(|err| err.to_string())?;
     if before.len() != size || !before.is_file() {
         return Ok(None);
     }
     let before_mtime = system_time_to_nanos(before.modified().map_err(|err| err.to_string())?);
-    let mut leaves = Vec::with_capacity(expected_leaves(size) as usize);
-    let mut buf = vec![0u8; LEAF_SIZE as usize];
-    let mut left = size;
-    while left > 0 {
-        let want = left.min(LEAF_SIZE) as usize;
-        file.read_exact(&mut buf[..want]).map_err(|err| err.to_string())?;
-        leaves.push(leaf_hash(&buf[..want]));
-        left -= want as u64;
-    }
-    if size == 0 {
-        leaves.push(leaf_hash(&[]));
-    }
+    let leaves = hash_file_leaves_parallel(file, size)?;
     let after = file.metadata().map_err(|err| err.to_string())?;
     let after_mtime = system_time_to_nanos(after.modified().map_err(|err| err.to_string())?);
     if after.len() != size || after_mtime != before_mtime {
@@ -1033,38 +1103,82 @@ fn load_basis_blocks(runtime: &ServerRuntime, basis_path: &Path, size: u64, expe
 /// file, hashing the actual bytes written so prefilled DB leaf hashes can never
 /// diverge from staged content. Offsets are identical in basis and target files.
 fn verified_copy_leaves(
-    basis_path: &Path,
-    temp_path: &Path,
+    source: &File,
+    target: &File,
     target_size: u64,
-    expected_leaves: &[Digest],
-    indices: &[u64],
+    expected: &[Digest],
+    basis: &[Digest],
+    buffer: &mut Vec<u8>,
 ) -> Result<Vec<PrefillLeaf>, String> {
-    if indices.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut src = File::open(basis_path).map_err(|err| err.to_string())?;
-    let mut dst = OpenOptions::new().read(true).write(true).open(temp_path).map_err(|err| err.to_string())?;
-    dst.set_len(target_size).map_err(|err| err.to_string())?;
-    let mut records = Vec::with_capacity(indices.len());
-    let mut buf = vec![0u8; LEAF_SIZE as usize];
-    for &idx in indices {
-        let offset = idx * LEAF_SIZE;
-        let len = LEAF_SIZE.min(target_size.saturating_sub(offset));
-        if len == 0 {
+    const RUN_LEAVES: usize = 4;
+    let shared = basis.len().min(expected.len());
+    let mut records = Vec::new();
+    let mut index = 0;
+    while index < shared {
+        if basis[index] != expected[index] {
+            index += 1;
             continue;
         }
-        src.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
-        src.read_exact(&mut buf[..len as usize]).map_err(|err| err.to_string())?;
-        let actual = leaf_hash(&buf[..len as usize]);
-        let expected = expected_leaves.get(idx as usize).copied();
-        if expected != Some(actual) {
-            return Err("基础文件在准备期间发生变化".into());
+        let start = index;
+        while index < shared && index - start < RUN_LEAVES && basis[index] == expected[index] {
+            index += 1;
         }
-        dst.seek(SeekFrom::Start(offset)).map_err(|err| err.to_string())?;
-        dst.write_all(&buf[..len as usize]).map_err(|err| err.to_string())?;
-        records.push(PrefillLeaf { offset, len, hash: actual });
+        let offset = start as u64 * LEAF_SIZE;
+        let length = ((index as u64 * LEAF_SIZE).min(target_size) - offset) as usize;
+        if buffer.len() < length {
+            buffer.resize(length, 0);
+        }
+        read_at_pos(source, offset, &mut buffer[..length])?;
+        for (pos, bytes) in buffer[..length].chunks(LEAF_SIZE as usize).enumerate() {
+            let hash = leaf_hash(bytes);
+            if hash != expected[start + pos] {
+                return Err("基础文件在准备期间发生变化".into());
+            }
+            records.push(PrefillLeaf { offset: offset + pos as u64 * LEAF_SIZE, len: bytes.len() as u64, hash });
+        }
+        write_at_pos(target, offset, &buffer[..length])?;
     }
     Ok(records)
+}
+
+fn prepare_upload_copy(
+    runtime: &ServerRuntime, root: &Path, spec: &IngestSpec, item: &PrepareItem,
+    basis: Option<&EntryRecord>, fresh: bool, buffer: &mut Vec<u8>,
+) -> Result<Option<IngestPrefill>, String> {
+    let temp = Path::new(&spec.temp_path);
+    if fresh && item.size > 0 {
+        let other = match runtime.reader() {
+            Some(reader) => reader.find_live_file_by_hash(spec.space_id, item.size, spec.expected_hash)?,
+            None => runtime.store().find_live_file_by_hash(spec.space_id, item.size, spec.expected_hash)?,
+        };
+        if let Some(other) = other.filter(|other| other.path != item.path) {
+            let path = checked_join(root, &other.path)?;
+            if path.is_file() && clone_or_copy_file(&path, temp).is_ok()
+                && fs::metadata(temp).is_ok_and(|meta| meta.len() == item.size) {
+                return Ok(Some(IngestPrefill { basis_path: other.path, basis_rev: other.entry_rev, leaves: None }));
+            }
+        }
+    }
+    let target = OpenOptions::new().write(true).create(true).truncate(false).open(temp).map_err(|err| err.to_string())?;
+    if target.metadata().map_err(|err| err.to_string())?.len() != spec.expected_size {
+        target.set_len(spec.expected_size).map_err(|err| err.to_string())?;
+    }
+    if !fresh || item.size < DELTA_MIN_SIZE || item.block_hashes.is_empty() {
+        return Ok(None);
+    }
+    let expected = parse_leaf_hashes(&item.block_hashes, item.size)?;
+    if content_hash_from_leaves(item.size, &expected)? != spec.expected_hash {
+        return Err("块哈希清单与文件总摘要不一致".into());
+    }
+    let Some(basis) = basis.filter(|entry| entry.kind == KIND_FILE && entry.size > 0) else { return Ok(None) };
+    let Some(hash) = basis.content_hash else { return Ok(None) };
+    let path = checked_join(root, &basis.path)?;
+    let Ok(source) = File::open(&path) else { return Ok(None) };
+    let Ok(Some(blocks)) = load_basis_blocks(runtime, &path, Some(&source), basis.size as u64, hash) else { return Ok(None) };
+    let Ok(leaves) = verified_copy_leaves(&source, &target, item.size, &expected, &blocks, buffer) else { return Ok(None) };
+    Ok((!leaves.is_empty()).then(|| IngestPrefill {
+        basis_path: basis.path.clone(), basis_rev: basis.entry_rev, leaves: Some(leaves),
+    }))
 }
 
 fn flatten_ranges(ranges: Vec<(u64, u64)>) -> Vec<u64> {
@@ -1074,6 +1188,11 @@ fn flatten_ranges(ranges: Vec<(u64, u64)>) -> Vec<u64> {
         flat.push(e);
     }
     flat
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREFILL_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 fn handle_prepare_uploads(
@@ -1094,9 +1213,9 @@ fn handle_prepare_uploads(
     let mut specs = Vec::new();
     let mut spec_slots = Vec::new();
 
+    let paths: Vec<_> = req.items.iter().map(|item| item.path.clone()).collect();
+    let entries = runtime.store().entries_at_many(space_id, &paths)?;
     {
-        let paths: Vec<_> = req.items.iter().map(|item| item.path.clone()).collect();
-        let entries = runtime.store().entries_at_many(space_id, &paths)?;
         let mut seen = HashSet::new();
         for (slot, item) in req.items.iter().enumerate() {
             validate_relative_path(&item.path)?;
@@ -1133,80 +1252,29 @@ fn handle_prepare_uploads(
         conn_owned_tids.lock().unwrap_or_else(|err| err.into_inner()).insert(spec.transfer_id.clone());
     }
     drop(space_guard);
-    for ((&slot, spec), fresh) in spec_slots.iter().zip(&specs).zip(fresh_sessions) {
-        let file = OpenOptions::new().write(true).create(true).truncate(false).open(&spec.temp_path).map_err(|err| err.to_string())?;
-        if file.metadata().map_err(|err| err.to_string())?.len() != spec.expected_size {
-            file.set_len(spec.expected_size).map_err(|err| err.to_string())?;
+    const GROUP_SIZE: usize = 64;
+    let mut buffer = Vec::new();
+    for ((group, slots), fresh) in specs.chunks(GROUP_SIZE).zip(spec_slots.chunks(GROUP_SIZE)).zip(fresh_sessions.chunks(GROUP_SIZE)) {
+        let mut copies = Vec::with_capacity(group.len());
+        for ((spec, &slot), &empty) in group.iter().zip(slots).zip(fresh) {
+            let item = &req.items[slot];
+            copies.push(prepare_upload_copy(runtime, root, spec, item, entries.get(&item.path), empty, &mut buffer)?);
         }
-        drop(file);
-        let item = &req.items[slot];
-        let hash = spec.expected_hash;
-
-
-        // 1) Whole-file cross-path dedup ("instant upload"): server already stores identical content elsewhere.
-        //    Materialize via CoW clone / buffered copy (no per-leaf DB rows!) and record one full range.
-        if fresh {
-            let other = match runtime.reader() {
-                Some(r) => r.find_live_file_by_hash(space_id, item.size, hash)?,
-                None => runtime.store().find_live_file_by_hash(space_id, item.size, hash)?,
-            };
-            if let Some(other) = other {
-                if other.path != item.path {
-                    let basis_abs = checked_join(root, &other.path)?;
-                    if basis_abs.is_file() {
-                        let temp_path = PathBuf::from(&spec.temp_path);
-                        if clone_or_copy_file(&basis_abs, &temp_path).is_ok() && runtime.store().mark_ingest_full_range(&item.transfer_id).is_ok() {
-                            out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: Vec::new(), skip_upload: false });
-                            continue;
-                        }
-                    }
-                }
+        #[cfg(test)]
+        PREFILL_HOOK.with(|hook| {
+            if let Some(callback) = hook.take() {
+                callback();
             }
-        }
-
-        // 2) Same-offset 1 MiB block delta for large files against current target file on server.
-        if fresh && item.size >= DELTA_MIN_SIZE && !item.block_hashes.is_empty() {
-            let new_leaves = parse_leaf_hashes(&item.block_hashes, item.size)?;
-            if content_hash_from_leaves(item.size, &new_leaves)? != hash {
-                return Err("块哈希清单与文件总摘要不一致".into());
-            }
-            let basis_entry = runtime.store().entry_at(space_id, &item.path)?;
-            if let Some(basis) = basis_entry {
-                if basis.kind == KIND_FILE && basis.size > 0 {
-                    if let Some(basis_hash) = basis.content_hash {
-                        let basis_abs = checked_join(root, &item.path)?;
-                        if basis_abs.is_file() {
-                            let basis_blocks = load_basis_blocks(runtime, &basis_abs, basis.size as u64, basis_hash)?;
-                            if let Some(basis_blocks) = basis_blocks {
-                                let shared = basis_blocks.len().min(new_leaves.len());
-                                let indices: Vec<u64> = (0..shared).filter(|&i| basis_blocks[i] == new_leaves[i]).map(|i| i as u64).collect();
-                                if !indices.is_empty() {
-                                    if let Ok(records) = verified_copy_leaves(&basis_abs, &PathBuf::from(&spec.temp_path), item.size, &new_leaves, &indices) {
-                                        if runtime.store().prefill_ingest_leaves(&item.transfer_id, &records).is_ok() {
-                                            let missing = match runtime.reader() {
-                                                Some(r) => r.missing_ingest_ranges(&item.transfer_id)?,
-                                                None => runtime.store().missing_ingest_ranges(&item.transfer_id)?,
-                                            };
-                                            out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: flatten_ranges(missing), skip_upload: false });
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let missing = if fresh && item.size > 0 {
-            vec![(0, item.size)]
-        } else if let Some(reader) = runtime.reader() {
-            reader.missing_ingest_ranges(&item.transfer_id)?
+        });
+        let missing = if copies.iter().all(Option::is_none) && fresh.iter().all(|empty| *empty) {
+            group.iter().map(|spec| if spec.expected_size == 0 { Vec::new() } else { vec![(0, spec.expected_size)] }).collect()
         } else {
-            runtime.store().missing_ingest_ranges(&item.transfer_id)?
+            let _guard = space_lock.lock().unwrap_or_else(|err| err.into_inner());
+            runtime.store().apply_ingest_prefills(space_id, group, &copies)?
         };
-        out[slot] = Some(PreparedItem { transfer_id: item.transfer_id.clone(), missing_ranges: flatten_ranges(missing), skip_upload: false });
+        for ((spec, &slot), ranges) in group.iter().zip(slots).zip(missing) {
+            out[slot] = Some(PreparedItem { transfer_id: spec.transfer_id.clone(), missing_ranges: flatten_ranges(ranges), skip_upload: false });
+        }
     }
     Ok((PreparedUploads { items: out.into_iter().flatten().collect(), upload_id: 0 }, specs))
 }
@@ -1368,19 +1436,8 @@ async fn recv_upload_stream(
 }
 
 fn hash_staged_file_leaves(path: &Path, expected_size: u64) -> Result<(Digest, Vec<Digest>), String> {
-    let mut file = File::open(path).map_err(|err| err.to_string())?;
-    let mut leaves = Vec::new();
-    let mut buf = vec![0u8; LEAF_SIZE as usize];
-    let mut left = expected_size;
-    while left > 0 {
-        let want = left.min(LEAF_SIZE) as usize;
-        file.read_exact(&mut buf[..want]).map_err(|err| err.to_string())?;
-        leaves.push(leaf_hash(&buf[..want]));
-        left -= want as u64;
-    }
-    if expected_size == 0 {
-        leaves.push(leaf_hash(&[]));
-    }
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let leaves = hash_file_leaves_parallel(&file, expected_size)?;
     let hash = content_hash_from_leaves(expected_size, &leaves)?;
     Ok((hash, leaves))
 }
@@ -1460,22 +1517,77 @@ fn discard_failed_upload(runtime: &ServerRuntime, conn_id: u64, tid: &str) {
     }
 }
 
+fn pull_batch_page(
+    runtime: &ServerRuntime, space_id: i64, batch: &ClientBatch, items: Vec<AckItem>, minor: u32,
+) -> Result<Option<ClientBatchResult>, String> {
+    let mut ack = AckBatch { head_rev: 0, items };
+    let mut size = ack.encoded_len() + 64;
+    let mut events = Vec::new();
+    let visit = |change: ChangeRecord| {
+        let event = EventOp {
+            rev: change.rev, kind: change.event_kind, entry: Some(entry_to_proto(&change.entry)),
+            path: change.path, filter_version: change.filter_version,
+            origin_client: change.origin_client, origin_device: change.origin_device,
+        };
+        let bytes = event.encoded_len() + 6;
+        if !events.is_empty() && size + bytes > EVENTS_PAGE_BYTE_BUDGET {
+            return false;
+        }
+        size += bytes;
+        events.push(event);
+        true
+    };
+    let state = match runtime.reader() {
+        Some(reader) => reader.pull_changes(space_id, batch.client_cursor, batch.filter_version, minor < ATOMIC_PAGES_MINOR, visit)?,
+        None => runtime.store().pull_changes(space_id, batch.client_cursor, batch.filter_version, minor < ATOMIC_PAGES_MINOR, visit)?,
+    };
+    let Some(state) = state else { return Ok(None) };
+    let space = state.space;
+    ack.head_rev = space.head_rev;
+    if state.need_snapshot {
+        events.clear();
+    }
+    let result = ClientBatchResult {
+        ack: (space.filter_version == batch.filter_version).then_some(ack),
+        events, head_rev: space.head_rev, filter_version: space.filter_version, need_snapshot: state.need_snapshot,
+        filter_json: if state.need_snapshot { space.filter_json } else { String::new() },
+    };
+    if result.encoded_len() + 6 > MAX_STREAM_FRAME {
+        return Err("同步确认或单条增量超出帧上限".into());
+    }
+    Ok(Some(result))
+}
+
+struct BatchPeer<'a> {
+    client_id: &'a str,
+    device_name: &'a str,
+    conn_id: u64,
+    minor: u32,
+}
+
 fn handle_client_batch_sync(
     runtime: &ServerRuntime,
     root: &Path,
     session_space_id: i64,
-    client_id: &str,
-    device_name: &str,
+    peer: BatchPeer<'_>,
     batch: ClientBatch,
-    conn_id: u64,
 ) -> Result<ClientBatchResult, String> {
+    let BatchPeer { client_id, device_name, conn_id, minor } = peer;
     if batch.ops.len() > MAX_BATCH_OPS {
         return Err("单批操作数超过上限".into());
+    }
+    if batch.ops.is_empty() {
+        if let Some(page) = pull_batch_page(runtime, session_space_id, &batch, Vec::new(), minor)? {
+            return Ok(page);
+        }
     }
     let space_lock = runtime.space_lock(session_space_id);
     let _guard = space_lock.lock().unwrap_or_else(|e| e.into_inner());
     if runtime.has_space_journals(session_space_id)? {
         runtime.recover_space_locked(session_space_id)?;
+    }
+    if batch.ops.is_empty() {
+        return pull_batch_page(runtime, session_space_id, &batch, Vec::new(), minor)?.ok_or_else(|| "仍有待恢复的同步批次".into());
     }
 
     let (space_id, planned, batch_id, consumed_transfers, recovery_batch, cached_results) = {
@@ -1566,12 +1678,11 @@ fn handle_client_batch_sync(
         }
     };
 
-    let outcome: CommitOutcome = if let Some(rb) = &recovery_batch {
+    let results = if let Some(rb) = &recovery_batch {
         apply_batch_fs(root, rb, space_id, &runtime.self_expected)?;
         // Detach this connection from consumed ingest ownership; if another live
         // connection still shares a legacy transfer_id, retain its DB session.
-        let owned_vec: Vec<String> = consumed_transfers.clone();
-        let retain_tids = runtime.remove_connection_owners(conn_id, &owned_vec);
+        let retain_tids = runtime.remove_connection_owners(conn_id, &consumed_transfers);
         let mut store = runtime.store();
         let committed = store.commit_client_batch(&ClientBatchCommit {
             space_id,
@@ -1584,31 +1695,24 @@ fn handle_client_batch_sync(
         })?;
         drop(store);
         runtime.signal_commit_for(space_id);
-        committed
+        committed.results
     } else {
-        let head_rev = runtime.store().space_by_id(space_id)?.map_or(0, |s| s.head_rev);
-        CommitOutcome { head_rev, results: Vec::new() }
+        Vec::new()
     };
 
-    let (ack_items, events, head_rev, need_snapshot, filter_version, filter_json) = {
+    let ack_items = {
         let store = runtime.store();
-        let space_now = store.space_by_id(space_id)?.ok_or("Space 不存在")?;
         let fresh_by_op: HashMap<&str, (&PlannedOp, &hoping_sync_core::store::OpResult)> = planned
             .iter()
-            .zip(outcome.results.iter())
+            .zip(results.iter())
             .map(|(p, r)| (p.op_id.as_str(), (p, r)))
             .collect();
         let mut lookup_paths = Vec::new();
         for op in &batch.ops {
             lookup_paths.push(op.path.clone());
         }
-        for (p, r) in planned.iter().zip(outcome.results.iter()) {
-            lookup_paths.push(p.path.clone());
-            lookup_paths.push(r.detail_path.clone());
-        }
-        for r in cached_results.values() {
-            lookup_paths.push(r.detail_path.clone());
-        }
+        lookup_paths.extend(planned.iter().filter(|item| item.path != item.request_path).map(|item| item.path.clone()));
+        lookup_paths.extend(cached_results.values().map(|item| item.detail_path.clone()));
         lookup_paths.sort();
         lookup_paths.dedup();
         let entries_map = store.entries_at_many(space_id, &lookup_paths)?;
@@ -1627,7 +1731,7 @@ fn handle_client_batch_sync(
                     continue;
                 };
             let current = entries_map.get(&detail_path);
-            let server_original = entries_map.get(&op.path);
+            let server_entry = if detail_path != op.path { entries_map.get(&op.path).map(entry_to_proto) } else { None };
             ack_items.push(AckItem {
                 op_id: r.op_id.clone(),
                 outcome: r.outcome.clone(),
@@ -1635,58 +1739,12 @@ fn handle_client_batch_sync(
                 detail_path,
                 entry: current.map(entry_to_proto),
                 request_path: op.path.clone(),
-                server_entry: server_original.map(entry_to_proto),
+                server_entry,
             });
         }
-        let span = space_now.head_rev - batch.client_cursor;
-        // A cursor below the oldest retained event means the client missed pruned
-        // changes; only a snapshot can bring it back in step. The check is cheap
-        // (primary-key lookup) and only reports `true` once pruning has happened.
-        let missed_pruned = batch.client_cursor < store.min_change_rev(space_id)?;
-        let mut need_snapshot = batch.client_cursor > space_now.head_rev || batch.client_cursor < 0 || span > MAX_INCREMENTAL_SPAN || missed_pruned;
-        let mut events = if need_snapshot || space_now.head_rev <= batch.client_cursor {
-            Vec::new()
-        } else {
-            store.changes_since(space_id, batch.client_cursor, MAX_INCREMENTAL_SPAN as usize + 1)?
-                .into_iter()
-                .map(|c| EventOp {
-                    rev: c.rev,
-                    kind: c.event_kind,
-                    entry: Some(entry_to_proto(&c.entry)),
-                    path: c.path,
-                    filter_version: c.filter_version,
-                    origin_client: c.origin_client,
-                    origin_device: c.origin_device,
-                })
-                .collect()
-        };
-        // Invariant: `space_now` (the head), the boundary and the events must all
-        // be read while this one store guard is held. A head read outside the
-        // guard could be stale enough to make an up-to-date client look ahead of
-        // the server and force a snapshot on every round.
-        // The boundary, the head and the events were all read under this same
-        // store guard, so pruning cannot have interleaved. Re-check anyway: the
-        // guard is what makes this safe today, and this keeps it safe if the reads
-        // are ever restructured. More rows than the span allows means the head
-        // moved between the two reads, so the tail may have been cut off.
-        if !need_snapshot {
-            let boundary_now = store.min_change_rev(space_id)?;
-            need_snapshot = batch.client_cursor < boundary_now || events.len() as i64 > span.max(0);
-            if need_snapshot {
-                events = Vec::new();
-            }
-        }
-        (ack_items, events, space_now.head_rev, need_snapshot, space_now.filter_version, space_now.filter_json)
+        ack_items
     };
-
-    Ok(ClientBatchResult {
-        ack: Some(AckBatch { head_rev, items: ack_items }),
-        events,
-        head_rev,
-        need_snapshot,
-        filter_version,
-        filter_json,
-    })
+    pull_batch_page(runtime, space_id, &batch, ack_items, minor)?.ok_or_else(|| "仍有待恢复的同步批次".into())
 }
 
 /// 单个文件在读盘任务里产出的分片：数据块或收尾摘要。
@@ -1783,7 +1841,7 @@ where
                     }
                     let block = Bytes::copy_from_slice(&buffer[..count]);
                     if tx.blocking_send(DownloadPiece::Block(offset, block)).is_err() {
-                        return Err("下载发送端已断开，读盘任务终止".into());
+                        return Err("下载发送端已断开，读盘任务终止".to_string());
                     }
                     offset += count as u64;
                 }
@@ -1792,38 +1850,22 @@ where
                 Ok(buffer)
             })
         };
-        let mut send_err: Option<String> = None;
         while let Some(piece) = rx.recv().await {
-            // 发送失败后必须继续排空通道：读盘任务可能仍阻塞在
-            // `blocking_send` 上，提前停止接收会让两侧互等造成死锁。
-            if send_err.is_some() {
-                continue;
-            }
-            match piece {
-                DownloadPiece::Block(offset, data) => {
-                    if let Err(err) = send_msg_no_flush(framed, &ServerEnvelope {
-                        payload: Some(ServerPayload::DownloadChunk(DownloadChunk { index, offset, data })),
-                    }).await {
-                        send_err = Some(err);
-                    }
-                }
-                DownloadPiece::End(content_hash) => {
-                    if let Err(err) = send_msg(framed, &ServerEnvelope {
-                        payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd { index, content_hash })),
-                    }).await {
-                        send_err = Some(err);
-                    }
-                }
+            let result = match piece {
+                DownloadPiece::Block(offset, data) => send_msg_no_flush(framed, &ServerEnvelope {
+                    payload: Some(ServerPayload::DownloadChunk(DownloadChunk { index, offset, data })),
+                }).await,
+                DownloadPiece::End(content_hash) => send_msg(framed, &ServerEnvelope {
+                    payload: Some(ServerPayload::DownloadFileEnd(DownloadFileEnd { index, content_hash })),
+                }).await,
+            };
+            if let Err(err) = result {
+                drop(rx);
+                let _ = reader.await;
+                return Err(err);
             }
         }
-        buffer = match reader.await {
-            Ok(Ok(buffer)) => buffer,
-            Ok(Err(err)) => return Err(send_err.unwrap_or(err)),
-            Err(err) => return Err(format!("磁盘任务异常：{err}")),
-        };
-        if let Some(err) = send_err {
-            return Err(err);
-        }
+        buffer = reader.await.map_err(|err| format!("磁盘任务异常：{err}"))??;
     }
     Ok(())
 }
@@ -1870,6 +1912,29 @@ mod download_stream_tests {
     }
 
     #[tokio::test]
+    async fn disconnected_receiver_releases_blocked_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = make_runtime(&temp.path().join("data"));
+        let available = runtime.disk_slots.available_permits();
+        File::create(temp.path().join("file.bin")).unwrap().set_len(16 * LEAF_SIZE).unwrap();
+        let (client_side, server_side) = tokio::io::duplex(4096);
+        let mut framed = FramedStream::with_max_frame(server_side, MAX_STREAM_FRAME);
+        let mut peer = FramedStream::with_max_frame(client_side, MAX_STREAM_FRAME);
+        let req = DownloadFilesRequest { items: vec![item("file.bin")] };
+        let download = handle_download_files(&mut framed, &runtime, temp.path(), req);
+        let disconnect = async move {
+            let start: ServerEnvelope = peer.recv().await.unwrap().unwrap();
+            assert!(matches!(start.payload, Some(ServerPayload::DownloadFileStart(_))));
+            drop(peer);
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(download, disconnect)
+        }).await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(runtime.disk_slots.available_permits(), available);
+    }
+
+    #[tokio::test]
     async fn streams_start_chunks_and_hash_end_for_valid_batch() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -1883,7 +1948,8 @@ mod download_stream_tests {
         let mut peer = FramedStream::with_max_frame(client_side, MAX_STREAM_FRAME);
 
         let req = DownloadFilesRequest { items: vec![item("a.txt")] };
-        handle_download_files(&mut framed, &runtime, &root, req).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle_download_files(&mut framed, &runtime, &root, req))
+            .await.unwrap().unwrap();
 
         let start: ServerEnvelope = peer.recv().await.unwrap().unwrap();
         assert!(matches!(start.payload, Some(ServerPayload::DownloadFileStart(_))));
@@ -1924,6 +1990,24 @@ mod trash_prune_tests {
         // Last on purpose: writing the file updates the directory's mtime.
         set_times(&dir, deleted_at);
         path
+    }
+
+    fn prune_trash(root: &Path, cutoff: i64, max_batches: usize) -> Result<usize, String> {
+        remove_detached_trash(detach_expired_trash(root, cutoff, max_batches)?)
+    }
+
+    #[test]
+    fn interrupted_detach_retries_without_removing_a_recreated_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let now = now_secs();
+        let old = trash_batch(root.path(), "b-old", "file", b"old", now - 40 * DAY, now);
+        let stale = detach_expired_trash(root.path(), now - 30 * DAY, 1).unwrap();
+        assert!(!old.exists());
+        assert!(stale[0].join("file").exists());
+        let new = trash_batch(root.path(), "b-old", "file", b"new", now, now);
+        assert_eq!(prune_trash(root.path(), now - 30 * DAY, 1).unwrap(), 1);
+        assert_eq!(fs::read(new).unwrap(), b"new");
+        assert!(!stale[0].exists());
     }
 
     const DAY: i64 = 86_400;
@@ -2293,11 +2377,161 @@ mod batch_recovery_tests {
             runtime,
             root,
             space_id,
-            client_id,
-            device,
+            BatchPeer { client_id, device_name: device, conn_id: 7, minor: PROTOCOL_MINOR },
             ClientBatch { client_cursor: 0, filter_version: 1, ops, wait_ms: 0 },
-            7,
         )
+    }
+
+    #[test]
+    fn concurrent_commit_during_delta_prefill_discards_stale_ranges() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let (runtime, space, client, _) = make_runtime(temp.path(), &root);
+        let mut data = vec![3; LEAF_SIZE as usize * 7 + 123];
+        fs::write(root.join("basis"), &data).unwrap();
+        runtime.store().commit_planned(space, &client, 1, &[put_planned("old", "basis", &data, None)]).unwrap();
+        data[LEAF_SIZE as usize * 5] = 4;
+        let item = PrepareItem {
+            transfer_id: "copy".into(), path: "basis".into(), size: data.len() as u64, mtime_ns: MTIME_NS,
+            content_hash: content_hash_bytes(&data).to_vec(),
+            block_hashes: data.chunks(LEAF_SIZE as usize).flat_map(leaf_hash).collect(),
+        };
+        let owners = Arc::new(Mutex::new(HashSet::new()));
+        let prepare = |item| handle_prepare_uploads(&runtime, &root, space, 7, &owners, PrepareUploadsRequest { items: vec![item] }).unwrap();
+        let (first, specs) = prepare(item.clone());
+        assert_eq!(first.items[0].missing_ranges, [5 * LEAF_SIZE, 6 * LEAF_SIZE]);
+        let staged = fs::read(&specs[0].temp_path).unwrap();
+        assert_eq!(&staged[..5 * LEAF_SIZE as usize], &data[..5 * LEAF_SIZE as usize]);
+        assert_eq!(&staged[6 * LEAF_SIZE as usize..], &data[6 * LEAF_SIZE as usize..]);
+        let writer = runtime.clone();
+        let path = root.clone();
+        PREFILL_HOOK.with(|hook| hook.set(Some(Box::new(move || {
+            let lock = writer.space_lock(space);
+            let _guard = lock.try_lock().expect("磁盘复制期间不应持有提交锁");
+            fs::write(path.join("new"), b"changed").unwrap();
+            fs::rename(path.join("new"), path.join("basis")).unwrap();
+            writer.store().commit_planned(space, &client, 1, &[put_planned("new", "basis", b"changed", Some(1))]).unwrap();
+        }))));
+        let (second, specs) = prepare(PrepareItem { transfer_id: "retry".into(), ..item });
+        assert_eq!(second.items[0].missing_ranges, [0, data.len() as u64]);
+        assert_eq!(runtime.store().ingest_info("retry").unwrap().unwrap().received_bytes, 0);
+        fs::write(&specs[0].temp_path, &data).unwrap();
+        runtime.store().record_ingest_range("retry", 0, data.len() as u64).unwrap();
+        verify_staged_upload(&runtime.store, None, space, "retry").unwrap();
+    }
+
+    #[test]
+    fn prefill_hashes_actual_bytes_even_when_cached_leaves_match() {
+        let source = tempfile::tempfile().unwrap();
+        let target = tempfile::tempfile().unwrap();
+        let expected = [leaf_hash(b"abc")];
+        write_at_pos(&source, 0, b"xyz").unwrap();
+        assert!(verified_copy_leaves(&source, &target, 3, &expected, &expected, &mut Vec::new()).is_err());
+        assert_eq!(target.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn empty_pull_recovers_journal_and_pages_are_contiguous() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let (runtime, space, client, device) = make_runtime(temp.path(), &root);
+        let staged = stage_put(&runtime, temp.path(), space, "transfer", "a.txt", b"seed");
+        save_journal(&runtime, space, &client, "journal", vec![put_planned("seed", "a.txt", b"seed", None)],
+            vec![recovery_item("a.txt", Some(staged))], vec!["transfer".into()]);
+        let mut batch = ClientBatch { filter_version: 1, ..Default::default() };
+        assert!(pull_batch_page(&runtime, space, &batch, Vec::new(), 1).unwrap().is_none());
+        let recovered = run_batch(&runtime, &root, space, &client, &device, Vec::new()).unwrap();
+        assert_eq!(recovered.events.len(), 1);
+        assert_eq!(recovered, pull_batch_page(&runtime, space, &batch, Vec::new(), 1).unwrap().unwrap());
+        let path = "long-path-".repeat(18);
+        let planned: Vec<_> = (0..7000).map(|index| {
+            put_planned(&format!("op-{index}"), &format!("{path}{index}"), b"data", None)
+        }).collect();
+        runtime.store().commit_planned(space, &client, 1, &planned).unwrap();
+        let mut pages = 0;
+        while batch.client_cursor < 7001 {
+            let peer = BatchPeer { client_id: &client, device_name: &device, conn_id: 7, minor: 1 };
+            let page = handle_client_batch_sync(&runtime, &root, space, peer, batch.clone()).unwrap();
+            assert!(!page.need_snapshot && !page.events.is_empty());
+            assert!(page.encoded_len() <= EVENTS_PAGE_BYTE_BUDGET);
+            assert_eq!(page.head_rev, 7001);
+            for event in page.events {
+                assert_eq!(event.rev, batch.client_cursor + 1);
+                batch.client_cursor = event.rev;
+            }
+            pages += 1;
+        }
+        assert!(pages > 1);
+        let overwrite = put_planned("newer", "a.txt", b"changed", Some(1));
+        runtime.store().commit_planned(space, &client, 1, &[overwrite]).unwrap();
+        batch.client_cursor = 0;
+        let legacy = pull_batch_page(&runtime, space, &batch, Vec::new(), 1).unwrap().unwrap();
+        assert!(legacy.need_snapshot && legacy.events.is_empty());
+        assert_eq!(legacy.filter_json, "{}");
+        let modern = pull_batch_page(&runtime, space, &batch, Vec::new(), PROTOCOL_MINOR).unwrap().unwrap();
+        assert!(!modern.need_snapshot && modern.events.last().unwrap().rev < modern.head_rev);
+        assert_eq!(modern.events[0].rev, 1);
+    }
+
+    #[test]
+    fn batch_result_omits_redundant_server_entry_and_unchanged_filter_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let (runtime, space_id, client, device) = make_runtime(temp.path(), &root);
+        let submit = |ops| run_batch(&runtime, &root, space_id, &client, &device, ops).unwrap();
+        let path = "note.txt";
+        stage_put(&runtime, temp.path(), space_id, "one", path, b"original");
+        let first = submit(vec![client_op("put", path, "one", b"original")]);
+        assert!(first.filter_json.is_empty());
+        let first = first.ack.unwrap().items.remove(0);
+        assert!(first.entry.is_some() && first.server_entry.is_none());
+        stage_put(&runtime, temp.path(), space_id, "two", path, b"edit");
+        let conflict = client_op("conflict", path, "two", b"edit");
+        for _ in 0..2 {
+            let item = submit(vec![conflict.clone()]).ack.unwrap().items.remove(0);
+            assert_ne!(item.detail_path, path);
+            assert_eq!(item.server_entry, first.entry);
+            assert_eq!(fs::read(root.join(item.detail_path)).unwrap(), b"edit");
+        }
+        let remove = ClientOp { op: op_kind::REMOVE, op_id: "remove".into(), path: path.into(), ..Default::default() };
+        let pull = submit(vec![remove]).ack.unwrap().items.remove(0);
+        assert_eq!(pull.outcome, "pull_server");
+        assert!(pull.server_entry.is_none());
+        assert_eq!(pull.server_entry.or(pull.entry), first.entry);
+        let peer = BatchPeer { client_id: &client, device_name: &device, conn_id: 7, minor: PROTOCOL_MINOR };
+        let stale = handle_client_batch_sync(&runtime, &root, space_id, peer, ClientBatch::default()).unwrap();
+        assert!(stale.need_snapshot && stale.ack.is_none());
+        assert_eq!(stale.filter_json, "{}");
+        assert!(submit(Vec::new()).filter_json.is_empty());
+    }
+
+    #[tokio::test]
+    async fn replayed_full_batch_saves_thirty_percent_on_the_wire() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (runtime, space_id, client, device) = make_runtime(root, root);
+        let ops: Vec<_> = (0..MAX_BATCH_OPS).map(|index| {
+            client_op(&format!("op-{index}"), &format!("file-{index}.txt"), "", b"hello")
+        }).collect();
+        let planned: Vec<_> = ops.iter().map(|op| put_planned(&op.op_id, &op.path, b"hello", None)).collect();
+        let committed = runtime.store().commit_planned(space_id, &client, 1, &planned).unwrap();
+        let batch = ClientBatch { client_cursor: committed.head_rev, filter_version: 1, ops, wait_ms: 0 };
+        let peer = BatchPeer { client_id: &client, device_name: &device, conn_id: 7, minor: PROTOCOL_MINOR };
+        let mut result = handle_client_batch_sync(&runtime, root, space_id, peer, batch).unwrap();
+        assert_eq!(result.ack.as_ref().unwrap().items.len(), MAX_BATCH_OPS);
+        let mut compact = Vec::new();
+        write_proto(&mut compact, &result, MAX_STREAM_FRAME).await.unwrap();
+        for item in &mut result.ack.as_mut().unwrap().items {
+            item.server_entry = item.entry.clone();
+        }
+        result.filter_json = "{}".into();
+        let mut legacy = Vec::new();
+        write_proto(&mut legacy, &result, MAX_STREAM_FRAME).await.unwrap();
+        println!("2000 ack replay: {} -> {} bytes", legacy.len(), compact.len());
+        assert!(compact.len() * 10 < legacy.len() * 7);
     }
 
     #[test]

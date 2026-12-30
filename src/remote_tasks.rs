@@ -1,7 +1,7 @@
 use hoping_sync_client_engine::{ClientEngine, ClientEngineConfig, MigrationPreview, SyncProgress, SyncReport};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::id as process_id;
@@ -155,15 +155,52 @@ struct WorkerHandle {
     continuous: bool,
 }
 
+struct PersistedStatus {
+    job: RemoteJobInput,
+    enabled: bool,
+    initialized: bool,
+    message: String,
+    summary: String,
+    server_addr: String,
+    space_name: String,
+    recent_files: Vec<RecentSyncItem>,
+}
+
+impl PersistedStatus {
+    fn from_status(status: &RemoteTaskStatus) -> Self {
+        Self {
+            job: status.job.clone(), enabled: status.enabled, initialized: status.initialized,
+            message: status.message.clone(), summary: status.summary.clone(), server_addr: status.server_addr.clone(),
+            space_name: status.space_name.clone(), recent_files: status.recent_files.clone(),
+        }
+    }
+
+    fn matches(&self, status: &RemoteTaskStatus) -> bool {
+        self.enabled == status.enabled && self.initialized == status.initialized && self.message == status.message
+            && self.summary == status.summary && self.job == status.job && self.server_addr == status.server_addr
+            && self.space_name == status.space_name && self.recent_files == status.recent_files
+    }
+}
+
 struct Entry {
     status: RemoteTaskStatus,
+    persisted: PersistedStatus,
+    progress: Option<String>,
     generation: u64,
     handle: Option<WorkerHandle>,
 }
 
 impl Entry {
+    fn new(status: RemoteTaskStatus) -> Self {
+        Self { persisted: PersistedStatus::from_status(&status), status, generation: 0, handle: None, progress: None }
+    }
+
     fn auto_running(&self) -> bool {
         self.handle.as_ref().is_some_and(|h| h.continuous && !h.join.is_finished())
+    }
+
+    fn stopping(&self) -> bool {
+        self.handle.as_ref().and_then(|handle| handle.stop.as_ref()).is_some_and(|stop| *stop.borrow())
     }
 }
 
@@ -282,7 +319,7 @@ impl RemoteTasks {
         }).map_err(|err| err.to_string())?;
         for row in rows {
             let status = row.map_err(|err| err.to_string())?;
-            self.items.insert(status.id, Entry { status, generation: 0, handle: None });
+            self.items.insert(status.id, Entry::new(status));
         }
         Ok(())
     }
@@ -299,13 +336,19 @@ impl RemoteTasks {
         let _ = self.persist_row(id);
     }
 
-    fn persist_row(&self, id: i64) -> Result<(), String> {
-        let s = &self.items[&id].status;
-        let recent_json = serde_json::to_string(&s.recent_files).unwrap_or_else(|_| "[]".into());
+    fn persist_row(&mut self, id: i64) -> Result<(), String> {
+        let entry = self.items.get_mut(&id).ok_or("未找到双向任务")?;
+        let status = &mut entry.status;
+        let updated = now();
+        let recent_json = serde_json::to_string(&status.recent_files).map_err(|err| err.to_string())?;
         self.db.execute(
             "UPDATE server_tasks SET name=?2,bundle_path=?3,local_root=?4,auto=?5,poll_ms=?6,enabled=?7,initialized=?8,message=?9,summary=?10,server_addr=?11,space_name=?12,updated=?13,recent_files=?14,download_limit_kbps=?15 WHERE id=?1",
-            params![s.id, s.job.name, s.job.bundle_path, s.job.local_root, s.job.auto, s.job.poll_ms as i64, s.enabled, s.initialized, s.message, s.summary, s.server_addr, s.space_name, s.updated, recent_json, s.job.download_limit_kbps as i64],
+            params![status.id, status.job.name, status.job.bundle_path, status.job.local_root, status.job.auto,
+                status.job.poll_ms as i64, status.enabled, status.initialized, status.message, status.summary,
+                status.server_addr, status.space_name, updated, recent_json, status.job.download_limit_kbps as i64],
         ).map_err(|err| err.to_string())?;
+        status.updated = updated;
+        entry.persisted = PersistedStatus::from_status(status);
         Ok(())
     }
 
@@ -394,7 +437,6 @@ impl RemoteTasks {
         });
         entry.handle = Some(WorkerHandle { stop: if continuous { Some(stop_tx) } else { drop(stop_tx); None }, join, continuous });
         entry.status.busy = true;
-        entry.status.updated = now();
         Ok(())
     }
 
@@ -422,7 +464,6 @@ impl RemoteTasks {
         entry.status.previewed = false;
         entry.status.preview = None;
         entry.status.message = "只读预览对齐差异中，不修改两端文件…".into();
-        entry.status.updated = now();
         Ok(())
     }
 
@@ -431,7 +472,8 @@ impl RemoteTasks {
         while let Ok(ev) = self.rx.try_recv() {
             events.push(ev);
         }
-        let mut persist_ids: Vec<i64> = Vec::new();
+        let mut persist_ids = BTreeSet::new();
+        let mut force = BTreeSet::new();
         for event in events {
             match event {
                 WorkerEvent::Preview { id, gen, result } => {
@@ -440,7 +482,6 @@ impl RemoteTasks {
                             continue;
                         }
                         entry.status.busy = false;
-                        entry.status.updated = now();
                         match result {
                             Ok(preview) => {
                                 entry.status.previewed = true;
@@ -455,7 +496,8 @@ impl RemoteTasks {
                                 entry.status.message = format!("预览失败：{err}");
                             }
                         }
-                        persist_ids.push(id);
+                        force.insert(id);
+                        persist_ids.insert(id);
                     }
                 }
                 WorkerEvent::Round { id, gen, result } => {
@@ -465,15 +507,14 @@ impl RemoteTasks {
                         if entry.generation != gen {
                             continue;
                         }
-                        entry.status.updated = now();
+                        entry.progress = None;
                         match result {
                             Ok(report) => {
                                 let non_idle = report.uploaded_files + report.downloaded_files + report.deleted_files + report.conflicts > 0
                                     || report.bytes_uploaded > 0 || report.bytes_downloaded > 0;
-                                let summary = summarize(&report);
                                 entry.status.initialized = true;
                                 if non_idle || entry.status.summary.is_empty() {
-                                    entry.status.summary = summary.clone();
+                                    entry.status.summary = summarize(&report);
                                 }
                                 merge_recent_files(&mut entry.status.recent_files, &report);
                                 self.last_error.remove(&id);
@@ -481,7 +522,8 @@ impl RemoteTasks {
                                 entry.status.previewed = false;
                                 entry.status.preview = None;
                                 if non_idle {
-                                    log_payload = Some((entry.status.job.name.clone(), Ok(report), summary));
+                                    force.insert(id);
+                                    log_payload = Some((entry.status.job.name.clone(), Ok(report), entry.status.summary.clone()));
                                 }
                             }
                             Err(err) => {
@@ -493,7 +535,10 @@ impl RemoteTasks {
                                 }
                             }
                         }
-                        persist_ids.push(id);
+                        if entry.stopping() {
+                            entry.status.message = "正在停止…".into();
+                        }
+                        persist_ids.insert(id);
                     }
                     if let Some((name, result, summary)) = log_payload {
                         self.insert_log(&name, &result, &summary);
@@ -504,7 +549,7 @@ impl RemoteTasks {
                 }
                 WorkerEvent::Progress { id, gen, progress } => {
                     if let Some(entry) = self.items.get_mut(&id) {
-                        if entry.generation != gen {
+                        if entry.generation != gen || entry.stopping() {
                             continue;
                         }
                         let now_instant = Instant::now();
@@ -513,22 +558,24 @@ impl RemoteTasks {
                             None => true,
                         };
                         if allowed {
-                            entry.status.message = progress.message();
-                            entry.status.updated = now();
+                            entry.progress = Some(progress.message());
                             self.last_progress_at.insert(id, (progress.stage, now_instant));
                         }
                     }
                 }
             }
         }
-        self.reap_finished()?;
+        self.reap_finished(&mut persist_ids);
         for id in persist_ids {
-            self.persist_row(id)?;
+            let entry = &self.items[&id];
+            if force.contains(&id) || !entry.persisted.matches(&entry.status) {
+                self.persist_row(id)?;
+            }
         }
         Ok(())
     }
 
-    fn reap_finished(&mut self) -> Result<(), String> {
+    fn reap_finished(&mut self, persist_ids: &mut BTreeSet<i64>) {
         let finished: Vec<i64> = self.items.iter()
             .filter(|(_, e)| e.handle.as_ref().is_some_and(|h| h.join.is_finished()))
             .map(|(id, _)| *id)
@@ -545,15 +592,18 @@ impl RemoteTasks {
                 entry.status.enabled = false;
                 entry.status.message = "已暂停".into();
             }
-            self.persist_row(id)?;
+            entry.progress = None;
+            persist_ids.insert(id);
         }
-        Ok(())
     }
 
     pub fn list(&mut self) -> Result<Vec<RemoteTaskStatus>, String> {
         self.drain()?;
         Ok(self.items.values().map(|e| {
             let mut s = e.status.clone();
+            if let Some(message) = &e.progress {
+                s.message.clone_from(message);
+            }
             s.auto_running = e.auto_running();
             if s.auto_running {
                 s.busy = true;
@@ -568,6 +618,9 @@ impl RemoteTasks {
         mut input: RemoteJobInput,
     ) -> Result<i64, String> {
         self.drain()?;
+        if self.quitting {
+            return Err("应用正在退出".into());
+        }
         if input.name.trim().is_empty() || input.name.trim().len() > 64 {
             return Err("请输入 1–64 字符的任务名".into());
         }
@@ -600,18 +653,16 @@ impl RemoteTasks {
             if entry.status.busy || entry.handle.is_some() {
                 return Err("任务正在运行，请先暂停并等待停止后修改".into());
             }
-            self.db.execute(
-                "UPDATE server_tasks SET name=?2,bundle_path=?3,local_root=?4,auto=?5,poll_ms=?6,server_addr=?7,space_name=?8,initialized=CASE WHEN local_root=?4 THEN initialized ELSE 0 END,download_limit_kbps=?9 WHERE id=?1",
-                params![edit_id, input.name, input.bundle_path, input.local_root, input.auto, input.poll_ms as i64, info.server_addr, info.space_name, input.download_limit_kbps as i64],
-            ).map_err(|err| err.to_string())?;
             if let Some(entry) = self.items.get_mut(&edit_id) {
+                if entry.status.job.local_root != input.local_root {
+                    entry.status.initialized = false;
+                }
                 entry.status.server_addr = info.server_addr;
                 entry.status.space_name = info.space_name;
                 entry.status.job = input;
                 entry.status.previewed = false;
                 entry.status.preview = None;
                 entry.status.message = "配置已更新，请重新预览对齐差异".into();
-                entry.status.updated = now();
             }
             self.persist_row(edit_id)?;
             return Ok(edit_id);
@@ -629,13 +680,13 @@ impl RemoteTasks {
             server_addr: info.server_addr, space_name: info.space_name,
             updated: now(), preview: None, recent_files: Vec::new(),
         };
-        self.items.insert(new_id, Entry { status, generation: 0, handle: None });
+        self.items.insert(new_id, Entry::new(status));
         Ok(new_id)
     }
 
     pub fn action(&mut self, id: i64, action: &str) -> Result<(), String> {
         self.drain()?;
-        if self.quitting && action != "shutdown" {
+        if self.quitting {
             return Err("应用正在退出".into());
         }
         let entry = self.items.get(&id).ok_or("未找到双向任务")?;
@@ -707,8 +758,8 @@ impl RemoteTasks {
                 }
                 if let Some(e) = self.items.get_mut(&id) {
                     e.status.enabled = false;
+                    e.progress = None;
                     e.status.message = if e.status.busy { "正在停止…".into() } else { "已暂停".into() };
-                    e.status.updated = now();
                 }
                 self.persist_row(id)?;
             }
@@ -748,28 +799,44 @@ impl RemoteTasks {
         }
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn stop_all(&mut self) -> Vec<JoinHandle<()>> {
         self.quitting = true;
-        for entry in self.items.values_mut() {
-            if let Some(handle) = entry.handle.as_ref() {
-                if let Some(stop) = &handle.stop {
-                    let _ = stop.send(true);
-                }
-            }
-        }
+        let mut handles = Vec::new();
         for entry in self.items.values_mut() {
             if let Some(handle) = entry.handle.take() {
-                let _ = handle.join.join();
+                if let Some(stop) = handle.stop {
+                    let _ = stop.send(true);
+                }
+                entry.generation += 1;
+                entry.status.busy = true;
+                entry.progress = Some("正在停止…".into());
+                handles.push(handle.join);
             }
+        }
+        handles
+    }
+
+    pub fn finish_stop(&mut self) {
+        let mut paused = Vec::new();
+        for entry in self.items.values_mut() {
             entry.status.busy = false;
+            entry.progress = None;
             if !entry.status.enabled && entry.status.message == "正在停止…" {
                 entry.status.message = "已暂停".into();
+                paused.push(entry.status.id);
             }
         }
-        let ids: Vec<i64> = self.items.keys().copied().collect();
-        for id in ids {
+        for id in paused {
             let _ = self.persist_row(id);
         }
+    }
+
+    #[cfg(test)]
+    pub fn shutdown(&mut self) {
+        for handle in self.stop_all() {
+            let _ = handle.join();
+        }
+        self.finish_stop();
     }
 }
 
@@ -1122,6 +1189,111 @@ mod tests {
 mod startup_recovery_tests {
     use super::*;
 
+    fn test_manager(dir: &Path) -> RemoteTasks {
+        let mut manager = RemoteTasks::open(dir.to_path_buf()).unwrap();
+        manager.db.execute(
+            "INSERT INTO server_tasks(id,name,bundle_path,local_root,initialized,message,summary,updated)
+             VALUES(1,'idle','bundle.json','local',1,'同步完成','上一轮',100)", [],
+        ).unwrap();
+        manager.load_rows().unwrap();
+        manager
+    }
+
+    #[test]
+    fn idle_round_does_not_persist_or_touch_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = test_manager(dir.path());
+        let before = manager.db.total_changes();
+        let idle = || WorkerEvent::Round { id: 1, gen: 0, result: Ok(SyncReport::default()) };
+        for _ in 0..10 {
+            manager.tx.send(WorkerEvent::Progress { id: 1, gen: 0, progress: SyncProgress {
+                stage: "扫描".into(), detail: String::new(), done_items: 0, total_items: 1, done_bytes: 0, total_bytes: 0,
+            } }).unwrap();
+            manager.tx.send(idle()).unwrap();
+            assert_eq!(manager.list().unwrap()[0].updated, 100);
+        }
+        assert_eq!(manager.db.total_changes(), before);
+        for _ in 0..2 {
+            manager.tx.send(WorkerEvent::Round { id: 1, gen: 0, result: Ok(SyncReport {
+                uploaded_files: 1, ..SyncReport::default()
+            }) }).unwrap();
+        }
+        manager.tx.send(idle()).unwrap();
+        assert!(manager.list().unwrap()[0].updated > 100);
+        assert_eq!(manager.db.total_changes() - before, 3, "两条日志和一次状态写入");
+        manager.tx.send(idle()).unwrap();
+        manager.drain().unwrap();
+        assert_eq!(manager.db.total_changes() - before, 3);
+    }
+
+    #[test]
+    fn pause_keeps_stop_message_but_records_completed_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = test_manager(dir.path());
+        let (stop, stopped) = watch::channel(false);
+        let (release, wait) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(*stopped.borrow());
+        });
+        let entry = manager.items.get_mut(&1).unwrap();
+        entry.status.enabled = true;
+        entry.status.busy = true;
+        entry.handle = Some(WorkerHandle { stop: Some(stop), join, continuous: true });
+        manager.action(1, "pause").unwrap();
+        manager.tx.send(WorkerEvent::Round { id: 1, gen: 0, result: Ok(SyncReport {
+            uploaded_files: 1, ..SyncReport::default()
+        }) }).unwrap();
+        manager.tx.send(WorkerEvent::Progress { id: 1, gen: 0, progress: SyncProgress {
+            stage: "扫描".into(), detail: String::new(), done_items: 1, total_items: 1, done_bytes: 0, total_bytes: 0,
+        } }).unwrap();
+        let status = manager.list().unwrap().remove(0);
+        assert_eq!(status.message, "正在停止…");
+        assert_ne!(status.summary, "上一轮");
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.list().unwrap()[0].busy {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(manager.list().unwrap()[0].message, "已暂停");
+    }
+
+    #[test]
+    fn stopping_workers_does_not_hold_the_manager_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = test_manager(dir.path());
+        let (stop, stopped) = watch::channel(false);
+        let (release, wait) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(*stopped.borrow());
+        });
+        manager.items.get_mut(&1).unwrap().handle = Some(WorkerHandle { stop: Some(stop), join, continuous: true });
+        let manager = Arc::new(std::sync::Mutex::new(manager));
+        let started = Instant::now();
+        let handles = manager.lock().unwrap().stop_all();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(handles.len(), 1);
+        let joining = std::thread::spawn(move || {
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        {
+            let mut tasks = manager.try_lock().unwrap();
+            tasks.tx.send(WorkerEvent::Round { id: 1, gen: 0, result: Err("过期".into()) }).unwrap();
+            let status = tasks.list().unwrap().remove(0);
+            assert_eq!(status.message, "正在停止…");
+            assert!(status.busy);
+            assert!(tasks.action(1, "remove").is_err());
+        }
+        release.send(()).unwrap();
+        joining.join().unwrap();
+        manager.lock().unwrap().finish_stop();
+        assert!(!manager.lock().unwrap().list().unwrap()[0].busy);
+    }
+
     /// A task that failed to start (server unreachable, for example) must stay
     /// enabled, otherwise the automatic sync never comes back after a restart.
     #[test]
@@ -1143,7 +1315,7 @@ mod startup_recovery_tests {
             stage: "过期阶段".into(), detail: String::new(), done_items: 1, total_items: 10, done_bytes: 0, total_bytes: 0,
         } }).unwrap();
         mgr.drain().unwrap();
-        assert_ne!(mgr.items[&id].status.message, "过期阶段 1/10 项");
+        assert_ne!(mgr.list().unwrap()[0].message, "过期阶段 1/10 项");
 
         let progress = SyncProgress {
             stage: "服务端正在核验上传批次".into(), detail: "本组 500 个文件".into(),
@@ -1152,7 +1324,7 @@ mod startup_recovery_tests {
         let expected = progress.message();
         mgr.tx.send(WorkerEvent::Progress { id, gen: 7, progress }).unwrap();
         mgr.drain().unwrap();
-        assert_eq!(mgr.items[&id].status.message, expected);
+        assert_eq!(mgr.list().unwrap()[0].message, expected);
         let db_after: String = mgr.db.query_row("SELECT message FROM server_tasks WHERE id=?1", rusqlite::params![id], |r| r.get(0)).unwrap();
         assert_eq!(db_after, db_before);
     }
