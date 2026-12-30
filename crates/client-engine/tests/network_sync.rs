@@ -198,7 +198,9 @@ async fn upload_resumes_only_missing_ranges_and_enforces_tokens() {
     // Seed the first 3 leaves on the server as if a previous attempt wrote them.
     let seed_leaves = 3usize;
     let seed_bytes = seed_leaves * LEAF_SIZE as usize;
-    let staging = hoping_sync_server::engine::stage_dir(&server.sync_root).unwrap();
+    // 服务端以规范化后的同步根目录作为暂存目录，测试播种上传会话时必须用同一路径，
+    // 否则 temp_path 字符串不一致会被判定为“同一 transfer_id 对应了不同内容”。
+    let staging = hoping_sync_server::engine::stage_dir(&server.sync_root).unwrap().canonicalize().unwrap();
     let part_path = staging.join(format!("{transfer_id}.part"));
     {
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&part_path).unwrap();
@@ -268,7 +270,8 @@ async fn repeated_prepare_after_instant_prefill_resumes_without_clobber_error() 
         format!("tr-{}", hex_digest(blake3::hash(&material).as_bytes()))
     };
 
-    let staging = hoping_sync_server::engine::stage_dir(&server.sync_root).unwrap();
+    // 同上：暂存路径需与服务端使用的规范化根目录保持一致。
+    let staging = hoping_sync_server::engine::stage_dir(&server.sync_root).unwrap().canonicalize().unwrap();
     let seed_session = |path: &str, tid: &str| {
         let part_path = staging.join(format!("{tid}.part"));
         fs::write(&part_path, &data).unwrap();

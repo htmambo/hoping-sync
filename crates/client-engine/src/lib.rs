@@ -432,7 +432,7 @@ fn volume_uuid(root: &Path) -> Option<[u8; 16]> {
         return None;
     }
     let mut uuid = [0u8; 16];
-    for (chunk, word) in uuid.chunks_exact_mut(4).zip(&buf[1..5]) {
+    for (chunk, word) in uuid.as_chunks_mut::<4>().0.iter_mut().zip(&buf[1..5]) {
         chunk.copy_from_slice(&word.to_ne_bytes());
     }
     if uuid.iter().all(|b| *b == 0) {
@@ -1705,7 +1705,7 @@ fn upload_parts(work: &[UploadWork]) -> Vec<UploadWork> {
             continue;
         }
         let mut credit = item.progress_credit;
-        for pair in item.missing_ranges.chunks_exact(2) {
+        for pair in item.missing_ranges.as_chunks::<2>().0 {
             let mut start = pair[0];
             while start < pair[1] {
                 let end = start.saturating_add(DL_RANGE_SIZE).min(pair[1]);
@@ -3410,7 +3410,7 @@ fn run_round(session: &mut Session, ctx: RoundContext<'_>) -> Result<SyncReport,
             }
             let mut last = 0;
             let mut needed = 0;
-            for range in item.missing_ranges.chunks_exact(2) {
+            for range in item.missing_ranges.as_chunks::<2>().0 {
                 if range[0] < last || range[0] >= range[1] || range[1] > op.size {
                     return Err("服务端返回了无效上传范围".into());
                 }
