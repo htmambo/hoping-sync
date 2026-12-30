@@ -1537,6 +1537,7 @@ dependencies = [
  "hoping-sync-net",
  "hoping-sync-proto",
  "hoping-sync-server",
+ "png",
  "rusqlite",
  "serde",
  "serde_json",

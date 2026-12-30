@@ -113,10 +113,9 @@ def main():
         # DEB 和 RPM 需要 ASCII 包名，中文菜单名由 desktop 模板提供。
         config["productName"] = "hoping-sync-client"
     else:
-        icons = Path("target/package-icons")
-        subprocess.run([*cli, "icon", "icons/bridge.svg", "-o", icons], cwd=ROOT, check=True)
-        icon = "icon.icns" if system == "Darwin" else "icon.ico"
-        config["bundle"]["icon"] = ["icons/icon.png", (icons / icon).as_posix()]
+        # 打包时按目标平台挑对应格式：macOS 用 .icns，Windows 用 .ico。
+        icon = "icons/icon.icns" if system == "Darwin" else "icons/icon.ico"
+        config["bundle"]["icon"] = ["icons/icon.png", icon]
 
     content = json.dumps(config)
     if not override.exists() or override.read_text(encoding="utf-8") != content:

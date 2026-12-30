@@ -12,6 +12,9 @@ mod window_state;
 
 #[cfg(feature = "gui")]
 mod gui {
+    #[cfg(target_os = "macos")]
+    include!(concat!(env!("OUT_DIR"), "/tray_icon_size.rs"));
+
     use crate::app_state::{self, AppState, LogEntry};
     use crate::remote_tasks::{bundle_info, BundleInfo, RemoteJobInput, RemoteTaskStatus, RemoteTasks};
     use crate::window_state;
@@ -143,9 +146,19 @@ mod gui {
         let pause = item("pause", "暂停全部双向任务")?;
         let quit = item("quit", "安全退出")?;
         let menu = Menu::with_items(app, &[&open, &run, &pause, &quit])?;
+        // macOS 菜单栏只显示单色模板图标，系统按菜单栏深浅色自动反色；
+        // Windows 与 Linux 的托盘沿用彩色应用图标。
+        #[cfg(target_os = "macos")]
+        let tray_icon = tauri::image::Image::new(
+            include_bytes!(concat!(env!("OUT_DIR"), "/tray_icon.rgba")),
+            TRAY_ICON_WIDTH,
+            TRAY_ICON_HEIGHT,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let tray_icon = app.default_window_icon().ok_or("缺少应用图标")?.clone();
         TrayIconBuilder::new()
             .menu(&menu)
-            .icon(app.default_window_icon().ok_or("缺少应用图标")?.clone())
+            .icon_templated(tray_icon)
             .on_menu_event(|app, event| match event.id.as_ref() {
                 "open" => show_main(app),
                 "quit" => app.state::<Mutex<AppState>>().lock().unwrap().quitting = true,

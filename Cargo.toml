@@ -51,6 +51,7 @@ path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+png = "0.18"
 
 [dependencies]
 hoping-sync-core = { path = "crates/core" }
@@ -61,7 +62,7 @@ hoping-sync-server = { path = "crates/server", optional = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 clap = { workspace = true }
-tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri = { version = "2.13", features = ["tray-icon"], optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 rusqlite = { version = "0.38", features = ["bundled"] }
