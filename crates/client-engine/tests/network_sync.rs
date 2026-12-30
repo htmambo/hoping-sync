@@ -1062,7 +1062,11 @@ async fn offline_client_resyncs_via_snapshot_after_change_log_was_pruned() {
 
     let space = server.runtime.store().list_spaces().unwrap()[0].id;
     let recreated = "keep/f-00.txt";
-    assert!(server.runtime.store().entry_at(space, recreated).unwrap().is_none());
+    // 删除在服务端只留下墓碑行，墓碑会不会被保留期回收取决于它落库与老化清理的先后，
+    // 因此这里断言该路径已不再存活，而不是要求墓碑行一定被清掉。
+    let live_paths: Vec<String> = server.runtime.store().entries_for_space(space, false).unwrap()
+        .into_iter().map(|entry| entry.path).collect();
+    assert!(!live_paths.iter().any(|path| path == recreated), "deleted path must not stay live on the server: {live_paths:?}");
     fs::write(a_root.join(recreated), b"recreated after pruning").unwrap();
     let added = a.sync_once().await.unwrap();
     assert_eq!(added.uploaded_files, 1);
