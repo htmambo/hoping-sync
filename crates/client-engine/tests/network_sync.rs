@@ -1539,7 +1539,16 @@ async fn negotiated_transfers_reuse_downloads_and_finish_shared_uploads_once() {
 struct SmallCutProxy {
     addr: std::net::SocketAddr,
     cuts_done: Arc<std::sync::atomic::AtomicUsize>,
+    cut_connections: Arc<std::sync::Mutex<Vec<usize>>>,
     handle: tokio::task::JoinHandle<()>,
+}
+
+impl SmallCutProxy {
+    /// Indices of the accepted connections that were cut, in the order they were cut.
+    /// Index 0 is the first connection the client opened, i.e. its main session.
+    fn cut_connections(&self) -> Vec<usize> {
+        self.cut_connections.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
 }
 
 /// Spawns a TCP forwarder that cuts server->client bytes after `cut_after_bytes`
@@ -1570,18 +1579,24 @@ async fn spawn_cut_proxy(
     let addr = listener.local_addr().unwrap();
     let cuts_done = Arc::new(AtomicUsize::new(0));
     let cuts_claimed = Arc::new(AtomicUsize::new(0));
+    let cut_connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let next_connection = Arc::new(AtomicUsize::new(0));
     let proxy_cuts_done = Arc::clone(&cuts_done);
     let proxy_claimed = Arc::clone(&cuts_claimed);
     let proxy_active = Arc::clone(&active);
+    let proxy_cut_connections = Arc::clone(&cut_connections);
+    let proxy_next_connection = Arc::clone(&next_connection);
     let upstream_addr = server_addr.to_string();
 
     let handle = tokio::spawn(async move {
         loop {
             let Ok((downstream, _)) = listener.accept().await else { break };
+            let connection = proxy_next_connection.fetch_add(1, Ordering::SeqCst);
             let upstream_addr = upstream_addr.clone();
             let cuts_done = Arc::clone(&proxy_cuts_done);
             let cuts_claimed = Arc::clone(&proxy_claimed);
             let active = Arc::clone(&proxy_active);
+            let cut_connections = Arc::clone(&proxy_cut_connections);
             tokio::spawn(async move {
                 let cut_after_bytes = if cuts_done.load(Ordering::SeqCst) == 0 { first_cut } else { later_cut };
                 let cut_this = if !active.load(Ordering::SeqCst) {
@@ -1609,6 +1624,7 @@ async fn spawn_cut_proxy(
                                 sent += n as u64;
                                 if cut_this && active.load(Ordering::SeqCst) && sent >= cut_after_bytes {
                                     cuts_done.fetch_add(1, Ordering::SeqCst);
+                                    cut_connections.lock().unwrap_or_else(|err| err.into_inner()).push(connection);
                                     let _ = cw.shutdown().await;
                                     break;
                                 }
@@ -1624,7 +1640,7 @@ async fn spawn_cut_proxy(
             });
         }
     });
-    SmallCutProxy { addr, cuts_done, handle }
+    SmallCutProxy { addr, cuts_done, cut_connections, handle }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1740,6 +1756,73 @@ async fn small_file_cuts_recover_in_round_and_leave_main_session_clean() {
 
     // Main session was cut during download and replaced: subsequent rounds on the
     // same engine session must keep issuing ClientBatch RPCs without frame desync.
+    let second = b.sync_once().await.expect("replaced main session stays clean for later RPCs");
+    assert_eq!(second.downloaded_files, 0, "{second:?}");
+    assert_eq!(tree_files(&b_root), tree_files(&a_root));
+
+    proxy.handle.abort();
+    server.stop().await;
+}
+
+/// The main session must be cut while it streams download data and be replaced by a
+/// clean one: with a single transfer stream every downloaded byte travels over the
+/// main connection, so the cut is deterministic. The baseline round runs against an
+/// empty server, so it stays far below the cut threshold and keeps that connection
+/// alive for the download round that follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn main_session_cut_recovers_in_round_and_keeps_session_clean() {
+    let temp = tempdir().unwrap();
+    let server = TestServer::start(true).await;
+    let mut a = make_client(&temp, "mc-a", &server, &server.issue_token("mc-a"));
+    let a_root = temp.path().join("mc-a-root");
+
+    // Only the first accepted connection may be cut, so the reconnect that follows
+    // the cut (connection #1) is forwarded normally and the round can finish.
+    let proxy = spawn_small_cut_proxy(server.addr, 1_500_000, Some(1), Arc::new(std::sync::atomic::AtomicBool::new(true))).await;
+    let b_root = temp.path().join("mc-b-root");
+    fs::create_dir_all(&b_root).unwrap();
+    let mut b = ClientEngine::new(ClientEngineConfig {
+        data_dir: temp.path().join("mc-b-data"),
+        local_root: b_root.clone(),
+        server_addr: proxy.addr.to_string(),
+        server_addrs: Vec::new(),
+        bundle_path: None,
+        server_ca_pem: server.ca_pem.clone(),
+        auth_token: server.issue_token("mc-b"),
+        space_name: "docs".into(),
+        device_name: "mc-b".into(),
+        poll_interval_ms: 100,
+        transfer_streams: 1,
+        download_limit_kbps: 0,
+        long_poll_ms: 0,
+    }).unwrap();
+
+    // Baseline round against an empty server: the snapshot carries no file, so the
+    // main connection stays below the cut threshold and survives into the next round.
+    let baseline = tokio::time::timeout(Duration::from_secs(30), b.sync_once())
+        .await.expect("baseline round must not hang")
+        .expect("baseline round must succeed");
+    assert_eq!(baseline.downloaded_files, 0, "{baseline:?}");
+    assert_eq!(proxy.cuts_done.load(std::sync::atomic::Ordering::SeqCst), 0, "baseline round must not be cut");
+
+    // A publishes 40 MiB; B now pulls everything through its single main session.
+    for i in 0..160usize {
+        let size = 256 * 1024;
+        let body: Vec<u8> = (0..size).map(|j| ((j * 131 + i * 17) % 251) as u8).collect();
+        fs::create_dir_all(a_root.join(format!("d{:02}", i % 8))).unwrap();
+        fs::write(a_root.join(format!("d{:02}/f-{i:04}.bin", i % 8)), body).unwrap();
+    }
+    a.sync_once().await.unwrap();
+
+    let first = tokio::time::timeout(Duration::from_secs(60), b.sync_once())
+        .await.expect("download round must not hang after the cut")
+        .expect("download round recovers from the main-session cut in-round");
+    assert_eq!(first.downloaded_files, 160, "{first:?}");
+    assert_eq!(proxy.cuts_done.load(std::sync::atomic::Ordering::SeqCst), 1, "the main session must be cut exactly once");
+    assert_eq!(proxy.cut_connections(), vec![0], "connection #0 is the main session");
+    assert_eq!(tree_files(&b_root), tree_files(&a_root));
+
+    // The replaced main session must stay clean for later RPCs.
     let second = b.sync_once().await.expect("replaced main session stays clean for later RPCs");
     assert_eq!(second.downloaded_files, 0, "{second:?}");
     assert_eq!(tree_files(&b_root), tree_files(&a_root));
